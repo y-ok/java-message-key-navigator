@@ -56,6 +56,7 @@ jest.mock("../src/outputChannel", () => ({
 
 import {
   loadPropertyDefinitions,
+  isMessageFile,
   getAllPropertyKeys,
   getPropertyValue,
   isPropertyDefined,
@@ -103,6 +104,22 @@ describe("utils.ts", () => {
       assert.strictEqual(getPropertyValue("key2"), "val2");
       assert.strictEqual(isPropertyDefined("key1"), true);
       assert.strictEqual(isPropertyDefined("missing"), false);
+    });
+
+    it("複数のパターンに一致しても一度だけ読み込み、解除後は対象外になる", async () => {
+      const uri = vscode.Uri.file(propFile);
+      const read = jest.spyOn(require("fs"), "readFileSync");
+      try {
+        await loadPropertyDefinitions(["**/*.properties", "test.properties"]);
+        expect(read.mock.calls.filter(([file]) => file === propFile)).toHaveLength(1);
+        expect(isMessageFile(uri)).toBe(true);
+        (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([]);
+        await loadPropertyDefinitions(["other.properties"]);
+        expect(isMessageFile(uri)).toBe(false);
+        expect(getAllPropertyKeys()).toEqual([]);
+      } finally {
+        read.mockRestore();
+      }
     });
 
     it("存在しないファイルは読み込みからスキップされる", async () => {

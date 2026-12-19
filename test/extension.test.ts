@@ -102,7 +102,7 @@ describe("activate", () => {
     showQuickPick.mockResolvedValue(undefined);
     mockWorkspace.getConfiguration.mockReset();
     mockWorkspace.getConfiguration.mockReturnValue({
-      get: jest.fn().mockReturnValue([]),
+      get: jest.fn().mockReturnValue(["messages.properties"]),
     });
     (utils.loadPropertyDefinitions as jest.Mock).mockResolvedValue(undefined);
     (utils.isExcludedFile as jest.Mock).mockReturnValue(false);
@@ -174,7 +174,7 @@ describe("activate", () => {
   });
 
   it("プロパティファイル追加: globsが未設定なら警告", async () => {
-    mockWorkspace.getConfiguration.mockReturnValueOnce({
+    mockWorkspace.getConfiguration.mockReturnValue({
       get: jest.fn().mockReturnValue(undefined),
     });
     await activate(context);
@@ -218,9 +218,8 @@ describe("activate", () => {
     await activate(context);
     const handler = registerCommand.mock.calls[0][1];
     await handler("CANCEL_KEY");
-    // 1回目はactivate時の情報メッセージ、2回目が本命
     assert.deepStrictEqual(
-      showInformationMessage.mock.calls[1][0],
+      showInformationMessage.mock.calls[0][0],
       "Key addition canceled."
     );
   });
@@ -247,6 +246,30 @@ describe("activate", () => {
       true
     );
     expect(utils.addPropertyKey).toHaveBeenCalledWith("NEWKEY", "/dir/bar.yaml");
+  });
+
+  it("未設定で Java を開いても未定義キーや引数の警告を出さない", async () => {
+    mockWorkspace.getConfiguration.mockReturnValue({ get: () => [] });
+    await activate(context);
+    jest.useFakeTimers();
+    try {
+      mockWorkspace.onDidOpenTextDocument.mock.calls[0][0]({
+        languageId: "java", uri: { fsPath: "/src/User.java" },
+      });
+      await jest.advanceTimersByTimeAsync(500);
+      expect(PropertyValidator.validateProperties).not.toHaveBeenCalled();
+      expect(diagnostic.validatePlaceholders).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("一括検証では除外対象の Java ファイルを開かない", async () => {
+    await activate(context);
+    findFiles.mockResolvedValueOnce([{ fsPath: "/target/Gen.java" }]);
+    (utils.isExcludedFile as jest.Mock).mockReturnValue(true);
+    await registerCommand.mock.calls.find(([name]) => name.endsWith(".validateAll"))[1]();
+    expect(openTextDocument).not.toHaveBeenCalled();
   });
 
   it("バリデーション: Java以外や除外パスは実行されない", async () => {
@@ -294,9 +317,7 @@ describe("activate", () => {
     );
 
     // 4) 500ms 経過させてコールバックを即時実行
-    jest.advanceTimersByTime(500);
-    // Promise キューを解放して async 内も回す
-    await Promise.resolve();
+    await jest.advanceTimersByTimeAsync(500);
 
     // 5) scheduleAll 経由でバリデータが呼ばれているはず
     assert.strictEqual(
@@ -325,10 +346,7 @@ describe("activate", () => {
     cb(doc);
 
     // 500ms進めて、全setTimeoutコールバックを即座に実行
-    jest.advanceTimersByTime(501);
-
-    // タイマーのキューが片付くまで待つ
-    await Promise.resolve();
+    await jest.advanceTimersByTimeAsync(501);
 
     assert.strictEqual(
       (PropertyValidator.validateProperties as jest.Mock).mock.calls.length > 0,
@@ -365,8 +383,7 @@ describe("activate", () => {
         getText: jest.fn().mockReturnValue(""),
       } as any;
       changeCb({ document: doc });
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.ok(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length >
           0,
@@ -384,8 +401,7 @@ describe("activate", () => {
       const changeCb = mockWorkspace.onDidChangeTextDocument.mock.calls[0][0];
       const doc = { languageId: "xml", uri: { fsPath: "foo" } } as any;
       changeCb({ document: doc });
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.strictEqual(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
         0
@@ -405,8 +421,7 @@ describe("activate", () => {
         getText: jest.fn().mockReturnValue(""),
       } as any;
       saveCb(doc);
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.ok(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length >
           0,
@@ -424,8 +439,7 @@ describe("activate", () => {
       const saveCb = mockWorkspace.onDidSaveTextDocument.mock.calls[0][0];
       const doc = { languageId: "xml", uri: { fsPath: "foo" } } as any;
       saveCb(doc);
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.strictEqual(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
         0
@@ -445,8 +459,7 @@ describe("activate", () => {
         getText: jest.fn().mockReturnValue(""),
       } as any;
       activeCb({ document: doc });
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.ok(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length >
           0,
@@ -462,8 +475,7 @@ describe("activate", () => {
       await activate(context);
       const activeCb = mockWindow.onDidChangeActiveTextEditor.mock.calls[0][0];
       activeCb(undefined);
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.strictEqual(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
         0
@@ -713,11 +725,6 @@ describe("activate", () => {
     it("全Javaファイル検証コマンド: propertyFileGlobs が undefined の場合もデフォルト配列が使われる", async () => {
       (utils.isExcludedFile as jest.Mock).mockReturnValue(false);
 
-      // 1ファイルのみ用意
-      findFiles.mockResolvedValueOnce([{ fsPath: "/src/Foo.java" }]);
-      const fakeDoc = { uri: { fsPath: "/src/Foo.java" }, languageId: "java" };
-      openTextDocument.mockResolvedValueOnce(fakeDoc);
-
       // .get() が undefined を返すようにモック（fallback発動させる）
       mockWorkspace.getConfiguration.mockReturnValue({
         get: jest.fn().mockReturnValue(undefined),
@@ -736,13 +743,10 @@ describe("activate", () => {
         "java-message-key-navigator"
       );
 
-      // propertyFileGlobsLatest が [] 扱いになっても正常に validate が動くことを確認
-      expect(
-        (PropertyValidator.validateProperties as jest.Mock).mock.calls.length
-      ).toBe(1);
-      expect(
-        (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length
-      ).toBe(1);
+      // 未設定の場合は Java の全件検索と診断を行わない
+      expect(findFiles).not.toHaveBeenCalled();
+      expect(PropertyValidator.validateProperties).not.toHaveBeenCalled();
+      expect(diagnostic.validatePlaceholders).not.toHaveBeenCalled();
     });
   });
 });

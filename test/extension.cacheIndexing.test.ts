@@ -210,7 +210,7 @@ describe("activate cache/index behavior (additional cases)", () => {
     mockWindow.activeTextEditor = undefined;
 
     getConfiguration.mockReturnValue({
-      get: jest.fn().mockReturnValue([]),
+      get: jest.fn().mockReturnValue(["messages.properties"]),
     });
 
     onDidOpenTextDocument.mockImplementation((fn: any) => {

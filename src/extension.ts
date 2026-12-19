@@ -1,3 +1,4 @@
+import { getPropertyFileGlobs, registerMessageFiles } from "./messageFiles";
 import * as vscode from "vscode";
 import { PropertiesDefinitionProvider } from "./DefinitionProvider";
 import { PropertiesHoverProvider } from "./HoverProvider";
@@ -138,14 +139,6 @@ export async function activate(
   initializeOutputChannel();
 
   /**
-   * Reads the configured properties globs from extension settings.
-   */
-  const getPropertyFileGlobs = (): string[] =>
-    vscode.workspace
-      .getConfiguration("java-message-key-navigator")
-      .get<string[]>("propertyFileGlobs", []) ?? [];
-
-  /**
    * Converts a list of globs into a stable cache signature.
    */
   const toGlobSignature = (globs: string[]): string => globs.join("\u0000");
@@ -208,6 +201,18 @@ export async function activate(
     validationTimers.delete(cacheKey);
   };
 
+  /** Reload changed settings before validating a document or a workspace. */
+  const refreshProperties = async () => {
+    const propertyFileGlobs = getPropertyFileGlobs();
+    const nextSignature = toGlobSignature(propertyFileGlobs);
+    if (propertyCacheDirty || propertyGlobSignature !== nextSignature) {
+      await loadPropertyDefinitions(propertyFileGlobs);
+      propertyGlobSignature = nextSignature;
+      propertyCacheDirty = false;
+    }
+    return propertyFileGlobs;
+  };
+
   /**
    * Validates one Java document and updates the cache if its fingerprint changed.
    */
@@ -227,14 +232,9 @@ export async function activate(
       return false;
     }
 
-    const propertyFileGlobs = getPropertyFileGlobs();
-    const nextSignature = toGlobSignature(propertyFileGlobs);
-    if (propertyCacheDirty || propertyGlobSignature !== nextSignature) {
-      await loadPropertyDefinitions(propertyFileGlobs);
-      propertyGlobSignature = nextSignature;
-      propertyCacheDirty = false;
-    }
+    const propertyFileGlobs = await refreshProperties();
 
+    if (!propertyFileGlobs.length) {return false;}
     await validateProperties(document, propDiagnostics, propertyFileGlobs, {
       reloadPropertyDefinitions: false,
     });
@@ -268,22 +268,20 @@ export async function activate(
     total: number;
   }> => {
     outputChannel.appendLine("🔍 Starting full project validation...");
-    const files = await vscode.workspace.findFiles(
-      JAVA_INCLUDE_PATTERN,
-      JAVA_EXCLUDE_PATTERN
-    );
-
     // Rebuild diagnostics from scratch during full-workspace validation.
     propDiagnostics.clear();
     phDiagnostics.clear();
 
-    const propertyFileGlobs = getPropertyFileGlobs();
-    const nextSignature = toGlobSignature(propertyFileGlobs);
-    if (propertyCacheDirty || propertyGlobSignature !== nextSignature) {
-      await loadPropertyDefinitions(propertyFileGlobs);
-      propertyGlobSignature = nextSignature;
-      propertyCacheDirty = false;
+    const propertyFileGlobs = await refreshProperties();
+
+    if (!propertyFileGlobs.length) {
+      javaValidationCache.clear();
+      return { checked: 0, skipped: 0, total: 0 };
     }
+    const files = await vscode.workspace.findFiles(
+      JAVA_INCLUDE_PATTERN,
+      JAVA_EXCLUDE_PATTERN
+    );
 
     const found = new Set<string>();
     let checked = 0;
@@ -325,17 +323,14 @@ export async function activate(
   /**
    * Revalidates Java files already known to the cache after property changes.
    */
-  const revalidateCachedJavaFiles = async () => {
-    if (javaValidationCache.size === 0) {
-      return;
-    }
-    const propertyFileGlobs = getPropertyFileGlobs();
-    await loadPropertyDefinitions(propertyFileGlobs);
-    propertyGlobSignature = toGlobSignature(propertyFileGlobs);
-    propertyCacheDirty = false;
-    for (const fsPath of javaValidationCache.keys()) {
-      await validateJavaUri(vscode.Uri.file(fsPath), true);
-    }
+  const revalidateOnPropChange = () => {
+    propertyCacheDirty = true;
+    return queueValidation(async () => {
+      await refreshProperties();
+      for (const fsPath of javaValidationCache.keys()) {
+        await validateJavaUri(vscode.Uri.file(fsPath), true);
+      }
+    });
   };
 
   /**
@@ -386,30 +381,27 @@ export async function activate(
     vscode.commands.registerCommand(
       "java-message-key-navigator.addPropertyKey",
       async (key: string) => {
-        const config = vscode.workspace.getConfiguration(
-          "java-message-key-navigator"
-        );
-        const globs: string[] | undefined = config.get("propertyFileGlobs");
-        if (!globs || globs.length === 0) {
+        const globs = getPropertyFileGlobs();
+        if (globs.length === 0) {
           vscode.window.showWarningMessage(
             "No propertyFileGlobs defined in settings."
           );
           return;
         }
 
-        let uris: vscode.Uri[] = [];
+        const uris = new Map<string, vscode.Uri>();
         for (const glob of globs) {
           const found = await vscode.workspace.findFiles(glob);
-          uris.push(...found);
+          for (const uri of found) {uris.set(uri.fsPath, uri);}
         }
-        if (uris.length === 0) {
+        if (uris.size === 0) {
           vscode.window.showWarningMessage(
             "No properties files found matching propertyFileGlobs."
           );
           return;
         }
 
-        const picks = uris.map((uri) => ({
+        const picks = Array.from(uris.values(), (uri) => ({
           label: vscode.workspace.asRelativePath(uri),
           uri,
         }));
@@ -423,10 +415,7 @@ export async function activate(
 
         await addPropertyKey(key, selected.uri.fsPath);
 
-        propertyCacheDirty = true;
-        await queueValidation(async () => {
-          await revalidateCachedJavaFiles();
-        });
+        await revalidateOnPropChange();
       }
     )
   );
@@ -456,10 +445,7 @@ export async function activate(
         return;
       }
       if (doc.languageId === "properties" || doc.uri.fsPath.endsWith(".properties")) {
-        propertyCacheDirty = true;
-        void queueValidation(async () => {
-          await revalidateCachedJavaFiles();
-        });
+        void revalidateOnPropChange();
       }
     }),
     vscode.window.onDidChangeActiveTextEditor(
@@ -475,15 +461,6 @@ export async function activate(
     );
   }
 
-  /**
-   * Marks properties data dirty and schedules revalidation for cached Java files.
-   */
-  const revalidateOnPropChange = () => {
-    propertyCacheDirty = true;
-    void queueValidation(async () => {
-      await revalidateCachedJavaFiles();
-    });
-  };
   let propWatcherDisposables: vscode.Disposable[] = [];
 
   /**
@@ -574,8 +551,5 @@ export async function activate(
     scheduleAll(vscode.window.activeTextEditor.document);
   }
 
-  // Show the activation message last.
-  vscode.window.showInformationMessage(
-    "Java Message Key Navigator is now active 🚀"
-  );
+  registerMessageFiles(context, initialPropertyFileGlobs.length > 0);
 }

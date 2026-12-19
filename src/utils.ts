@@ -12,6 +12,15 @@ import {
  * In-memory cache of resolved message keys and property values.
  */
 let propertyCache: Record<string, string> = {};
+let loadedFiles = new Set<string>();
+
+/**
+ * Check coverage by configured patterns without expanding the globs again.
+ * @param uri Candidate from the workspace picker or Explorer.
+ */
+export function isMessageFile(uri: vscode.Uri): boolean {
+  return loadedFiles.has(uri.fsPath);
+}
 
 /**
  * Loads `.properties` files matched by the configured globs into memory.
@@ -22,10 +31,11 @@ let propertyCache: Record<string, string> = {};
 export async function loadPropertyDefinitions(
   customPropertyGlobs: string[] = []
 ): Promise<void> {
-  // 1) Reset the in-memory cache.
-  propertyCache = {};
+  // Publish paths and values together after all globs have resolved.
+  const files = new Set<string>();
+  const values: Record<string, string> = Object.create(null);
 
-  // 2) Choose the glob list, falling back to workspace settings when needed.
+  // Choose the glob list, falling back to workspace settings when needed.
   const config = vscode.workspace.getConfiguration(
     "java-message-key-navigator"
   );
@@ -34,7 +44,7 @@ export async function loadPropertyDefinitions(
       ? customPropertyGlobs
       : config.get<string[]>("propertyFileGlobs", []);
 
-  // 3) Expand each glob and load every matching properties file.
+  // Expand each glob and load every matching properties file.
   for (const pattern of globs) {
     outputChannel.appendLine(`🔍 findFiles pattern: ${pattern}`);
     const uris = await vscode.workspace.findFiles(pattern);
@@ -43,7 +53,8 @@ export async function loadPropertyDefinitions(
     );
     for (const uri of uris) {
       const fp = uri.fsPath;
-      if (!fs.existsSync(fp)) {continue;}
+      if (files.has(fp) || !fs.existsSync(fp)) {continue;}
+      files.add(fp);
       outputChannel.appendLine(`🔄 Loading properties: ${fp}`);
       const content = fs.readFileSync(fp, "utf-8");
       content
@@ -51,10 +62,12 @@ export async function loadPropertyDefinitions(
         .filter((l) => l.trim() && !l.startsWith("#"))
         .forEach((line) => {
           const [key, ...valueParts] = line.split("=");
-          propertyCache[key.trim()] = valueParts.join("=").trim();
+          values[key.trim()] = valueParts.join("=").trim();
         });
     }
   }
+  propertyCache = values;
+  loadedFiles = files;
 }
 
 /**

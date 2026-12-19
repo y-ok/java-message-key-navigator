@@ -63,7 +63,17 @@ Detects when the number of `{0}`, `{1}`, … placeholders in your `.properties` 
 
 ## ⚙️ Configuration
 
-Add these to your **User** or **Workspace** `settings.json`:
+Open a project folder and a Java file, then choose **Select Files**. You can also
+run **Java Message Key Navigator: Manage Message Files** from the Command Palette.
+Select the `.properties` files you use for messages and confirm to save your
+selection in workspace settings. The search lists file paths without reading
+the contents of unselected files. Validation stays off until you configure a pattern.
+
+- To remove a file or glob, uncheck it in **Manage Message Files**. Cancelling leaves settings unchanged.
+- In Explorer, right-click a file to toggle it or choose **Add Message Folder** on a folder to include current and future `.properties` files recursively. Choose a folder dedicated to messages.
+- For multi-root workspaces, configure globs manually. A workspace pattern applies to every root.
+
+You can also edit **User** or **Workspace** `settings.json` directly.
 
 ```jsonc
 {

@@ -21,7 +21,7 @@
       "properties": {
         "java-message-key-navigator.propertyFileGlobs": {
           "type": "array",
-          "description": "Paths to additional .properties files to include in validation (supports glob patterns)",
+          "description": "Workspace-relative message files or glob patterns. Use Manage Message Files to select files.",
           "items": {
             "type": "string"
           },
@@ -34,8 +34,43 @@
         "command": "java-message-key-navigator.validateAll",
         "title": "Java Message Key Navigator: Validate All Files",
         "category": "Java Message Key Navigator"
+      },
+      {
+        "command": "java-message-key-navigator.manageMessageFiles",
+        "title": "Manage Message Files",
+        "category": "Java Message Key Navigator"
+      },
+      {
+        "command": "java-message-key-navigator.toggleMessageFile",
+        "title": "Add or Remove Message File",
+        "category": "Java Message Key Navigator"
+      },
+      {
+        "command": "java-message-key-navigator.addMessageFolder",
+        "title": "Add Message Folder",
+        "category": "Java Message Key Navigator"
       }
-    ]
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "java-message-key-navigator.toggleMessageFile",
+          "when": "false"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "java-message-key-navigator.toggleMessageFile",
+          "when": "resourceExtname == .properties",
+          "group": "javaMessageKeyNavigator"
+        },
+        {
+          "command": "java-message-key-navigator.addMessageFolder",
+          "when": "explorerResourceIsFolder",
+          "group": "javaMessageKeyNavigator"
+        }
+      ]
+    }
   },
   "readme": "README.md",
   "scripts": {
