@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [1.2.0] - 2026-12-20
+
+### Added (1.2.0)
+
+- Added Kotlin (`.kt`) support for completion, hover previews, Go to Definition,
+  Quick Fixes and validation alongside Java.
+- Added support for YAML message files (`.yml` and `.yaml`). Use dotted keys
+  such as `order.shipped` to reference nested messages.
+- Added **Manage Message Files** to discover files under each module’s
+  `src/main/resources`. Use Explorer to add files or folders in other locations.
+- Added warnings for duplicate keys within a file and automatic checks for
+  potentially unused keys across Java and Kotlin, including tests.
+- Unused-key warnings are on by default. Choose **Delete** or **Ignore** on a
+  warning, or use **Manage Ignored Keys** to restore warnings. Set
+  `enableUnusedKeyWarnings` to `false` to pause checks for the workspace
+  or list individual keys in `ignoredUnusedKeys`.
+- Added a link in the hover popup to create a missing key in a selected file.
+
+### Changed (1.2.0)
+
+- The extension now traces keys through custom methods and annotation
+  handlers to improve completion and placeholder checks.
+- When multiple files define a key, the first match in `propertyFileGlobs`
+  order now supplies both the preview and the definition. Within a file,
+  the last definition wins.
+
+### Fixed (1.2.0)
+
+- Fixed placeholder counts for Java `MessageFormat` styles, quoted text and
+  Unicode escapes in properties files.
+- Fixed stale previews and incorrect definition locations after unsaved edits
+  or changes to the selected message files.
+- Prevented key additions from modifying unrelated files, overwriting unsaved
+  edits or merging new keys into continued properties values.
+- Fixed source exclusions that skipped entire projects under parent folders
+  named `build`, `tmp` or `temp`.
+
+---
+
 ## [1.1.1] - 2026-04-01
 
 ### Fixed (1.1.1)
@@ -311,7 +350,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
   shown:
 
   ```bash
-  ⚠️ プレースホルダーは {0} から始まり連番である必要がありますが、不正な順序です: {1}, {3}
+  ⚠️ Placeholders must start at {0} and be contiguous, but found invalid ordering: {1}, {3}
   ```
 
 ### Changed (1.0.8)
