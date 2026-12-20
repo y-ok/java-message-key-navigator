@@ -17,7 +17,7 @@
     "workspaceContains:**/*.kt",
     "onLanguage:properties",
     "onLanguage:yaml",
-    "workspaceContains:**/*.{properties,yml,yaml}"
+    "workspaceContains:**/src/main/resources/**/*.{properties,yml,yaml}"
   ],
   "main": "./out/extension.js",
   "contributes": {

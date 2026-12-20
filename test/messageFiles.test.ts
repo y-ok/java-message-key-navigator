@@ -166,10 +166,13 @@ describe("メッセージファイルの自動検索と登録", () => {
   );
 
   it("設定削除時に .properties がアクティブならその場で案内し、選択したファイルを保存する", async () => {
-    patterns = ["custom/*.properties"];
+    const resource = "src/main/resources/custom/ABC.properties";
+    const uri = { scheme: "file", fsPath: "/project/" + resource };
+    patterns = ["src/main/resources/custom/*.properties"];
+    mockWorkspace.findFiles.mockResolvedValue([uri]);
     mockWindow.activeTextEditor.document = {
       languageId: "plaintext",
-      uri: { scheme: "file", fsPath: file.fsPath },
+      uri,
     };
     mockWindow.showInformationMessage.mockResolvedValueOnce("Select Files");
     mockWindow.showQuickPick.mockImplementationOnce(async (items) => items);
@@ -179,11 +182,7 @@ describe("メッセージファイルの自動検索と登録", () => {
     updateSetup(false);
     await new Promise((resolve) => setImmediate(resolve));
     expect(mockWindow.showInformationMessage).toHaveBeenCalledTimes(1);
-    expect(update).toHaveBeenCalledWith(
-      "propertyFileGlobs",
-      ["custom/ABC.properties"],
-      2,
-    );
+    expect(update).toHaveBeenCalledWith("propertyFileGlobs", [resource], 2);
   });
 
   it("設定削除後に Java を開く前にパターンが戻れば案内を取り消す", () => {
@@ -242,29 +241,31 @@ describe("メッセージファイルの自動検索と登録", () => {
   });
 
   it("初回案内から任意のファイル名を複数選択し、相対パスを保存する", async () => {
+    const root = "src/main/resources/";
+    const first = { fsPath: "/project/" + root + "custom/ABC.properties" };
     mockWorkspace.findFiles.mockResolvedValue([
-      file,
-      file,
-      { fsPath: "/project/[a]/ABC.properties" },
+      first,
+      first,
+      { fsPath: "/project/" + root + "[a]/ABC.properties" },
     ]);
     mockWindow.showInformationMessage.mockResolvedValueOnce("Select Files");
     mockWindow.showQuickPick.mockImplementationOnce(async (items) => items);
     register();
     await new Promise((resolve) => setImmediate(resolve));
     expect(mockWorkspace.findFiles).toHaveBeenCalledWith(
-      "**/*.properties",
+      "**/src/main/resources/**/*.{properties,yml,yaml}",
       expect.stringContaining("target"),
     );
     expect(mockWindow.showQuickPick).toHaveBeenCalledWith(
       [
-        { label: "custom/ABC.properties", picked: false },
-        { label: "[[]a[]]/ABC.properties", picked: false },
+        { label: root + "custom/ABC.properties", picked: false },
+        { label: root + "[[]a[]]/ABC.properties", picked: false },
       ],
       expect.objectContaining({ canPickMany: true }),
     );
     expect(update).toHaveBeenCalledWith(
       "propertyFileGlobs",
-      ["custom/ABC.properties", "[[]a[]]/ABC.properties"],
+      [root + "custom/ABC.properties", root + "[[]a[]]/ABC.properties"],
       2,
     );
   });
@@ -343,7 +344,9 @@ describe("メッセージファイルの自動検索と登録", () => {
     mockWorkspace.findFiles.mockResolvedValue([]);
     await command("manageMessageFiles");
     expect(mockWindow.showInformationMessage).toHaveBeenCalledWith(
-      expect.stringContaining("No .properties"),
+      expect.stringContaining(
+        "No .properties, .yml or .yaml files found under src/main/resources.",
+      ),
     );
     expect(mockWindow.showQuickPick).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
@@ -478,18 +481,18 @@ describe("メッセージファイルの自動検索と登録", () => {
   });
 
   it("YAMLを開くと案内し、管理画面で選んだYAMLとpropertiesだけを保存する", async () => {
+    const root = "src/main/resources/";
     mockWindow.activeTextEditor.document = {
       languageId: "yaml",
-      uri: { scheme: "file", fsPath: "/project/custom/text.yml" },
+      uri: { scheme: "file", fsPath: "/project/" + root + "custom/text.yml" },
     };
-    mockWorkspace.findFiles.mockImplementation(async (pattern) =>
-      pattern === "**/*.properties"
-        ? [file]
-        : [
-            { fsPath: "/project/custom/text.yml" },
-            { fsPath: "/project/errors.yaml" },
-            { fsPath: "/project/application.yml" },
-          ],
+    mockWorkspace.findFiles.mockResolvedValue(
+      [
+        "custom/ABC.properties",
+        "custom/text.yml",
+        "errors.yaml",
+        "application.yml",
+      ].map((name) => ({ fsPath: "/project/" + root + name })),
     );
     mockWindow.showInformationMessage.mockResolvedValue("Select Files");
     mockWindow.showQuickPick.mockImplementation(async (items) =>
@@ -498,12 +501,16 @@ describe("メッセージファイルの自動検索と登録", () => {
     register();
     await new Promise((resolve) => setImmediate(resolve));
     expect(mockWorkspace.findFiles).toHaveBeenCalledWith(
-      "**/*.{yml,yaml}",
+      "**/src/main/resources/**/*.{properties,yml,yaml}",
       expect.stringContaining("target"),
     );
     expect(update).toHaveBeenCalledWith(
       "propertyFileGlobs",
-      ["custom/ABC.properties", "custom/text.yml", "errors.yaml"],
+      [
+        root + "custom/ABC.properties",
+        root + "custom/text.yml",
+        root + "errors.yaml",
+      ],
       2,
     );
   });
@@ -524,5 +531,123 @@ describe("メッセージファイルの自動検索と登録", () => {
       ["labels.properties", "custom/**/*.{yml,yaml}"],
       2,
     );
+  });
+
+  it("各モジュールの src/main/resources だけを検索し、登録済みの独自パスは維持する", async () => {
+    const included = [
+      "src/main/resources/ABC.properties",
+      "web/src/main/resources/messages.properties",
+      "api/src/main/resources/i18n/labels.yaml",
+      "services/ui/src/main/resources/messages/custom.yml",
+    ];
+    const skipped = [
+      "compose.yml",
+      ".github/workflows/ci.yml",
+      "gradle.properties",
+      "api/src/test/resources/messages.yaml",
+      "api/src/main/resources-old/labels.yaml",
+      "api/target/classes/ABC.properties",
+      "build/resources/main/labels.yaml",
+      "build/copy/src/main/resources/labels.yml",
+      "src/main/resources/node_modules/example/messages.yml",
+      "web/src/main/webapp/messages.properties",
+      "services/ui/src/main/webapp/WEB-INF/classes/custom.yml",
+      "src/main/webapp/messages.yaml",
+      "src/main/resources/logback.xml",
+    ];
+    patterns = ["custom/text.yml", "other/**/*.properties"];
+    mockWorkspace.findFiles.mockImplementation(async (include, exclude) =>
+      [...included.slice(2), ...skipped, ...included.slice(0, 2)]
+        .filter(
+          (name) =>
+            path.matchesGlob(name, include) && !path.matchesGlob(name, exclude),
+        )
+        .map((name) => ({ fsPath: "/project/" + name })),
+    );
+    register();
+    await command("manageMessageFiles");
+    expect(mockWorkspace.findFiles).toHaveBeenCalledTimes(1);
+    const [include] = mockWorkspace.findFiles.mock.calls[0];
+    const manifest = JSON.parse(
+      fs.readFileSync(path.join(__dirname, "../package.json"), "utf8"),
+    );
+    expect(manifest.activationEvents).toContain("workspaceContains:" + include);
+    expect(mockWindow.showQuickPick.mock.calls[0][0]).toEqual([
+      ...patterns.map((label) => ({ label, picked: true })),
+      ...included.map((label) => ({ label, picked: false })),
+    ]);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("webapp などの対象外ファイルでは案内せず、src/main/resources のファイルで案内する", () => {
+    const editor = (fsPath: string) => ({
+      document: { languageId: "plaintext", uri: { scheme: "file", fsPath } },
+    });
+    const dispose = jest.fn();
+    mockWindow.onDidChangeActiveTextEditor.mockReturnValueOnce({ dispose });
+    mockWindow.activeTextEditor = editor("/project/.github/workflows/ci.yml");
+    register();
+    const changed = mockWindow.onDidChangeActiveTextEditor.mock.calls[0][0];
+    for (const file of [
+      "/project/gradle.properties",
+      "/project/compose.yaml",
+      "/project/src/test/resources/test.properties",
+      "/project/app/src/main/resources-old/messages.yaml",
+      "/project/app/target/src/main/resources/messages.yml",
+      "/project/app/src/main/resources/node_modules/example/messages.yml",
+      "/project/src/main/webapp/messages.properties",
+      "/project/ui/src/main/webapp/WEB-INF/messages.yaml",
+      "/outside/src/main/resources/messages.yml",
+    ]) {
+      changed(editor(file));
+    }
+    expect(mockWindow.showInformationMessage).not.toHaveBeenCalled();
+    expect(dispose).not.toHaveBeenCalled();
+    changed(editor("/project/ui/src/main/resources/i18n/messages.yaml"));
+    expect(mockWindow.showInformationMessage).toHaveBeenCalledTimes(1);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(mockWorkspace.findFiles).not.toHaveBeenCalled();
+  });
+
+  it("webapp のファイルは起動時に案内せず、手動登録した場合は選択を維持する", async () => {
+    const relative = "src/main/webapp/WEB-INF/messages.yml";
+    const uri = { scheme: "file", fsPath: "/project/" + relative };
+    mockWindow.activeTextEditor.document = { languageId: "yaml", uri };
+    register();
+    expect(mockWindow.showInformationMessage).not.toHaveBeenCalled();
+
+    await command("toggleMessageFile", uri);
+    expect(update).toHaveBeenCalledWith("propertyFileGlobs", [relative], 2);
+    patterns = [relative];
+    mockWorkspace.findFiles.mockResolvedValue([]);
+    await command("manageMessageFiles");
+    expect(mockWindow.showQuickPick.mock.calls[0][0]).toEqual([
+      { label: relative, picked: true },
+    ]);
+  });
+
+  it("Windows の区切り文字でも子モジュールのリソースを認識する", () => {
+    mockWindow.activeTextEditor.document = {
+      languageId: "yaml",
+      uri: {
+        scheme: "file",
+        fsPath: "/project/api\\src\\main\\resources\\custom.yml",
+      },
+    };
+    register();
+    expect(mockWindow.showInformationMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it("標準配置以外の YAML もエクスプローラーから手動登録できる", async () => {
+    register();
+    await command("toggleMessageFile", {
+      fsPath: "/project/custom/labels.yaml",
+    });
+    expect(update).toHaveBeenCalledWith(
+      "propertyFileGlobs",
+      ["custom/labels.yaml"],
+      2,
+    );
+    expect(mockWorkspace.findFiles).not.toHaveBeenCalled();
   });
 });

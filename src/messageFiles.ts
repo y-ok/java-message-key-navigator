@@ -1,5 +1,6 @@
-import { isSource } from "./source";
+import { isAbsolute } from "node:path";
 import * as vscode from "vscode";
+import { isSource } from "./source";
 import { isMessageFile } from "./utils";
 import { section, updateWorkspaceSetting } from "./workspaceSettings";
 import { isYamlFile } from "./yamlMessages";
@@ -8,7 +9,18 @@ export const addPropertyKeyCommand = section + ".addPropertyKey";
 
 const setting = "propertyFileGlobs";
 export const yamlPattern = "**/*.{yml,yaml}";
-const excluded = "**/{.git,node_modules,target,build,.gradle,out,dist}/**";
+const resourceDirectory = "src/main/resources";
+const discoveryPattern = `**/${resourceDirectory}/**/*.{properties,yml,yaml}`;
+const excludedDirectories = [
+  ".git",
+  "node_modules",
+  "target",
+  "build",
+  ".gradle",
+  "out",
+  "dist",
+];
+const excluded = `**/{${excludedDirectories.join(",")}}/**`;
 const dismissed = "messageFiles.dismissed";
 
 /**
@@ -32,21 +44,21 @@ function literalPath(uri: vscode.Uri): string {
 }
 
 /**
- * Offers configured patterns and uncovered message files for selection.
- * Existing patterns remain selected even when their files are missing.
+ * Searches each module's main resource directory and keeps manually
+ * configured patterns selected regardless of their location.
  *
  * @param patterns Current workspace patterns in display order.
  */
 async function pickFiles(patterns: string[]) {
-  const [properties, yaml] = await Promise.all([
-    vscode.workspace.findFiles("**/*.properties", excluded),
-    vscode.workspace.findFiles(yamlPattern, excluded),
-  ]);
+  const files = await vscode.workspace.findFiles(discoveryPattern, excluded);
+  // Keep properties first because selection order determines key precedence.
+  const properties: vscode.Uri[] = [];
+  const yaml: vscode.Uri[] = [];
+  for (const file of files) {
+    (isYamlFile(file.fsPath) ? yaml : properties).push(file);
+  }
   const choices = new Map(patterns.map((pattern) => [pattern, true]));
-  for (const file of [
-    ...properties,
-    ...yaml.filter((uri) => isYamlFile(uri.fsPath)),
-  ]) {
+  for (const file of [...properties, ...yaml]) {
     if (!isMessageFile(file)) {
       const path = literalPath(file);
       if (!choices.has(path)) {
@@ -56,7 +68,7 @@ async function pickFiles(patterns: string[]) {
   }
   if (!choices.size) {
     void vscode.window.showInformationMessage(
-      "No .properties, .yml or .yaml files found in this workspace.",
+      `No .properties, .yml or .yaml files found under ${resourceDirectory}. To add a file elsewhere, right-click it in Explorer and choose Add or Remove Message File.`,
     );
     return;
   }
@@ -181,13 +193,30 @@ export function isPropertiesFile(uri: vscode.Uri): boolean {
 }
 
 /**
- * Checks whether the active editor can trigger message file setup.
+ * Offers setup for source files and discoverable message files only.
+ * The workspace returns an absolute path for files outside its folders.
  *
  * @param editor Active editor, if any.
  */
 function isSetupEditor(editor: vscode.TextEditor | undefined): boolean {
   const document = editor?.document;
-  return !!document && (isSource(document) || isPropertiesFile(document.uri));
+  if (!document) {
+    return false;
+  }
+  if (isSource(document)) {
+    return true;
+  }
+  if (!isPropertiesFile(document.uri)) {
+    return false;
+  }
+  const relative = vscode.workspace
+    .asRelativePath(document.uri, false)
+    .replace(/\\/g, "/");
+  return (
+    !isAbsolute(relative) &&
+    `/${relative}`.includes(`/${resourceDirectory}/`) &&
+    !relative.split("/").some((part) => excludedDirectories.includes(part))
+  );
 }
 
 /**

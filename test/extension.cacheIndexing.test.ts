@@ -2565,6 +2565,10 @@ describe("activate cache/index behavior (additional cases)", () => {
 
   it("非表示を選択後、パターンを設定して削除すると .properties で再び案内する", async () => {
     mockWorkspace.workspaceFolders = [{ uri: { fsPath: "/project" } }];
+    const resource = "src/main/resources/messages.properties";
+    asRelativePath.mockImplementation((uri) =>
+      path.relative("/project", uri.fsPath),
+    );
     let patterns: string[] = [];
     getConfiguration.mockReturnValue({
       get: (name: string, fallback: unknown) =>
@@ -2588,7 +2592,7 @@ describe("activate cache/index behavior (additional cases)", () => {
     mockWindow.activeTextEditor = {
       document: {
         languageId: "plaintext",
-        uri: { scheme: "file", fsPath: "/project/messages.properties" },
+        uri: { scheme: "file", fsPath: "/project/" + resource },
       },
     };
     showInformationMessage
@@ -2597,7 +2601,7 @@ describe("activate cache/index behavior (additional cases)", () => {
     await activate(context);
     await flushMicrotasks(12);
     expect(hidden).toBe(true);
-    await changePatterns(["messages.properties"]);
+    await changePatterns([resource]);
     expect(context.workspaceState.update).toHaveBeenLastCalledWith(
       "messageFiles.dismissed",
       undefined,
