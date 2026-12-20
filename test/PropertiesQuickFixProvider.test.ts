@@ -115,4 +115,80 @@ describe("PropertiesQuickFixProvider.provideCodeActions", () => {
     assert.deepStrictEqual(actions, []);
     assert.strictEqual(appendLineSpy.mock.calls.length, 0);
   });
+  describe("同じアノテーションに複数の未定義キーがある場合", () => {
+    const source = '@LogStartEnd(start = "PLF2062", end = "PLF2065")';
+    const selection = (start: number, end = start) => ({ start, end });
+    const warning = (key: string) => {
+      const start = source.indexOf(key);
+      const end = start + key.length;
+      return {
+        code: "undefinedMessageKey",
+        message: "🚨 Undefined message key: '" + key + "'",
+        range: {
+          start,
+          end,
+          intersection: (other: { start: number; end: number }) =>
+            other.start <= end && other.end >= start ? other : undefined,
+        },
+      };
+    };
+    beforeEach(() => {
+      doc = {
+        getText: (r: { start: number; end: number }) =>
+          source.slice(r.start, r.end),
+      };
+      context = { diagnostics: [warning("PLF2062"), warning("PLF2065")] };
+    });
+
+    it.each(["PLF2062", "PLF2065"])(
+      "文字を選択せずカーソルを置いても %s だけを追加する",
+      async (key) => {
+        range = selection(source.indexOf(key) + 2);
+        const actions = await provider.provideCodeActions(doc, range, context);
+        expect(actions).toHaveLength(1);
+        expect(actions[0].command?.arguments).toEqual([key]);
+        expect(actions[0].title).toBe(
+          '💾 Add "' + key + '" to properties file',
+        );
+      },
+    );
+
+    it("行全体を選択したときはキーごとに独立した修正を提示する", async () => {
+      range = selection(0, source.length);
+      const actions = await provider.provideCodeActions(doc, range, context);
+      expect(actions.map((action) => action.command?.arguments)).toEqual([
+        ["PLF2062"],
+        ["PLF2065"],
+      ]);
+      expect(actions.map((action) => action.diagnostics)).toEqual(
+        context.diagnostics.map((d: unknown) => [d]),
+      );
+    });
+
+    it("同じキーの警告はまとめ、削除済みのキーは追加しない", async () => {
+      context.diagnostics = [
+        warning("PLF2062"),
+        warning("PLF2062"),
+        warning("PLF2065"),
+      ];
+      doc = {
+        getText: (r: { start: number }) =>
+          r.start === source.indexOf("PLF2062") ? "PLF2062" : "",
+      };
+      const actions = await provider.provideCodeActions(
+        doc,
+        selection(0, source.length) as any,
+        context,
+      );
+      expect(actions).toHaveLength(1);
+      expect(actions[0].diagnostics).toEqual(context.diagnostics.slice(0, 2));
+    });
+
+    it("Java のエスケープを復元し、キーに含まれるアポストロフィを維持する", async () => {
+      doc = { getText: () => "order\\u002ecustomer's" };
+      range = selection(source.indexOf("PLF2062"));
+      const actions = await provider.provideCodeActions(doc, range, context);
+      expect(actions[0].command?.arguments).toEqual(["order.customer's"]);
+    });
+  });
 });

@@ -2,6 +2,8 @@ import * as vscode from "vscode";
 import { isMessageFile } from "./utils";
 import { section, updateWorkspaceSetting } from "./workspaceSettings";
 
+export const addPropertyKeyCommand = section + ".addPropertyKey";
+
 const setting = "propertyFileGlobs";
 const dismissed = "messageFiles.dismissed";
 

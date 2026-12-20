@@ -1,4 +1,6 @@
 import * as vscode from "vscode";
+import { decodeJavaString } from "./javaAst";
+import { addPropertyKeyCommand } from "./messageFiles";
 import { outputChannel } from "./outputChannel";
 
 /**
@@ -13,7 +15,7 @@ export class PropertiesQuickFixProvider implements vscode.CodeActionProvider {
    * Creates a quick fix that inserts the missing key into a properties file.
    *
    * @param document Source document that reported the undefined key.
-   * @param range Diagnostic range that points to the key usage.
+   * @param range Cursor position or selection requested by VS Code.
    * @param context Code-action context including active diagnostics.
    */
   public async provideCodeActions(
@@ -21,30 +23,40 @@ export class PropertiesQuickFixProvider implements vscode.CodeActionProvider {
     range: vscode.Range,
     context: vscode.CodeActionContext,
   ): Promise<vscode.CodeAction[]> {
-    const diagnostics = context.diagnostics.filter(
-      (d) =>
-        d.code === "undefinedMessageKey" &&
-        d.range.intersection(range) !== undefined,
-    );
-    if (diagnostics.length === 0) {
-      return [];
+    // VS Code can request fixes for an empty selection or multiple warnings.
+    const byKey = new Map<string, vscode.Diagnostic[]>();
+    for (const diagnostic of context.diagnostics) {
+      if (
+        diagnostic.code !== "undefinedMessageKey" ||
+        !diagnostic.range.intersection(range)
+      ) {
+        continue;
+      }
+      const raw = document.getText(diagnostic.range).replace(/^"(.+)"$/, "$1");
+      const key = decodeJavaString(raw);
+      if (!key) {
+        continue;
+      }
+      const warnings = byKey.get(key) ?? [];
+      warnings.push(diagnostic);
+      byKey.set(key, warnings);
     }
 
-    // Extract the missing key from the diagnostic range.
-    const key = document.getText(range).replace(/["']/g, "").trim();
-    outputChannel.appendLine(`🔍 Undefined key: ${key}`);
-
-    // Build the quick fix; the command handler performs file selection.
-    const title = `💾 Add "${key}" to properties file`;
-    const action = new vscode.CodeAction(title, vscode.CodeActionKind.QuickFix);
-    action.diagnostics = diagnostics;
-    action.command = {
-      command: "java-message-key-navigator.addPropertyKey",
-      title,
-      arguments: [key],
-    };
-    outputChannel.appendLine(`✅ Quick fix added: ${title}`);
-
-    return [action];
+    return Array.from(byKey, ([key, diagnostics]) => {
+      outputChannel.appendLine(`🔍 Undefined key: ${key}`);
+      const title = `💾 Add "${key}" to properties file`;
+      const action = new vscode.CodeAction(
+        title,
+        vscode.CodeActionKind.QuickFix,
+      );
+      action.diagnostics = diagnostics;
+      action.command = {
+        command: addPropertyKeyCommand,
+        title,
+        arguments: [key],
+      };
+      outputChannel.appendLine(`✅ Quick fix added: ${title}`);
+      return action;
+    });
   }
 }

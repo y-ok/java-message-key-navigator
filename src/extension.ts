@@ -6,6 +6,7 @@ import { PropertiesQuickFixProvider } from "./PropertiesQuickFixProvider";
 import { validateProperties } from "./PropertyValidator";
 import { validatePlaceholders } from "./diagnostic";
 import {
+  addPropertyKeyCommand,
   getPropertyFileGlobs,
   isPropertiesFile,
   registerMessageFiles,
@@ -479,7 +480,7 @@ export async function activate(
     // Hover provider
     vscode.languages.registerHoverProvider(
       selector,
-      new FilteredHoverProvider(new PropertiesHoverProvider()),
+      new FilteredHoverProvider(new PropertiesHoverProvider(propDiagnostics)),
     ),
     vscode.languages.registerHoverProvider(propertySelector, unused),
     // Definition provider
@@ -507,7 +508,7 @@ export async function activate(
     ),
     // Quick Fix command handler
     vscode.commands.registerCommand(
-      "java-message-key-navigator.addPropertyKey",
+      addPropertyKeyCommand,
       async (key: string) => {
         const globs = getPropertyFileGlobs();
         if (globs.length === 0) {

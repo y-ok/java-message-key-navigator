@@ -115,29 +115,36 @@ export function literal(
   }
   const start = node.from + 1;
   const end = node.to - 1;
-  const value = source
-    .slice(start, end)
-    .replace(
-      /\\(?:u+([\da-fA-F]{4})|([0-3][0-7]{2}|[0-7]{1,2})|(.))/g,
-      (_, unicode, octal, ch: string) => {
-        if (unicode) {
-          return String.fromCharCode(parseInt(unicode, 16));
-        }
-        if (octal) {
-          return String.fromCharCode(parseInt(octal, 8));
-        }
-        const escapes: Record<string, string> = {
-          n: "\n",
-          r: "\r",
-          t: "\t",
-          b: "\b",
-          f: "\f",
-          s: " ",
-        };
-        return escapes[ch] ?? ch;
-      },
-    );
+  const value = decodeJavaString(source.slice(start, end));
   return { value, start, end };
+}
+
+/**
+ * Decodes the contents of a Java literal for key lookup and insertion.
+ *
+ * @param raw Literal contents excluding the surrounding quotes.
+ */
+export function decodeJavaString(raw: string): string {
+  return raw.replace(
+    /\\(?:u+([\da-fA-F]{4})|([0-3][0-7]{2}|[0-7]{1,2})|(.))/g,
+    (_, unicode, octal, ch: string) => {
+      if (unicode) {
+        return String.fromCharCode(parseInt(unicode, 16));
+      }
+      if (octal) {
+        return String.fromCharCode(parseInt(octal, 8));
+      }
+      const escapes: Record<string, string> = {
+        n: "\n",
+        r: "\r",
+        t: "\t",
+        b: "\b",
+        f: "\f",
+        s: " ",
+      };
+      return escapes[ch] ?? ch;
+    },
+  );
 }
 
 /**

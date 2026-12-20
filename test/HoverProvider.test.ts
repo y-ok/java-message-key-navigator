@@ -196,4 +196,83 @@ describe("PropertiesHoverProvider", () => {
       projectFlow.reset();
     }
   });
+  describe("未定義キーの追加リンク", () => {
+    const get = jest.fn();
+    const hoverProvider = new PropertiesHoverProvider({ get });
+    const at = (source: string, key: string) =>
+      hoverProvider.provideHover(javaDocument(source), {
+        line: 0,
+        character: source.indexOf(key) + 1,
+      } as vscode.Position) as vscode.Hover | undefined;
+    const diagnostic = (source: string, key: string) => ({
+      code: "undefinedMessageKey",
+      message: "🚨 Undefined message key: '" + key + "'",
+      range: {
+        contains: ({ character }: vscode.Position) =>
+          character >= source.indexOf(key) &&
+          character < source.indexOf(key) + key.length,
+      },
+    });
+
+    it.each(["PLF2062", "PLF2065"])(
+      "同じ行のうちホバーした属性の %s だけを追加対象にする",
+      async (key) => {
+        const source =
+          '@LogStartEnd(start = "PLF2062", end = "PLF2065") class App {}';
+        projectFlow.update(
+          "Aspect.java",
+          "class Aspect {void use(LogStartEnd a){messageSource.getMessage(a.start(),null,null);messageSource.getMessage(a.end(),null,null);} }",
+        );
+        try {
+          await projectFlow.resolve(async () => []);
+          get.mockReturnValue([
+            diagnostic(source, "PLF2062"),
+            diagnostic(source, "PLF2065"),
+          ]);
+          const result = at(source, key);
+          const command = "java-message-key-navigator.addPropertyKey";
+          expect(result?.contents).toMatchObject([
+            {
+              value:
+                "[Add to properties file](command:" +
+                command +
+                "?" +
+                encodeURIComponent(JSON.stringify([key])) +
+                ")",
+              isTrusted: { enabledCommands: [command] },
+            },
+          ]);
+        } finally {
+          projectFlow.reset();
+        }
+      },
+    );
+
+    it("警告の解消後や編集前の古い警告、他の診断、定義済みの空値には追加を表示しない", () => {
+      const source = 'messageSource.getMessage("PLF2062",null,locale);';
+      const warning = diagnostic(source, "PLF2062");
+      get.mockReturnValue(undefined);
+      expect(at(source, "PLF2062")).toBeUndefined();
+      get.mockReturnValue([{ ...warning, code: "placeholder" }]);
+      expect(at(source, "PLF2062")).toBeUndefined();
+      get.mockReturnValue([warning]);
+      expect(
+        at(source.replace("PLF2062", "PLF2999"), "PLF2999"),
+      ).toBeUndefined();
+      const defined = source.replace("PLF2062", "EMPTY");
+      get.mockReturnValue([diagnostic(defined, "EMPTY")]);
+      expect(at(defined, "EMPTY")).toBeUndefined();
+    });
+
+    it("括弧やリンク記法を含むキーも一つの引数として渡す", () => {
+      const key = "order)[test](command:other)&?";
+      const source = 'messageSource.getMessage("' + key + '",null,locale);';
+      get.mockReturnValue([diagnostic(source, key)]);
+      const link = at(source, key)?.contents[0] as vscode.MarkdownString;
+      const encoded = link.value.match(
+        /^\[Add to properties file\]\(command:java-message-key-navigator\.addPropertyKey\?([^()]+)\)$/,
+      );
+      expect(JSON.parse(decodeURIComponent(encoded![1]))).toEqual([key]);
+    });
+  });
 });

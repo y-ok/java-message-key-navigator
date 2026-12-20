@@ -8,6 +8,15 @@ import {
 } from "./utils";
 
 /**
+ * Formats the warning shared by validation and the missing-key hover.
+ *
+ * @param key Decoded Java message key.
+ */
+export function undefinedKeyMessage(key: string) {
+  return `🚨 Undefined message key: '${key}'`;
+}
+
+/**
  * Reports undefined message keys at their literal ranges in the Java source.
  *
  * @param document Java source document to validate.
@@ -39,7 +48,7 @@ export async function validateProperties(
     }
     const diag = new vscode.Diagnostic(
       new vscode.Range(document.positionAt(start), document.positionAt(end)),
-      `🚨 Undefined message key: '${key}'`,
+      undefinedKeyMessage(key),
       vscode.DiagnosticSeverity.Warning,
     );
     diag.code = "undefinedMessageKey";
