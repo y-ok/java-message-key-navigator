@@ -413,6 +413,124 @@ describe("activate cache/index behavior (additional cases)", () => {
         });
       });
 
+      it("Kotlin 単独で検証し、編集・追加・削除とテストコードの参照を未使用判定に反映する", async () => {
+        const app = path.join(directory, "src/main/kotlin/App.kt");
+        const test = path.join(directory, "src/test/kotlin/Spec.kt");
+        const extra = path.join(directory, "src/main/kotlin/Extra.kt");
+        const uri = (fsPath: string) => ({ fsPath, scheme: "file" });
+        let code = 'messageSource.getMessage("PLF${n}", null, locale)';
+        const doc = {
+          uri: uri(app),
+          languageId: "plaintext",
+          getText: () => code,
+        };
+        const tests = {
+          uri: uri(test),
+          languageId: "kotlin",
+          getText: () => 'msg("TEST")',
+        };
+        mockWorkspace.workspaceFolders = [{ uri: { fsPath: directory } }];
+        mockWorkspace.textDocuments = [doc, tests];
+        fs.writeFileSync(
+          file,
+          "PLF001=Start\nPLF002=End\nNEW=New\nTEST=Test\n",
+        );
+        sources = [];
+        const find = findFiles.getMockImplementation()!;
+        findFiles.mockImplementation(async (pattern: string) =>
+          pattern === "**/*.kt" ? [doc.uri, tests.uri] : find(pattern),
+        );
+        (utils.isExcludedFile as jest.Mock).mockImplementation(
+          (p) => p === test,
+        );
+        openTextDocument.mockImplementation(async (u) =>
+          u.fsPath === app
+            ? doc
+            : {
+                uri: u,
+                languageId: "kotlin",
+                getText: () => 'msg("NEW")',
+              },
+        );
+        await activate(context);
+        await getCommandHandler(command)();
+        expect(registerCompletionItemProvider.mock.calls[0][0]).toContainEqual({
+          scheme: "file",
+          pattern: "**/*.kt",
+        });
+        expect(showInformationMessage).toHaveBeenCalledWith(
+          expect.stringContaining("1 source file"),
+        );
+        expect(unused.get(file)?.map((d) => d.message)).toEqual([
+          "Potentially unused message key: 'NEW'",
+        ]);
+        const watcher =
+          createFileSystemWatcher.mock.results[
+            createFileSystemWatcher.mock.calls.findIndex(
+              ([g]) => g === "**/*.kt",
+            )
+          ].value;
+        const sync = () =>
+          onOpenDocCb?.(propertiesDoc(fs.readFileSync(file, "utf8")));
+        const generated = uri(path.join(directory, "generated", "Output.kt"));
+        watcher.onDidCreate.mock.calls[0][0](generated);
+        await sync();
+        expect(openTextDocument).not.toHaveBeenCalledWith(generated);
+        watcher.onDidCreate.mock.calls[0][0](uri(extra));
+        await sync();
+        expect(unused.get(file)).toBeUndefined();
+        watcher.onDidDelete.mock.calls[0][0](tests.uri);
+        expect(unused.get(file)?.[0].message).toContain("'TEST'");
+        watcher.onDidCreate.mock.calls[0][0](tests.uri);
+        await sync();
+        expect(unused.get(file)).toBeUndefined();
+        tests.getText = () => 'println("TEST")';
+        watcher.onDidChange.mock.calls[0][0](tests.uri);
+        await sync();
+        expect(unused.get(file)?.[0].message).toContain("'TEST'");
+        code = 'msg("PLF001")';
+        watcher.onDidChange.mock.calls[0][0](doc.uri);
+        await sync();
+        expect(unused.get(file)?.map((d) => d.message)).toEqual([
+          "Potentially unused message key: 'PLF002'",
+          "Potentially unused message key: 'TEST'",
+        ]);
+        watcher.onDidDelete.mock.calls[0][0](uri(extra));
+        expect(unused.get(file)?.map((d) => d.message)).toContain(
+          "Potentially unused message key: 'NEW'",
+        );
+      });
+
+      it("Java と Kotlin のどちらか一方で参照していれば未使用にしない", async () => {
+        const kt = path.join(directory, "Page.kt");
+        const code = new Map([
+          [java, 'class Service { void run() { log("JAVA"); } }'],
+          [kt, 'fun run() = messageSource.getMessage("KOTLIN", null, locale)'],
+        ]);
+        mockWorkspace.workspaceFolders = [{ uri: { fsPath: directory } }];
+        fs.writeFileSync(file, "JAVA=Java\nKOTLIN=Kotlin\nUNUSED=Unused\n");
+        const find = findFiles.getMockImplementation()!;
+        findFiles.mockImplementation(async (pattern: string) => {
+          if (pattern === JAVA_INCLUDE_PATTERN) {
+            return [{ fsPath: java }];
+          }
+          return pattern === "**/*.kt" ? [{ fsPath: kt }] : find(pattern);
+        });
+        openTextDocument.mockImplementation(async ({ fsPath }) => ({
+          uri: { fsPath, scheme: "file" },
+          languageId: fsPath === kt ? "kotlin" : "java",
+          getText: () => code.get(fsPath),
+        }));
+        await activate(context);
+        await getCommandHandler(command)();
+        expect(showInformationMessage).toHaveBeenCalledWith(
+          expect.stringContaining("2 source files"),
+        );
+        expect(unused.get(file)?.map((d) => d.message)).toEqual([
+          "Potentially unused message key: 'UNUSED'",
+        ]);
+      });
+
       it("起動時に未参照の定義箇所に自動で警告し、ファイルを変更しない", async () => {
         const text = [
           "# commented=comment",

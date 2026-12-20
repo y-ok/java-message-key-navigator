@@ -1,25 +1,14 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import * as vscode from "vscode";
+import { prepareKotlin, sourceExcludes, isGeneratedSource } from "./source";
+import { projectFlow } from "./projectFlow";
 import { messageKeys } from "./inference";
 import { outputChannel } from "./outputChannel";
 import { ignoreUnusedKey, unusedKeySettings } from "./unusedKeySettings";
 import { isExcludedFile, messageKeyRanges, type PropertyRanges } from "./utils";
 
 type MessageFile = { uri: vscode.Uri; keys: PropertyRanges };
-
-const excludedDirectories = [
-  ".git",
-  ".gradle",
-  "node_modules",
-  "build",
-  "target",
-  "out",
-  "dist",
-  "generated",
-  "generated-sources",
-  "generated-test-sources",
-];
 
 /**
  * Returns open local files, ignoring virtual documents such as Git diffs.
@@ -59,8 +48,8 @@ function inlineKey(key: string) {
 }
 
 /**
- * Tracks references by Java file. A key is used across all selected message
- * files while at least one Java file references it.
+ * Tracks references by source file. A key is used across all selected message
+ * files while at least one source file references it.
  */
 export class UnusedMessageKeys
   implements vscode.CodeActionProvider, vscode.HoverProvider
@@ -84,6 +73,11 @@ export class UnusedMessageKeys
   readonly diagnostics =
     vscode.languages.createDiagnosticCollection("unusedMessageKeys");
   private readonly definitions = new Map<string, MessageFile>();
+  readonly kotlinFiles = new Map<string, vscode.Uri>();
+  private readonly dynamic = new Map<
+    string,
+    { prefix: string; suffix: string }[]
+  >();
   private readonly sources = new Map<string, Set<string>>();
   private readonly counts = new Map<string, number>();
   private readonly failed = new Set<string>();
@@ -104,7 +98,7 @@ export class UnusedMessageKeys
   }
 
   /**
-   * Refreshes individual exclusions without scanning Java again. Disabling
+   * Refreshes individual exclusions without scanning sources again. Disabling
    * cancels the current scan and removes only the unused-key diagnostics.
    *
    * @returns Whether detection was resumed and needs a fresh source scan.
@@ -164,6 +158,7 @@ export class UnusedMessageKeys
     this.ready = false;
     this.diagnostics.clear();
     this.sources.clear();
+    this.dynamic.clear();
     this.counts.clear();
     this.failed.clear();
   }
@@ -173,7 +168,7 @@ export class UnusedMessageKeys
    *
    * @param uri Editor URI, excluding historical revisions.
    */
-  tracksJava(uri: vscode.Uri) {
+  tracksSource(uri: vscode.Uri) {
     return uri.scheme === "file" && this.sources.has(uri.fsPath);
   }
 
@@ -181,18 +176,26 @@ export class UnusedMessageKeys
    * Replaces one file's references or removes them after deletion. Store even
    * keys without definitions so adding a definition needs no new source scan.
    *
-   * @param path Java file path.
+   * @param path Source file path.
    * @param text Current source, or undefined for a deleted file.
    */
-  updateJava(path: string, text?: string) {
+  updateSource(path: string, text?: string) {
     if (!this.settings.enabled) {
       return;
     }
     const wasEmpty = this.sources.size === 0;
     const previous = this.sources.get(path);
     const next = new Set<string>();
+    let patternsChanged = this.dynamic.delete(path);
+    if (path.endsWith(".kt") && text !== undefined) {
+      const syntax = projectFlow.kotlinIndex.read(path, text);
+      if (syntax.dynamic.length) {
+        this.dynamic.set(path, syntax.dynamic);
+        patternsChanged = true;
+      }
+    }
     if (text !== undefined) {
-      for (const key of messageKeys(text)) {
+      for (const key of messageKeys(text, undefined, path)) {
         next.add(key.value);
       }
       this.sources.set(path, next);
@@ -219,13 +222,13 @@ export class UnusedMessageKeys
         changed ||= count === 0;
       }
     }
-    if (this.ready && changed) {
+    if (this.ready && (changed || patternsChanged)) {
       this.publish();
     }
   }
 
   /**
-   * Indexes a Java file outside the regular validation pass. Suppress all
+   * Indexes a source file outside the regular validation pass. Suppress all
    * unused warnings if a source could not be read.
    *
    * @param uri Source file to inspect.
@@ -234,7 +237,10 @@ export class UnusedMessageKeys
   private async readSource(uri: vscode.Uri, editor?: vscode.TextDocument) {
     try {
       const text = editor?.getText() ?? (await readFile(uri.fsPath, "utf8"));
-      this.updateJava(uri.fsPath, text);
+      if (uri.fsPath.endsWith(".kt")) {
+        await prepareKotlin();
+      }
+      this.updateSource(uri.fsPath, text);
     } catch (error) {
       this.failed.add(uri.fsPath);
       this.diagnostics.clear();
@@ -245,7 +251,7 @@ export class UnusedMessageKeys
   }
 
   /**
-   * Completes a full scan with test sources and nonstandard Java layouts.
+   * Completes a full scan with test sources and nonstandard layouts.
    * Files already parsed by normal validation are never reopened here.
    */
   async finish() {
@@ -253,15 +259,12 @@ export class UnusedMessageKeys
       return;
     }
     const version = this.scanVersion;
-    const files = await vscode.workspace.findFiles(
-      "**/*.java",
-      `**/{${excludedDirectories.join(",")}}/**`,
-    );
+    const files = await vscode.workspace.findFiles("**/*.java", sourceExcludes);
     if (version !== this.scanVersion) {
       return;
     }
     const open = new Map(openFiles().map((doc) => [doc.uri.fsPath, doc]));
-    for (const uri of files) {
+    for (const uri of [...files, ...this.kotlinFiles.values()]) {
       if (!this.sources.has(uri.fsPath)) {
         await this.readSource(uri, open.get(uri.fsPath));
         if (version !== this.scanVersion) {
@@ -277,7 +280,7 @@ export class UnusedMessageKeys
    * Refreshes a source outside the standard Java watcher without revalidating
    * the rest of the workspace.
    *
-   * @param uri Created or changed Java file.
+   * @param uri Created or changed source file.
    */
   async refreshSource(uri: vscode.Uri) {
     const relative = vscode.workspace
@@ -287,7 +290,7 @@ export class UnusedMessageKeys
       !this.ready ||
       (/(^|\/)src\/main\/java\//.test(relative) &&
         !isExcludedFile(uri.fsPath)) ||
-      relative.split("/").some((part) => excludedDirectories.includes(part))
+      isGeneratedSource(relative)
     ) {
       return;
     }
@@ -298,7 +301,7 @@ export class UnusedMessageKeys
   /**
    * Publishes warnings only for effective definitions with no references.
    *
-   * @param file Refresh just this file when the Java reference index is unchanged.
+   * @param file Refresh just this file when the source reference index is unchanged.
    */
   private publish(file?: MessageFile) {
     if (file) {
@@ -309,10 +312,18 @@ export class UnusedMessageKeys
     if (!this.ready || !this.sources.size || this.failed.size) {
       return;
     }
+    const patterns = [...this.dynamic.values()].flat();
     for (const { uri, keys } of file ? [file] : this.definitions.values()) {
       const warnings: vscode.Diagnostic[] = [];
       for (const [key, { range }] of keys) {
-        if (this.counts.has(key) || this.settings.ignored.has(key)) {
+        if (
+          this.counts.has(key) ||
+          this.settings.ignored.has(key) ||
+          patterns.some(
+            ({ prefix, suffix }) =>
+              key.startsWith(prefix) && key.endsWith(suffix),
+          )
+        ) {
           continue;
         }
         const warning = new vscode.Diagnostic(
@@ -438,17 +449,17 @@ export class UnusedMessageKeys
   }
 
   /**
-   * Resolves an action against the original open document. Account for Java
+   * Resolves an action against the original open document. Account for source
    * edits still waiting for debounced validation before acting on the warning.
    *
    * @param action Hover link that was clicked.
    * @param token Single-use identifier for this action.
-   * @param pendingJava Paths of Java documents scheduled for validation.
+   * @param pendingSources Paths of source documents scheduled for validation.
    */
   async handleHover(
     action: "delete" | "ignore",
     token: unknown,
-    pendingJava: ReadonlyMap<string, unknown>,
+    pendingSources: ReadonlyMap<string, unknown>,
   ) {
     const files = openFiles();
     for (const document of files) {
@@ -461,8 +472,11 @@ export class UnusedMessageKeys
         return;
       }
       for (const source of files) {
-        if (pendingJava.has(source.uri.fsPath) && this.tracksJava(source.uri)) {
-          this.updateJava(source.uri.fsPath, source.getText());
+        if (
+          pendingSources.has(source.uri.fsPath) &&
+          this.tracksSource(source.uri)
+        ) {
+          this.updateSource(source.uri.fsPath, source.getText());
         }
       }
       if (action === "ignore") {

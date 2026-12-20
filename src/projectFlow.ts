@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import type { JavaCall } from "./javaAst";
+import { parseJava } from "./javaAst";
 import {
   javaFacts,
   lookup,
@@ -8,6 +8,8 @@ import {
   type Edge,
   type Reference,
 } from "./javaFlow";
+import type { KotlinIndex } from "./kotlin";
+import type { SourceCall } from "./source";
 
 type Summary = {
   edges: Edge[];
@@ -22,7 +24,7 @@ type Rule =
 export type PlaceholderUse = number | "unknown" | "unexpanded";
 
 type Matches = {
-  calls: Map<JavaCall, Reference[]>;
+  calls: Map<SourceCall, Reference[]>;
   starts: Set<number>;
   counts: Map<number, PlaceholderUse>;
 };
@@ -125,11 +127,30 @@ function trace(edges: Edge[]) {
 }
 
 /**
- * Keeps compact facts per Java file. Syntax trees are retained only weakly.
+ * Keeps compact facts per source file. Syntax trees are retained only weakly.
  * A strong mapping takes precedence over examples, which require consistent
  * key formats across all callers of the same typed method or attribute.
  */
 export class ProjectFlow {
+  private kotlin?: KotlinIndex;
+
+  /**
+   * Shares one parsed document across validation, navigation and completion.
+   *
+   * @param source Current editor text.
+   * @param path Source path, defaulting to Java for source fragments.
+   */
+  syntax(source: string, path = "") {
+    return path.endsWith(".kt")
+      ? this.kotlinIndex.read(path, source)
+      : parseJava(source);
+  }
+
+  get kotlinIndex(): KotlinIndex {
+    const { KotlinIndex }: typeof import("./kotlin") = require("./kotlin");
+    return (this.kotlin ??= new KotlinIndex());
+  }
+
   private files = new Map<string, Summary>();
   private rules = new Map<string, Rule>();
   private outputs = new Set<string>();
@@ -146,6 +167,7 @@ export class ProjectFlow {
    * Clears evidence when starting a new workspace scan.
    */
   reset() {
+    this.kotlin = undefined;
     this.files.clear();
     this.libraryTypes.clear();
     this.libraryEdges = [];
@@ -174,12 +196,19 @@ export class ProjectFlow {
    * Replaces a single file's contributions, dropping removed files and files
    * which no longer contain a relevant reference.
    *
-   * @param path Absolute Java file path.
+   * @param path Absolute source file path.
    * @param source Updated source, omitted when the file has been deleted.
    */
   update(path: string, source?: string) {
+    const kotlin = path.endsWith(".kt");
+    if (kotlin) {
+      this.kotlinIndex.update(path, source);
+      this.dirty ||= this.kotlinIndex.affected.size > 0;
+    }
     if (source) {
-      const { references, edges, imports } = javaFacts(source);
+      const { references, edges, imports } = kotlin
+        ? this.kotlinIndex.read(path, source).facts
+        : javaFacts(source);
       if (references.length || edges.length) {
         const uses = references.map(({ slot, key }): [string, string] => [
           slot,
@@ -262,7 +291,8 @@ export class ProjectFlow {
         next.set(slot, { pattern });
       }
     }
-    const changed: string[] = [];
+    const changed = new Set(this.kotlin?.affected);
+    this.kotlin?.affected.clear();
     for (const [path, file] of this.files) {
       if (
         file.uses.some(([slot, key]) => {
@@ -275,22 +305,23 @@ export class ProjectFlow {
           );
         })
       ) {
-        changed.push(path);
+        changed.add(path);
       }
     }
     this.rules = next;
     this.outputs = outputs;
     this.matches = new WeakMap();
-    return changed;
+    return [...changed];
   }
 
   /**
    * Identifies exact literal positions, without turning every method sharing
    * a receiver spelling into a message call.
    *
-   * @param source Java text currently displayed or validated.
+   * @param source Text currently displayed or validated.
+   * @param path Source path determining the language.
    */
-  forSource(source: string): Matches | undefined {
+  forSource(source: string, path = ""): Matches | undefined {
     if (
       !this.rules.size &&
       !this.outputs.size &&
@@ -298,7 +329,9 @@ export class ProjectFlow {
     ) {
       return;
     }
-    const facts = javaFacts(source);
+    const facts = path.endsWith(".kt")
+      ? this.kotlinIndex.read(path, source).facts
+      : javaFacts(source);
     const cached = this.matches.get(facts);
     if (cached) {
       return cached;
@@ -325,7 +358,12 @@ export class ProjectFlow {
         if (rule.count !== undefined) {
           let count = rule.count;
           if (ref.call && typeof count !== "number" && count !== "unknown") {
-            count = bind(count, facts.argumentsOf(ref.call));
+            count = bind(
+              count,
+              "bindings" in ref.call
+                ? ref.call.bindings
+                : javaFacts(source).argumentsOf(ref.call),
+            );
           }
           result.counts.set(
             ref.key.start,

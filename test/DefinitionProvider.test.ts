@@ -58,6 +58,21 @@ describe("PropertiesDefinitionProvider", () => {
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
+
+  it("Kotlin の連結文字列から定義行へ移動する", async () => {
+    const source = 'messageSource.getMessage("MSG_" + "KEY", null, locale)';
+    const document = {
+      uri: { fsPath: "/src/Page.kt" },
+      getText: () => source,
+      offsetAt: (pos: vscode.Position) => pos.character,
+    } as vscode.TextDocument;
+    const location = await provider.provideDefinition(
+      document,
+      new vscode.Position(0, source.indexOf("KEY")),
+    );
+    expect(location?.uri.fsPath).toBe(file);
+    expect(location?.range.start.line).toBe(1);
+  });
   function definition(text: string, offset: number) {
     const document = {
       getText: () => text,

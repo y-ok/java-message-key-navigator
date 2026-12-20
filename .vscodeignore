@@ -22,3 +22,10 @@
 !node_modules/yaml/package.json
 !node_modules/yaml/dist/**/*.js
 !node_modules/yaml/LICENSE
+!node_modules/web-tree-sitter/package.json
+!node_modules/web-tree-sitter/web-tree-sitter.cjs
+!node_modules/web-tree-sitter/web-tree-sitter.wasm
+!node_modules/web-tree-sitter/LICENSE
+!node_modules/@lumis-sh/wasm-kotlin/package.json
+!node_modules/@lumis-sh/wasm-kotlin/tree-sitter-kotlin.wasm
+!node_modules/@lumis-sh/wasm-kotlin/LICENSE

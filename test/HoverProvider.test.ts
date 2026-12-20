@@ -1,10 +1,10 @@
-import { projectFlow } from "../src/projectFlow";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 import { PropertiesHoverProvider } from "../src/HoverProvider";
 import { outputChannel } from "../src/outputChannel";
+import { projectFlow } from "../src/projectFlow";
 import { loadPropertyDefinitions } from "../src/utils";
 
 jest.mock("vscode", () => ({
@@ -59,6 +59,20 @@ describe("PropertiesHoverProvider", () => {
     jest.clearAllMocks();
   });
 
+  it("Kotlin の定数を参照した箇所に文言を表示する", async () => {
+    const source =
+      'const val KEY = "MSG_KEY"\nfun show() = messageSource.getMessage(KEY, null, locale)';
+    const document = {
+      ...javaDocument(source),
+      uri: { fsPath: "/src/Page.kt" },
+    } as vscode.TextDocument;
+    const position = {
+      character: source.lastIndexOf("KEY"),
+    } as vscode.Position;
+    expect(await provider.provideHover(document, position)).toMatchObject({
+      contents: [{ value: "Hello, World!" }],
+    });
+  });
   function javaDocument(text: string) {
     return {
       getText: () => text,

@@ -49,7 +49,7 @@ export interface JavaCall {
 /**
  * Collects Java syntax shared by the message key providers.
  */
-interface JavaAst {
+export interface JavaAst {
   /**
    * Compilation unit containing imports and package declarations.
    */

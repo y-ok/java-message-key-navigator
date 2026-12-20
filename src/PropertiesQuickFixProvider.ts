@@ -1,8 +1,10 @@
 import * as vscode from "vscode";
+import { messageKeyAt } from "./inference";
 import { decodeJavaString } from "./javaAst";
 import { addPropertyKeyCommand } from "./messageFiles";
 import { outputChannel } from "./outputChannel";
-import { messageFileLabel } from "./utils";
+import { prepareKotlin } from "./source";
+import { getCustomPatterns, messageFileLabel } from "./utils";
 
 /**
  * Offers quick fixes for diagnostics related to missing properties entries.
@@ -33,8 +35,22 @@ export class PropertiesQuickFixProvider implements vscode.CodeActionProvider {
       ) {
         continue;
       }
-      const raw = document.getText(diagnostic.range).replace(/^"(.+)"$/, "$1");
-      const key = decodeJavaString(raw);
+      let key: string | undefined;
+      const path = document.uri?.fsPath;
+      if (path?.endsWith(".kt")) {
+        await prepareKotlin();
+        const source = document.getText();
+        key = messageKeyAt(
+          source,
+          getCustomPatterns(source, path),
+          document.offsetAt(diagnostic.range.start),
+          path,
+        );
+      } else {
+        key = decodeJavaString(
+          document.getText(diagnostic.range).replace(/^"(.+)"$/, "$1"),
+        );
+      }
       if (!key) {
         continue;
       }

@@ -8,6 +8,7 @@ import {
   type KeyLiteral,
 } from "./javaAst";
 import { bundleFormats, outputValues } from "./javaMessageApis";
+import type { SourceCall } from "./source";
 
 /**
  * A lookup may use a fixed number of values, a forwarded array parameter or
@@ -30,7 +31,7 @@ export const textOutput = "textOutput";
 export type Reference = {
   slot: string;
   key: KeyLiteral;
-  call?: JavaCall;
+  call?: SourceCall;
   localCount?: number | "unknown";
 };
 export type JavaFacts = {

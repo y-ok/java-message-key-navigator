@@ -10,8 +10,8 @@ import type { ArgumentCount } from "./javaFlow";
  * @param format Decoded format string.
  * @param values Expressions following the pattern.
  */
-function stringArguments(format: string, values: SyntaxNode[]): SyntaxNode[] {
-  const selected = new Set<SyntaxNode>();
+export function stringArguments<T>(format: string, values: T[]): T[] {
+  const selected = new Set<T>();
   const token = /%(?:(\d+)\$)?([-#+ 0,(<]*)\d*(?:\.\d+)?([tT]?[a-zA-Z]|%)/g;
   let next = 0;
   let previous = -1;

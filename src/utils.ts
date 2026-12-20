@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
+import { isGeneratedSource } from "./source";
 import { messagePatterns, type MessagePattern } from "./inference";
 import { outputChannel } from "./outputChannel";
 import {
@@ -361,10 +362,18 @@ export function getPropertyValue(key: string): string | undefined {
  * Builds message key patterns from Java source and the shared property key
  * index. An empty document yields the default Spring pattern.
  *
- * @param documentText Java source text used for message key inference.
+ * @param documentText Source text used for message key inference.
+ * @param path Source file path.
  */
-export function getCustomPatterns(documentText = ""): MessagePattern[] {
-  return messagePatterns(documentText, propertyKeyIndex(getAllPropertyKeys));
+export function getCustomPatterns(
+  documentText = "",
+  path?: string,
+): MessagePattern[] {
+  return messagePatterns(
+    documentText,
+    propertyKeyIndex(getAllPropertyKeys),
+    path,
+  );
 }
 
 /**
@@ -597,5 +606,8 @@ export function isExcludedFile(filePath: string): boolean {
   ];
   // Normalize path separators so the check works on Windows as well.
   const normalized = filePath.replace(/\\/g, "/");
-  return excludedDirs.some((dir) => normalized.includes(dir));
+  return (
+    excludedDirs.some((dir) => normalized.includes(dir)) ||
+    (normalized.endsWith(".kt") && isGeneratedSource(normalized))
+  );
 }

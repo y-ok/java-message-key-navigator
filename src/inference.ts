@@ -1,4 +1,4 @@
-import { parseJava, type KeyLiteral } from "./javaAst";
+import { type KeyLiteral } from "./javaAst";
 import { projectFlow } from "./projectFlow";
 
 /**
@@ -99,12 +99,14 @@ function supportedTargets(
  *
  * @param source Java source text to inspect.
  * @param definedKeys Keys loaded from the configured properties files.
+ * @param path Source file path.
  */
 export function inferMethodPatterns(
   source: string,
   definedKeys: Set<string>,
+  path?: string,
 ): string[] {
-  const { calls } = parseJava(source);
+  const { calls } = projectFlow.syntax(source, path);
   const ordinary = calls.filter(
     (call) => !call.spring && !consoleMethod.test(call.target),
   );
@@ -127,12 +129,17 @@ export function inferMethodPatterns(
  *
  * @param source Java source text to inspect.
  * @param definedKeys Keys loaded from the configured properties files.
+ * @param path Source file path.
  */
 export function inferAnnotationTargets(
   source: string,
   definedKeys: Set<string>,
+  path?: string,
 ): Set<string> {
-  return supportedTargets(parseJava(source).attributes, definedKeys);
+  return supportedTargets(
+    projectFlow.syntax(source, path).attributes,
+    definedKeys,
+  );
 }
 
 /**
@@ -165,6 +172,7 @@ function annotationPattern(target: string): string {
  * @param methodPatterns Method paths recognized in the document.
  * @param annotationTargets Recognized annotation and attribute pairs.
  * @param context Full document with the edited key cleared, including later declarations.
+ * @param path Source file path.
  * @param definedKeys Loaded keys for matching the typed prefix or a sibling attribute.
  */
 export function matchesInferredCompletionContext(
@@ -173,6 +181,7 @@ export function matchesInferredCompletionContext(
   annotationTargets: Set<string>,
   context?: string,
   definedKeys: ReadonlySet<string> = new Set(),
+  path?: string,
 ): boolean {
   const quote = Math.max(
     lineUntilPosition.lastIndexOf('"'),
@@ -181,13 +190,18 @@ export function matchesInferredCompletionContext(
   if (quote < 0) {
     return false;
   }
-  const closed = lineUntilPosition.slice(0, quote) + '"")';
+  const delimiter =
+    lineUntilPosition.slice(0, quote + 1).endsWith('"""') &&
+    path?.endsWith(".kt")
+      ? '"""'
+      : '"';
+  const closed = lineUntilPosition.slice(0, quote) + '"' + delimiter + ")";
   const source = context ?? closed;
-  const document = parseJava(source);
+  const document = projectFlow.syntax(source, path);
   if (
-    projectFlow.forSource(source)?.starts.has(quote + 1) ||
+    projectFlow.forSource(source, path)?.starts.has(quote + 1) ||
     (source.length === quote + 1 &&
-      projectFlow.forSource(closed)?.starts.has(quote + 1))
+      projectFlow.forSource(closed, path)?.starts.has(quote + 1))
   ) {
     return true;
   }
@@ -205,7 +219,9 @@ export function matchesInferredCompletionContext(
   };
   const call =
     document.calls.find((c) => c.key?.start === quote + 1) ??
-    parseJava(closed).calls.find((c) => c.key?.start === quote + 1);
+    projectFlow
+      .syntax(closed, path)
+      .calls.find((c) => c.key?.start === quote + 1);
   if (call) {
     if (consoleMethod.test(call.target)) {
       return false;
@@ -229,7 +245,7 @@ export function matchesInferredCompletionContext(
   let attributes = document.attributes;
   let current = attributes.find((a) => a.key.start === quote + 1);
   if (!current) {
-    attributes = parseJava(closed).attributes;
+    attributes = projectFlow.syntax(closed, path).attributes;
     current = attributes.find((a) => a.key.start === quote + 1);
   }
   if (!current) {
@@ -263,17 +279,26 @@ export type MessagePattern = RegExp & { readonly target: string };
  *
  * @param source Java source text to inspect.
  * @param definedKeys Keys loaded from the configured properties files.
+ * @param path Source file path.
  */
 export function messagePatterns(
   source: string,
   definedKeys: Set<string>,
+  path?: string,
 ): MessagePattern[] {
-  const methods = new Set(inferMethodPatterns(source, definedKeys));
+  const methods = new Set(inferMethodPatterns(source, definedKeys, path));
   const fallback = "messageSource.getMessage";
-  if (!parseJava(source).calls.some((call) => call.target === fallback)) {
+  if (
+    !projectFlow
+      .syntax(source, path)
+      .calls.some((call) => call.target === fallback)
+  ) {
     methods.add(fallback);
   }
-  const targets = [...methods, ...inferAnnotationTargets(source, definedKeys)];
+  const targets = [
+    ...methods,
+    ...inferAnnotationTargets(source, definedKeys, path),
+  ];
   return targets.map((target) => {
     const expression = target.includes("#")
       ? annotationPattern(target)
@@ -290,16 +315,18 @@ export function messagePatterns(
  * method contains ordinary text. Console output never counts as a reference.
  *
  * @param source Java source text to inspect.
+ * @param path Source file path.
  * @param patterns Inferred targets for validation and navigation. Omit for a reference search.
  */
 export function* messageKeys(
   source: string,
   patterns?: MessagePattern[],
+  path?: string,
 ): Generator<KeyLiteral> {
   const targets =
     patterns && new Set(patterns.map((pattern) => pattern.target));
-  const { calls, attributes } = parseJava(source);
-  const flow = projectFlow.forSource(source);
+  const { calls, attributes } = projectFlow.syntax(source, path);
+  const flow = projectFlow.forSource(source, path);
   for (const call of calls) {
     const match = flow?.calls.get(call);
     if (match) {
@@ -333,14 +360,16 @@ export function* messageKeys(
  *
  * @param source Java source text containing the cursor.
  * @param patterns Method and annotation patterns used to identify keys.
+ * @param path Source file path.
  * @param offset UTF-16 cursor offset in the Java source.
  */
 export function messageKeyAt(
   source: string,
   patterns: MessagePattern[],
   offset: number,
+  path?: string,
 ): string | undefined {
-  for (const key of messageKeys(source, patterns)) {
+  for (const key of messageKeys(source, patterns, path)) {
     if (offset >= key.start && offset <= key.end) {
       return key.value;
     }

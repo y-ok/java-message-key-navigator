@@ -179,6 +179,11 @@ describe("utils.ts", () => {
   });
 
   describe("isExcludedFile", () => {
+    it("Kotlin は生成コードを除外し、通常のソースを対象にする", () => {
+      expect(isExcludedFile("C:\\app\\generated\\Page.kt")).toBe(true);
+      expect(isExcludedFile("/module/src/main/kotlin/Service.kt")).toBe(false);
+    });
+
     for (const [p, ex] of [
       ["/.git/x", true],
       ["C:\\node_modules\\y", true],

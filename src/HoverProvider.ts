@@ -3,6 +3,7 @@ import { messageKeyAt } from "./inference";
 import { addPropertyKeyCommand } from "./messageFiles";
 import { outputChannel } from "./outputChannel";
 import { undefinedKeyMessage } from "./PropertyValidator";
+import { prepareKotlin } from "./source";
 import { getCustomPatterns, getPropertyValue, messageFileLabel } from "./utils";
 
 /**
@@ -17,18 +18,33 @@ export class PropertiesHoverProvider implements vscode.HoverProvider {
    * Offers to add only the missing key under the pointer. A defined key
    * with an empty value does not need another entry.
    *
-   * @param document Java document containing the key reference.
+   * @param document Source document containing the key reference.
    * @param position Cursor position where hover was requested.
    */
   public provideHover(
     document: vscode.TextDocument,
     position: vscode.Position,
   ): vscode.ProviderResult<vscode.Hover> {
+    if (document.uri?.fsPath.endsWith(".kt")) {
+      return prepareKotlin().then(() => this.lookup(document, position));
+    }
+    return this.lookup(document, position);
+  }
+
+  /**
+   * Resolves a key after the appropriate parser is ready.
+   *
+   * @param document Current editor document.
+   * @param position Cursor over the key.
+   */
+  private lookup(document: vscode.TextDocument, position: vscode.Position) {
+    const path = document.uri?.fsPath;
     const text = document.getText();
     const key = messageKeyAt(
       text,
-      getCustomPatterns(text),
+      getCustomPatterns(text, path),
       document.offsetAt(position),
+      path,
     );
     if (!key) {
       return;
@@ -47,7 +63,7 @@ export class PropertiesHoverProvider implements vscode.HoverProvider {
       if (!warning) {
         return;
       }
-      // Keep Java text out of the Markdown label and URL delimiters.
+      // Keep Source text out of the Markdown label and URL delimiters.
       const args = encodeURIComponent(JSON.stringify([key]))
         .replace(/\(/g, "%28")
         .replace(/\)/g, "%29");

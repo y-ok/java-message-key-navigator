@@ -1,3 +1,4 @@
+import { isSource } from "./source";
 import * as vscode from "vscode";
 import { isMessageFile } from "./utils";
 import { section, updateWorkspaceSetting } from "./workspaceSettings";
@@ -186,14 +187,11 @@ export function isPropertiesFile(uri: vscode.Uri): boolean {
  */
 function isSetupEditor(editor: vscode.TextEditor | undefined): boolean {
   const document = editor?.document;
-  return (
-    !!document &&
-    (document.languageId === "java" || isPropertiesFile(document.uri))
-  );
+  return !!document && (isSource(document) || isPropertiesFile(document.uri));
 }
 
 /**
- * Registers message file commands and offers setup when a Java or message
+ * Registers message file commands and offers setup when a source or message
  * file becomes active in an unconfigured single-folder workspace.
  *
  * @param context Extension context used for subscriptions and workspace state.

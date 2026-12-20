@@ -24,11 +24,18 @@ import {
   loadPropertyDefinitions,
   messageFileLabel,
 } from "./utils";
+import {
+  isSource,
+  isGeneratedSource,
+  sourceExcludes,
+  prepareKotlin,
+} from "./source";
 import { isYamlFile } from "./yamlMessages";
 
 /**
- * Include glob used when validating Java sources across the workspace.
+ * Include glob used when validating application sources across the workspace.
  */
+const KOTLIN_PATTERN = "**/*.kt";
 const JAVA_INCLUDE_PATTERN = "**/src/main/java/**/*.java";
 
 /**
@@ -159,9 +166,9 @@ export async function activate(
   const toGlobSignature = (globs: string[]): string => globs.join("\u0000");
 
   /**
-   * Computes a fingerprint used to skip validation of unchanged Java documents.
+   * Computes a fingerprint used to skip validation of unchanged source documents.
    *
-   * @param text Current Java source text.
+   * @param text Current source text.
    */
   const computeTextFingerprint = (text: string): string => {
     let hash = 0;
@@ -172,7 +179,10 @@ export async function activate(
   };
 
   const initialPropertyFileGlobs = getPropertyFileGlobs();
-  const selector = { language: "java", scheme: "file" } as const;
+  const selector: vscode.DocumentSelector = [
+    { language: "java", scheme: "file" },
+    { pattern: KOTLIN_PATTERN, scheme: "file" },
+  ];
   const propertySelector = {
     scheme: "file",
     pattern: "**/*.properties",
@@ -205,7 +215,7 @@ export async function activate(
   let jars: string[] | undefined;
   outputChannel.appendLine("✅ Java Message Key Navigator is now active");
 
-  const javaValidationCache = new Map<string, string>();
+  const sourceValidationCache = new Map<string, string>();
   const validationTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let propertyCacheDirty = false;
   let propertyGlobSignature = toGlobSignature(initialPropertyFileGlobs);
@@ -224,7 +234,7 @@ export async function activate(
   };
 
   /**
-   * Clears key and placeholder diagnostics for a Java document.
+   * Clears key and placeholder diagnostics for a source document.
    *
    * @param uri Document whose diagnostics should be removed.
    */
@@ -234,7 +244,7 @@ export async function activate(
   };
 
   /**
-   * Cancels pending validation for a Java document.
+   * Cancels pending validation for a source document.
    *
    * @param uri Document whose validation timer should be cleared.
    */
@@ -269,24 +279,24 @@ export async function activate(
   };
 
   /**
-   * Validates keys and placeholders in an eligible Java document and returns
+   * Validates keys and placeholders in an eligible source document and returns
    * whether validation ran.
    *
-   * @param document Java document to validate.
+   * @param document Source document to validate.
    * @param force Whether to revalidate an unchanged document.
    */
-  const validateJavaDocument = async (
+  const validateSourceDocument = async (
     document: vscode.TextDocument,
     force = false,
   ): Promise<boolean> => {
-    if (document.languageId !== "java" || isExcludedFile(document.uri.fsPath)) {
+    if (!isSource(document) || isExcludedFile(document.uri.fsPath)) {
       return false;
     }
 
     const cacheKey = document.uri.fsPath;
     const text = document.getText();
     const fingerprint = computeTextFingerprint(text);
-    if (!force && javaValidationCache.get(cacheKey) === fingerprint) {
+    if (!force && sourceValidationCache.get(cacheKey) === fingerprint) {
       return false;
     }
 
@@ -295,34 +305,37 @@ export async function activate(
     if (!propertyFileGlobs.length) {
       return false;
     }
+    if (cacheKey.endsWith(".kt")) {
+      await prepareKotlin();
+    }
     projectFlow.update(cacheKey, text);
     if (!force && projectFlow.pending) {
       await refreshFlows(cacheKey);
     }
-    if (force || unused.tracksJava(document.uri)) {
-      unused.updateJava(cacheKey, text);
+    if (force || unused.tracksSource(document.uri)) {
+      unused.updateSource(cacheKey, text);
     }
     await validateProperties(document, propDiagnostics, propertyFileGlobs, {
       reloadPropertyDefinitions: false,
     });
     await validatePlaceholders(document, phDiagnostics);
-    javaValidationCache.set(cacheKey, fingerprint);
+    sourceValidationCache.set(cacheKey, fingerprint);
     return true;
   };
 
   /**
-   * Opens an eligible Java file and returns whether validation ran.
+   * Opens an eligible source file and returns whether validation ran.
    *
-   * @param uri Java file to open.
+   * @param uri Source file to open.
    * @param force Whether to revalidate an unchanged document.
    */
-  const validateJavaUri = async (uri: vscode.Uri, force = false) => {
-    if (!uri.fsPath.endsWith(".java") || isExcludedFile(uri.fsPath)) {
+  const validateSourceUri = async (uri: vscode.Uri, force: boolean) => {
+    if (!/\.(java|kt)$/.test(uri.fsPath) || isExcludedFile(uri.fsPath)) {
       return false;
     }
     try {
       const document = await vscode.workspace.openTextDocument(uri);
-      return await validateJavaDocument(document, force);
+      return await validateSourceDocument(document, force);
     } catch (err) {
       outputChannel.appendLine(
         `[Error] Failed to validate ${uri.fsPath}: ${err}`,
@@ -332,38 +345,42 @@ export async function activate(
   };
 
   /**
-   * Updates the shared message targets after a scan or Java edit. Recheck
+   * Updates the shared message targets after a scan or source edit. Recheck
    * only their callers, excluding the document already being validated.
    *
    * @param current Path currently being validated, if any.
-   * @param opened Java documents already available during a batch scan.
+   * @param opened Source documents already available during a batch scan.
    */
   const refreshFlows = async (
     current?: string,
     opened?: Map<string, vscode.TextDocument>,
   ): Promise<void> => {
-    const affected = await projectFlow.resolve(async (types) => {
-      const path = current ?? javaValidationCache.keys().next().value!;
-      jars ??= await libraryPaths(vscode.Uri.file(path));
-      return libraries.read(jars, types);
-    });
-    for (const path of affected) {
-      if (path !== current) {
-        const document = opened?.get(path);
-        if (document) {
-          await validateJavaDocument(document, true);
-        } else {
-          await validateJavaUri(vscode.Uri.file(path), true);
+    // A newly resolved Kotlin signature can change the bindings of a
+    // forwarding call. Propagate those changes before publishing diagnostics.
+    do {
+      const affected = await projectFlow.resolve(async (types) => {
+        const path = current ?? sourceValidationCache.keys().next().value!;
+        jars ??= await libraryPaths(vscode.Uri.file(path));
+        return libraries.read(jars, types);
+      });
+      for (const path of affected) {
+        if (path !== current) {
+          const document = opened?.get(path);
+          if (document) {
+            await validateSourceDocument(document, true);
+          } else {
+            await validateSourceUri(vscode.Uri.file(path), true);
+          }
         }
       }
-    }
+    } while (projectFlow.pending);
   };
 
   /**
-   * Rebuilds diagnostics for eligible Java files and returns the counts of
+   * Rebuilds diagnostics for eligible source files and returns the counts of
    * checked, skipped, and discovered files.
    */
-  const validateWorkspaceJavaFiles = async (): Promise<{
+  const validateWorkspaceFiles = async (): Promise<{
     checked: number;
     skipped: number;
     total: number;
@@ -379,29 +396,42 @@ export async function activate(
     const propertyFileGlobs = await refreshProperties();
 
     if (!propertyFileGlobs.length) {
-      javaValidationCache.clear();
+      sourceValidationCache.clear();
       return { checked: 0, skipped: 0, total: 0 };
     }
-    const files = await vscode.workspace.findFiles(
-      JAVA_INCLUDE_PATTERN,
-      JAVA_EXCLUDE_PATTERN,
-    );
+    // Search for Kotlin only once, including test references for the unused
+    // check. Workspaces without Kotlin never initialize the WASM parser.
+    const [files, kotlin] = await Promise.all([
+      vscode.workspace.findFiles(JAVA_INCLUDE_PATTERN, JAVA_EXCLUDE_PATTERN),
+      vscode.workspace.workspaceFolders
+        ? vscode.workspace.findFiles(KOTLIN_PATTERN, sourceExcludes)
+        : [],
+    ]);
+    unused.kotlinFiles.clear();
+    for (const uri of kotlin ?? []) {
+      if (uri.fsPath.endsWith(".kt")) {
+        unused.kotlinFiles.set(uri.fsPath, uri);
+      }
+    }
 
     const found = new Set<string>();
     const opened = new Map<string, vscode.TextDocument>();
     let checked = 0;
     let skipped = 0;
 
-    for (const file of files) {
+    for (const file of [...files, ...unused.kotlinFiles.values()]) {
       if (isExcludedFile(file.fsPath)) {
         continue;
       }
       found.add(file.fsPath);
       try {
         const document = await vscode.workspace.openTextDocument(file);
-        const updated = await validateJavaDocument(document, true);
+        const updated = await validateSourceDocument(document, true);
         if (updated) {
-          if (projectFlow.hasReferences(file.fsPath)) {
+          if (
+            file.fsPath.endsWith(".kt") ||
+            projectFlow.hasReferences(file.fsPath)
+          ) {
             opened.set(file.fsPath, document);
           }
           checked++;
@@ -415,11 +445,11 @@ export async function activate(
       }
     }
 
-    for (const cachedPath of Array.from(javaValidationCache.keys())) {
+    for (const cachedPath of Array.from(sourceValidationCache.keys())) {
       if (found.has(cachedPath)) {
         continue;
       }
-      javaValidationCache.delete(cachedPath);
+      sourceValidationCache.delete(cachedPath);
       const staleUri = vscode.Uri.file(cachedPath);
       clearDiagnosticsForUri(staleUri);
       clearValidationTimer(staleUri);
@@ -430,20 +460,20 @@ export async function activate(
     }
     await unused.finish();
     outputChannel.appendLine(
-      `✅ Validation completed: ${checked} updated, ${skipped} unchanged (${found.size} Java files).`,
+      `✅ Validation completed: ${checked} updated, ${skipped} unchanged (${found.size} source files).`,
     );
     return { checked, skipped, total: found.size };
   };
 
   /**
-   * Reloads property definitions and forces validation of cached Java files.
+   * Reloads property definitions and forces validation of cached source files.
    */
   const revalidateOnPropChange = () => {
     propertyCacheDirty = true;
     return queueValidation(async () => {
       await refreshProperties();
-      for (const fsPath of javaValidationCache.keys()) {
-        await validateJavaUri(vscode.Uri.file(fsPath), true);
+      for (const fsPath of sourceValidationCache.keys()) {
+        await validateSourceUri(vscode.Uri.file(fsPath), true);
       }
       if (projectFlow.pending) {
         await refreshFlows();
@@ -455,12 +485,12 @@ export async function activate(
   /**
    * Schedules validation after the document has been idle for 500 milliseconds.
    *
-   * @param doc Java document that changed.
+   * @param doc Source document that changed.
    */
   const scheduleAll = (doc: vscode.TextDocument) => {
     if (
-      doc.languageId !== "java" ||
-      (isExcludedFile(doc.uri.fsPath) && !unused.tracksJava(doc.uri))
+      !isSource(doc) ||
+      (isExcludedFile(doc.uri.fsPath) && !unused.tracksSource(doc.uri))
     ) {
       return;
     }
@@ -468,11 +498,11 @@ export async function activate(
     const timer = setTimeout(() => {
       validationTimers.delete(doc.uri.fsPath);
       if (isExcludedFile(doc.uri.fsPath)) {
-        unused.updateJava(doc.uri.fsPath, doc.getText());
+        unused.updateSource(doc.uri.fsPath, doc.getText());
         return;
       }
       outputChannel.appendLine("🔍 Re-validating properties and placeholders…");
-      void validateJavaDocument(doc).catch((err) => {
+      void validateSourceDocument(doc).catch((err) => {
         outputChannel.appendLine(
           `[Error] Failed to validate ${doc.uri.fsPath}: ${err}`,
         );
@@ -583,15 +613,20 @@ export async function activate(
     ),
   );
 
-  // Validate all Java files in the workspace.
+  // Validate all source files in the workspace.
   context.subscriptions.push(
     vscode.commands.registerCommand(
       "java-message-key-navigator.validateAll",
       async () => {
         await queueValidation(async () => {
-          const { checked } = await validateWorkspaceJavaFiles();
+          const { checked } = await validateWorkspaceFiles();
+          const unit = unused.kotlinFiles.size
+            ? checked === 1
+              ? "source file"
+              : "source files"
+            : "Java files";
           vscode.window.showInformationMessage(
-            `✅ Validation completed for ${checked} Java files`,
+            `✅ Validation completed for ${checked} ${unit}`,
           );
         });
       },
@@ -639,7 +674,7 @@ export async function activate(
       scheduleAll(e.document);
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (doc.languageId === "java") {
+      if (isSource(doc)) {
         scheduleAll(doc);
         return;
       }
@@ -707,45 +742,52 @@ export async function activate(
       createPropWatchers(globs);
       updateSetup(globs.length > 0);
       void queueValidation(async () => {
-        await validateWorkspaceJavaFiles();
+        await validateWorkspaceFiles();
       });
     }),
   );
 
-  const javaWatcher =
-    vscode.workspace.createFileSystemWatcher(JAVA_INCLUDE_PATTERN);
-  context.subscriptions.push(
-    javaWatcher,
-    javaWatcher.onDidCreate((uri) => {
+  for (const pattern of [JAVA_INCLUDE_PATTERN, KOTLIN_PATTERN]) {
+    const sourceFiles = vscode.workspace.createFileSystemWatcher(pattern);
+    const refresh = (uri: vscode.Uri, created: boolean) => {
+      if (pattern === KOTLIN_PATTERN) {
+        if (isGeneratedSource(uri.fsPath.replace(/\\/g, "/"))) {
+          return;
+        }
+        unused.kotlinFiles.set(uri.fsPath, uri);
+      }
       if (isExcludedFile(uri.fsPath)) {
+        if (pattern === KOTLIN_PATTERN) {
+          void queueValidation(() => unused.refreshSource(uri));
+        }
         return;
       }
       void queueValidation(async () => {
-        await validateJavaUri(uri, true);
-        if (projectFlow.pending) {
+        await validateSourceUri(uri, created);
+        if (created && projectFlow.pending) {
           await refreshFlows();
         }
       });
-    }),
-    javaWatcher.onDidChange((uri) => {
-      if (isExcludedFile(uri.fsPath)) {
-        return;
-      }
-      void queueValidation(async () => {
-        await validateJavaUri(uri);
-      });
-    }),
-    javaWatcher.onDidDelete((uri) => {
-      const cacheKey = uri.fsPath;
-      javaValidationCache.delete(cacheKey);
-      clearValidationTimer(uri);
-      clearDiagnosticsForUri(uri);
-      projectFlow.update(cacheKey);
-      if (projectFlow.pending) {
-        void queueValidation(() => refreshFlows());
-      }
-    }),
-  );
+    };
+    context.subscriptions.push(
+      sourceFiles,
+      sourceFiles.onDidCreate((uri) => refresh(uri, true)),
+      sourceFiles.onDidChange((uri) => refresh(uri, false)),
+      sourceFiles.onDidDelete((uri) => {
+        if (unused.kotlinFiles.delete(uri.fsPath)) {
+          unused.updateSource(uri.fsPath);
+        }
+        const cacheKey = uri.fsPath;
+        sourceValidationCache.delete(cacheKey);
+        clearValidationTimer(uri);
+        clearDiagnosticsForUri(uri);
+        projectFlow.update(cacheKey);
+        if (projectFlow.pending) {
+          void queueValidation(() => refreshFlows());
+        }
+      }),
+    );
+  }
 
   // Include test sources and nonstandard layouts in usage checks.
   const sourceWatcher = vscode.workspace.createFileSystemWatcher("**/*.java");
@@ -758,7 +800,7 @@ export async function activate(
     sourceWatcher.onDidDelete((uri) =>
       queueValidation(async () => {
         clearValidationTimer(uri);
-        unused.updateJava(uri.fsPath);
+        unused.updateSource(uri.fsPath);
       }),
     ),
   );
@@ -768,7 +810,7 @@ export async function activate(
   // Warm the validation cache when a workspace is already open.
   if (vscode.workspace.workspaceFolders?.length) {
     void queueValidation(async () => {
-      await validateWorkspaceJavaFiles();
+      await validateWorkspaceFiles();
       outputChannel.appendLine("✅ Java validation cache warmed up.");
     });
   }

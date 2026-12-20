@@ -5,10 +5,11 @@ import {
   matchesInferredCompletionContext,
 } from "./inference";
 import { propertyKeyIndex } from "./propertyKeyIndex";
+import { prepareKotlin } from "./source";
 import { getAllPropertyKeys, getPropertyValue } from "./utils";
 
 /**
- * Provides message key completions in Java calls and annotations.
+ * Provides message key completions in Java and Kotlin calls and annotations.
  */
 export class MessageKeyCompletionProvider
   implements vscode.CompletionItemProvider
@@ -17,13 +18,17 @@ export class MessageKeyCompletionProvider
    * Returns matching keys for a supported argument or annotation attribute. The
    * unfinished key is excluded when inferring the surrounding context.
    *
-   * @param document Java document being edited.
+   * @param document Source document being edited.
    * @param position Caret position where completion was requested.
    */
   async provideCompletionItems(
     document: vscode.TextDocument,
     position: vscode.Position,
   ) {
+    const path = document.uri?.fsPath;
+    if (path?.endsWith(".kt")) {
+      await prepareKotlin();
+    }
     const text = document.getText();
     const line = document.lineAt(position).text;
     const before = line.substring(0, position.character);
@@ -38,14 +43,19 @@ export class MessageKeyCompletionProvider
       prefix.slice(0, offset - input.length) +
       text.slice(offset + suffix.length);
     const definedKeys = propertyKeyIndex(getAllPropertyKeys);
-    const inferredMethods = inferMethodPatterns(context, definedKeys);
-    const inferredAnnotations = inferAnnotationTargets(context, definedKeys);
+    const inferredMethods = inferMethodPatterns(context, definedKeys, path);
+    const inferredAnnotations = inferAnnotationTargets(
+      context,
+      definedKeys,
+      path,
+    );
     const matchesPattern = matchesInferredCompletionContext(
       prefix,
       inferredMethods,
       inferredAnnotations,
       context,
       definedKeys,
+      path,
     );
 
     if (!matchesPattern) {

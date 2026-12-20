@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import { messageKeys } from "./inference";
 import { outputChannel } from "./outputChannel";
+import { prepareKotlin } from "./source";
 import {
   getCustomPatterns,
   hasInvalidMessageFile,
@@ -11,16 +12,16 @@ import {
 /**
  * Formats the warning shared by validation and the missing-key hover.
  *
- * @param key Decoded Java message key.
+ * @param key Decoded message key.
  */
 export function undefinedKeyMessage(key: string) {
   return `🚨 Undefined message key: '${key}'`;
 }
 
 /**
- * Reports undefined message keys at their literal ranges in the Java source.
+ * Reports undefined message keys at their literal ranges in the source.
  *
- * @param document Java source document to validate.
+ * @param document Source document to validate.
  * @param diagnostics Diagnostic collection receiving undefined key warnings.
  * @param customGlobs File patterns to use instead of the workspace settings.
  * @param options Set `reloadPropertyDefinitions` to false to reuse the cache.
@@ -43,12 +44,16 @@ export async function validateProperties(
     diagnostics.set(document.uri, []);
     return;
   }
+  const path = document.uri?.fsPath;
+  if (path?.endsWith(".kt")) {
+    await prepareKotlin();
+  }
   const text = document.getText();
-  const patterns = getCustomPatterns(text);
+  const patterns = getCustomPatterns(text, path);
   const errors: vscode.Diagnostic[] = [];
   outputChannel.appendLine("🔍 Starting properties validation...");
 
-  for (const { value: key, start, end } of messageKeys(text, patterns)) {
+  for (const { value: key, start, end } of messageKeys(text, patterns, path)) {
     if (isPropertyDefined(key)) {
       continue;
     }

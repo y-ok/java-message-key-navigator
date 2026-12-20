@@ -1,3 +1,4 @@
+import { prepareKotlin, isSource } from "./source";
 import { projectFlow, type PlaceholderUse } from "./projectFlow";
 import type { SyntaxNode } from "@lezer/common";
 import * as vscode from "vscode";
@@ -7,27 +8,31 @@ import { propertyKeyIndex } from "./propertyKeyIndex";
 import { getAllPropertyKeys, getMessageValueForKey } from "./utils";
 
 /**
- * Checks placeholder indices and counts at individual Java key literals.
+ * Checks placeholder indices and counts at individual key literals.
  * For annotation attributes, distinguish a proven argument count from a key
  * printed as text. Unresolved calls retain the existing call-site checks.
  *
- * @param document Java source document to validate.
+ * @param document Source document to validate.
  * @param collection Diagnostic collection receiving placeholder diagnostics.
  */
 export async function validatePlaceholders(
   document: vscode.TextDocument,
   collection: vscode.DiagnosticCollection,
 ) {
-  if (document.languageId !== "java") {
+  if (!isSource(document)) {
     return;
   }
   const diagnostics: vscode.Diagnostic[] = [];
+  const path = document.uri?.fsPath;
+  if (path?.endsWith(".kt")) {
+    await prepareKotlin();
+  }
   const text = document.getText();
   const keys = propertyKeyIndex(getAllPropertyKeys);
-  const methods = new Set(inferMethodPatterns(text, keys));
-  const ast = parseJava(text);
+  const methods = new Set(inferMethodPatterns(text, keys, path));
+  const ast = projectFlow.syntax(text, path);
 
-  const flow = projectFlow.forSource(text);
+  const flow = projectFlow.forSource(text, path);
   const check = async (
     key: KeyLiteral,
     supplied: JavaCall | PlaceholderUse,
@@ -75,7 +80,7 @@ export async function validatePlaceholders(
             document,
             text,
             supplied,
-            ast.arrayReturns,
+            parseJava(text).arrayReturns,
             expected,
           )
         : supplied;
@@ -95,7 +100,15 @@ export async function validatePlaceholders(
     // Separate keys in one wrapper do not share a predictable argument list.
     const supplied =
       matches && matches.length > 1 ? "unknown" : flow?.counts.get(key.start);
-    await check(key, supplied ?? (call.args.length === 1 ? 0 : call));
+    await check(
+      key,
+      supplied ??
+        ("supplied" in call
+          ? call.supplied
+          : call.args.length === 1
+            ? 0
+            : call),
+    );
   }
   if (flow?.counts.size) {
     for (const { key } of ast.attributes) {
@@ -117,7 +130,7 @@ export async function validatePlaceholders(
  * is unknown. For Spring calls with three or four arguments, only the second
  * argument supplies values. A null array counts as zero.
  *
- * @param document Java document used to resolve exception types.
+ * @param document Source document used to resolve exception types.
  * @param text Source text matching the argument offsets.
  * @param call Message invocation including the key argument.
  * @param returns Array lengths indexed by helper name and parameter count.
@@ -228,7 +241,7 @@ function isLikelyExceptionArg(arg: string): boolean {
  * Checks whether a trailing argument resolves to a throwable type. Returns
  * `false` if VS Code cannot resolve the type.
  *
- * @param document Java source document containing the invocation.
+ * @param document Source document containing the invocation.
  * @param queryOffset UTF-16 offset of the argument in the document.
  */
 async function isThrowableArgument(
@@ -350,7 +363,7 @@ function isLocationLink(
  * Finds the first class or record declaration within five lines of the type
  * definition location.
  *
- * @param document Java document containing the type definition.
+ * @param document Source document containing the type definition.
  * @param aroundLine Zero-based line reported by the type definition provider.
  */
 function findTypeDeclaration(

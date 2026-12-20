@@ -1,3 +1,4 @@
+import { prepareKotlin } from "./source";
 import * as vscode from "vscode";
 import { messageKeyAt } from "./inference";
 import { outputChannel } from "./outputChannel";
@@ -15,7 +16,7 @@ export class PropertiesDefinitionProvider implements vscode.DefinitionProvider {
    * Refreshes the property cache and returns the first definition of the key
    * under the cursor, or `null` if no definition is found.
    *
-   * @param document Java document containing the key reference.
+   * @param document Source document containing the key reference.
    * @param position Cursor position where definition lookup was requested.
    */
   public async provideDefinition(
@@ -30,11 +31,16 @@ export class PropertiesDefinitionProvider implements vscode.DefinitionProvider {
       .get<string[]>("propertyFileGlobs", []);
     await loadPropertyDefinitions(customProps);
 
+    const path = document.uri?.fsPath;
+    if (path?.endsWith(".kt")) {
+      await prepareKotlin();
+    }
     const text = document.getText();
     const key = messageKeyAt(
       text,
-      getCustomPatterns(text),
+      getCustomPatterns(text, path),
       document.offsetAt(position),
+      path,
     );
     if (!key) {
       return null;

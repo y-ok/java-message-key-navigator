@@ -1,7 +1,7 @@
-import { projectFlow } from "../src/projectFlow";
 import { strict as assert } from "assert";
 import type { CompletionItem, Position, TextDocument } from "vscode";
 import { MessageKeyCompletionProvider } from "../src/CompletionProvider";
+import { projectFlow } from "../src/projectFlow";
 import { invalidatePropertyKeyIndex } from "../src/propertyKeyIndex";
 import * as utils from "../src/utils";
 
@@ -98,6 +98,62 @@ describe("MessageKeyCompletionProvider inference mode", () => {
       expect(items?.map((item) => item.insertText)).toEqual(expected);
     },
   );
+
+  it.each([
+    ['messageSource.getMessage("MSG_S|', ["MSG_START"]],
+    ['messageSource.getMessage("""MSG_E|""", null, locale)', ["MSG_END"]],
+    ['@Log(start = "MSG_E|") class A', ["MSG_END"]],
+    ['println("MSG_|")', undefined],
+    ['// messageSource.getMessage("MSG_|")', undefined],
+  ])(
+    "Kotlin の編集中のキーを文脈に合わせて補完する（%s）",
+    async (source, expected) => {
+      const text = source.replace("|", "");
+      const document = {
+        uri: { fsPath: "/src/Page.kt" },
+        getText: () => text,
+        lineAt: () => ({ text }),
+        offsetAt: () => source.indexOf("|"),
+      } as unknown as TextDocument;
+      const items = await provider.provideCompletionItems(document, {
+        line: 0,
+        character: source.indexOf("|"),
+      } as Position);
+      expect(items?.map((item) => item.insertText)).toEqual(expected);
+    },
+  );
+
+  it("初回の空の名前付き引数でも独自関数のキーだけを補完する", async () => {
+    const { prepareKotlin } = await import("../src/source");
+    await prepareKotlin();
+    projectFlow.reset();
+    try {
+      projectFlow.update(
+        "Utils.kt",
+        "fun label(level:String, key:String) = messageSource.getMessage(key, null, locale)",
+      );
+      await projectFlow.resolve(async () => []);
+      const text = 'label(key="", level="")';
+      const document = {
+        uri: { fsPath: "/src/Page.kt" },
+        getText: () => text,
+        lineAt: () => ({ text }),
+        offsetAt: (pos: Position) => pos.character,
+      } as unknown as TextDocument;
+      const complete = (name: string) =>
+        provider.provideCompletionItems(document, {
+          line: 0,
+          character: text.indexOf(name) + name.length + 2,
+        } as Position);
+      expect((await complete("key"))?.map((item) => item.insertText)).toEqual([
+        "MSG_START",
+        "MSG_END",
+      ]);
+      expect(await complete("level")).toBeUndefined();
+    } finally {
+      projectFlow.reset();
+    }
+  });
 
   it("returns completion items when inferred method context matches", async () => {
     const fullText = [

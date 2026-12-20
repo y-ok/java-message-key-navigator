@@ -92,6 +92,22 @@ describe("メッセージファイルの自動検索と登録", () => {
     (isMessageFile as jest.Mock).mockReturnValue(false);
   });
 
+  it.each([
+    ["App.kt", "plaintext", 1],
+    ["Page.kt", "kotlin", 1],
+    ["build.gradle.kts", "kotlin", 0],
+  ] as const)(
+    "初期設定の案内を拡張子で判定する（%s）",
+    (name, languageId, count) => {
+      mockWindow.activeTextEditor.document = {
+        languageId,
+        uri: { scheme: "file", fsPath: "/project/" + name },
+      };
+      register();
+      expect(mockWindow.showInformationMessage).toHaveBeenCalledTimes(count);
+    },
+  );
+
   it.each([true, false])(
     "起動後に Java が開かれた時点の設定で案内する (設定済み=%s)",
     (configured) => {

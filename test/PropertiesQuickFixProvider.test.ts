@@ -48,6 +48,27 @@ describe("PropertiesQuickFixProvider.provideCodeActions", () => {
     range = {}; // ダミー範囲
   });
 
+  it("Kotlin で定数名を使っても定数の値を追加対象にする", async () => {
+    const source =
+      'const val NOT_FOUND = "errors.missing"\nfun run() = messageSource.getMessage(NOT_FOUND, null, locale)';
+    doc = {
+      uri: { fsPath: "App.kt" },
+      getText: () => source,
+      offsetAt: () => source.lastIndexOf("NOT_FOUND"),
+    };
+    context = {
+      diagnostics: [
+        {
+          code: "undefinedMessageKey",
+          message: "🚨 Undefined message key: 'errors.missing'",
+          range: { intersection: () => range },
+        },
+      ],
+    };
+    const actions = await provider.provideCodeActions(doc, range, context);
+    expect(actions[0].command?.arguments).toEqual(["errors.missing"]);
+  });
+
   it("returns empty when no diagnostics", async () => {
     context = { diagnostics: [] };
     const actions = await provider.provideCodeActions(doc, range, context);
