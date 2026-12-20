@@ -77,7 +77,6 @@ jest.mock("../src/PropertiesQuickFixProvider");
 jest.mock("../src/HoverProvider");
 jest.mock("../src/DefinitionProvider");
 
-// ===== 依存モジュールimport（jest.mockより後）=====
 import * as PropertyValidator from "../src/PropertyValidator";
 import * as diagnostic from "../src/diagnostic";
 import { activate } from "../src/extension";
@@ -131,6 +130,26 @@ describe("activate", () => {
       expect.anything(),
     );
     expect(utils.addPropertyKey).not.toHaveBeenCalled();
+  });
+
+  it("手動 glob に一致した JSON をキー追加の候補に含めない", async () => {
+    mockWorkspace.getConfiguration.mockReturnValue({
+      get: () => ["src/main/resources/messages.*"],
+    });
+    const allowed = { fsPath: "/project/src/main/resources/messages.yml" };
+    findFiles.mockResolvedValue([
+      { fsPath: "/project/src/main/resources/messages.json" },
+      allowed,
+    ]);
+    await activate(context);
+    const handler = registerCommand.mock.calls.find(([name]) =>
+      name.endsWith(".addPropertyKey"),
+    )[1];
+    await handler("NEW");
+    expect(showQuickPick).toHaveBeenCalledWith(
+      [{ label: allowed.fsPath, uri: allowed }],
+      expect.anything(),
+    );
   });
 
   it("プロバイダとコマンドがすべて登録される", async () => {

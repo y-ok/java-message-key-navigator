@@ -1,6 +1,7 @@
 import * as vscode from "vscode";
 import type { JavaCall, KeyLiteral } from "./javaAst";
 import type { ArgumentCount } from "./javaFlow";
+import { isYamlFile } from "./yamlMessages";
 
 export type KotlinCall = {
   target: string;
@@ -28,6 +29,15 @@ export function isSource(document: vscode.TextDocument) {
 export function prepareKotlin(): Promise<void> {
   const kotlin: typeof import("./kotlin") = require("./kotlin");
   return kotlin.initialize();
+}
+
+/**
+ * Accepts only message formats supported by the file reader and editor.
+ *
+ * @param filePath Path returned by a glob or passed to the add command.
+ */
+export function isMessagePath(filePath: string) {
+  return filePath.endsWith(".properties") || isYamlFile(filePath);
 }
 
 /**

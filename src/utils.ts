@@ -7,7 +7,7 @@ import {
   invalidatePropertyKeyIndex,
   propertyKeyIndex,
 } from "./propertyKeyIndex";
-import { isGeneratedSource, sourcePath } from "./source";
+import { isGeneratedSource, isMessagePath, sourcePath } from "./source";
 import {
   insertYamlMessage,
   isYamlFile,
@@ -229,8 +229,8 @@ async function resolvePropertyFiles(globs: string[]): Promise<vscode.Uri[]> {
     )) {
       // Keep legacy properties-only selections isolated from other formats.
       if (
-        pattern.endsWith(".properties") &&
-        !uri.fsPath.endsWith(".properties")
+        !isMessagePath(uri.fsPath) ||
+        (pattern.endsWith(".properties") && !uri.fsPath.endsWith(".properties"))
       ) {
         continue;
       }
@@ -430,8 +430,28 @@ function insertPropertyMessage(
     .replace(/[\\:= \t\f]|^[#!]/g, "\\$&")
     .replace(/\r/g, "\\r")
     .replace(/\n/g, "\\n");
-  allLines.splice(line, 0, `${escapedKey}=`);
-  return { text: allLines.join(eol), line, escapedKey };
+  const entry = escapedKey + "=";
+  const append = line === allLines.length;
+  let offset = raw.length;
+  if (!append) {
+    offset = 0;
+    for (let i = 0; i < line; i++) {
+      offset = raw.indexOf("\n", offset) + 1;
+    }
+  }
+  const addition = append ? eol + entry : entry + eol;
+  const text = raw.slice(0, offset) + addition + raw.slice(offset);
+  // A final continuation can swallow the new line even though the write succeeds.
+  const updated = parseProperties(text.split(/\r?\n/)).entries;
+  if (
+    updated.get(key)?.value !== "" ||
+    !Array.from(entries).every(
+      ([name, old]) => updated.get(name)?.value === old.value,
+    )
+  ) {
+    return;
+  }
+  return { text, offset, addition, line, escapedKey };
 }
 
 /**
@@ -454,6 +474,12 @@ export async function addPropertyKey(key: string, fileToUse: string) {
     }
     targetPath = uris[0].fsPath;
   }
+  if (!isMessagePath(targetPath)) {
+    vscode.window.showErrorMessage(
+      "Select a .properties, .yml or .yaml message file.",
+    );
+    return;
+  }
   if (!fs.existsSync(targetPath)) {
     vscode.window.showErrorMessage(`❌ Property file not found: ${targetPath}`);
     return;
@@ -472,32 +498,39 @@ export async function addPropertyKey(key: string, fileToUse: string) {
     return;
   }
 
-  const openYaml =
-    yaml &&
-    vscode.workspace.textDocuments?.find(
-      (doc) => doc.uri.scheme === "file" && doc.uri.fsPath === targetPath,
+  const openDocument = vscode.workspace.textDocuments?.find(
+    (doc) => doc.uri.scheme === "file" && doc.uri.fsPath === targetPath,
+  );
+  if (
+    openDocument &&
+    (openDocument.isDirty || openDocument.getText() !== raw)
+  ) {
+    vscode.window.showWarningMessage(
+      `Cannot safely add "${key}" to ${label}. Save or reload the file first.`,
     );
+    return;
+  }
   const insertion = yaml
-    ? !(openYaml && (openYaml.isDirty || openYaml.getText() !== raw)) &&
-      insertYamlMessage(raw, yaml, key)
+    ? insertYamlMessage(raw, yaml, key)
     : insertPropertyMessage(raw, allLines, entries, key);
   if (!insertion) {
     vscode.window.showWarningMessage(
-      `Cannot safely add "${key}" to ${label}. Check the YAML structure and save any pending edits.`,
+      `Cannot safely add "${key}" to ${label}. Check the file structure and save any pending edits.`,
     );
     return;
   }
   const { line: insertIdx } = insertion;
-  if (openYaml && "addition" in insertion) {
-    // An external file write can move the cursor again when VS Code reloads
-    // the buffer. Apply the insertion before positioning the caret.
+  if (openDocument) {
     const edit = new vscode.WorkspaceEdit();
     edit.insert(
-      openYaml.uri,
-      openYaml.positionAt(insertion.offset),
+      openDocument.uri,
+      openDocument.positionAt(insertion.offset),
       insertion.addition,
     );
-    if (!(await vscode.workspace.applyEdit(edit)) || !(await openYaml.save())) {
+    if (
+      !(await vscode.workspace.applyEdit(edit)) ||
+      !(await openDocument.save())
+    ) {
       vscode.window.showWarningMessage(`Could not save "${key}" in ${label}.`);
       return;
     }

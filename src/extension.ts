@@ -17,6 +17,7 @@ import { initializeOutputChannel, outputChannel } from "./outputChannel";
 import { projectFlow } from "./projectFlow";
 import {
   isGeneratedSource,
+  isMessagePath,
   isSource,
   prepareKotlin,
   sourceExcludes,
@@ -562,7 +563,9 @@ export async function activate(
         for (const glob of globs) {
           const found = await vscode.workspace.findFiles(glob);
           for (const uri of found) {
-            uris.set(uri.fsPath, uri);
+            if (isMessagePath(uri.fsPath)) {
+              uris.set(uri.fsPath, uri);
+            }
           }
         }
         if (uris.size === 0) {

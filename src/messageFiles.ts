@@ -1,6 +1,6 @@
 import { isAbsolute } from "node:path";
 import * as vscode from "vscode";
-import { isSource } from "./source";
+import { isMessagePath, isSource } from "./source";
 import { isMessageFile } from "./utils";
 import { section, updateWorkspaceSetting } from "./workspaceSettings";
 import { isYamlFile } from "./yamlMessages";
@@ -186,10 +186,7 @@ async function manage(action: "pick" | "toggle" | "folder", uri?: vscode.Uri) {
  * @param uri Document URI to check.
  */
 export function isPropertiesFile(uri: vscode.Uri): boolean {
-  return (
-    uri.scheme === "file" &&
-    (uri.fsPath.endsWith(".properties") || isYamlFile(uri.fsPath))
-  );
+  return uri.scheme === "file" && isMessagePath(uri.fsPath);
 }
 
 /**

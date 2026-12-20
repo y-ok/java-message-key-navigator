@@ -110,6 +110,111 @@ describe("utils.ts", () => {
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
+  describe("メッセージファイルの安全な更新", () => {
+    it("広い glob に一致した JSON は読み込まず、絶対パスで直接指定しても変更しない", async () => {
+      const raw = '{"title":"Welcome"}';
+      const json = writeFile("messages.json", raw);
+      const properties = writeFile("messages.properties", "MSG=OK");
+      const yaml = writeFile("messages.yml", "LABEL: Title");
+      globs = ["messages.*"];
+      findFiles(json, properties, yaml);
+      await loadPropertyDefinitions();
+      expect(getAllPropertyKeys()).toEqual(["MSG", "LABEL"]);
+      expect(isMessageFile(vscode.Uri.file(json))).toBe(false);
+      await addPropertyKey("NEW", json);
+      expect(fs.readFileSync(json, "utf8")).toBe(raw);
+      expect(vscode.window.showErrorMessage).toHaveBeenCalledTimes(1);
+      expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+      expect(vscode.workspace.openTextDocument).not.toHaveBeenCalled();
+    });
+
+    it("末尾に未完の継続行があれば追加を拒否し、ファイルとキャッシュを維持する", async () => {
+      const raw = "MAIN=hello\\";
+      const file = writeFile("messages.properties", raw);
+      globs = ["messages.properties"];
+      findFiles(file);
+      await loadPropertyDefinitions();
+      await addPropertyKey("NEXT", file);
+      expect(fs.readFileSync(file, "utf8")).toBe(raw);
+      expect(isPropertyDefined("NEXT")).toBe(false);
+      expect(vscode.window.showWarningMessage).toHaveBeenCalledTimes(1);
+      expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+      expect(vscode.window.showTextDocument).not.toHaveBeenCalled();
+    });
+
+    it("末尾の二重バックスラッシュは保持し、独立したキーを追加する", async () => {
+      const raw = "MAIN=hello\\\\";
+      const file = writeFile("messages.properties", raw);
+      await addPropertyKey("NEXT", file);
+      expect(fs.readFileSync(file, "utf8")).toBe(raw + "\nNEXT=");
+      findFiles(file);
+      await loadPropertyDefinitions(["messages.properties"]);
+      expect(getPropertyValue("MAIN")).toBe("hello\\");
+      expect(getPropertyValue("NEXT")).toBe("");
+    });
+
+    it.each([true, false])(
+      "未保存またはディスクと異なる properties には書き込まない（isDirty=%s）",
+      async (isDirty) => {
+        const file = writeFile("messages.properties", "A=old");
+        const workspace = vscode.workspace as any;
+        const save = jest.fn();
+        workspace.textDocuments = [
+          {
+            uri: { scheme: "file", fsPath: file },
+            isDirty,
+            getText: () => "A=unsaved",
+            save,
+          },
+        ];
+        try {
+          await addPropertyKey("B", file);
+          expect(fs.readFileSync(file, "utf8")).toBe("A=old");
+          expect(save).not.toHaveBeenCalled();
+          expect(vscode.window.showWarningMessage).toHaveBeenCalledTimes(1);
+          expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+          expect(isPropertyDefined("B")).toBe(false);
+        } finally {
+          delete workspace.textDocuments;
+        }
+      },
+    );
+
+    it("開いている properties の既存行を置き換えず、エディターに挿入して保存する", async () => {
+      const raw = "A=first\r\nC=third";
+      const file = writeFile("messages.properties", raw);
+      const workspace = vscode.workspace as any;
+      const api = vscode as any;
+      const uri = { scheme: "file", fsPath: file };
+      const insert = jest.fn();
+      const save = jest.fn().mockResolvedValue(true);
+      const positionAt = jest.fn().mockReturnValue(new vscode.Position(1, 0));
+      workspace.textDocuments = [
+        { uri, getText: () => raw, isDirty: false, positionAt, save },
+      ];
+      workspace.applyEdit = jest.fn().mockResolvedValue(true);
+      api.WorkspaceEdit = class {
+        insert = insert;
+      };
+      try {
+        await addPropertyKey("B", file);
+        expect(positionAt).toHaveBeenCalledWith(raw.indexOf("C="));
+        expect(insert).toHaveBeenCalledWith(
+          uri,
+          new vscode.Position(1, 0),
+          "B=\r\n",
+        );
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(fs.readFileSync(file, "utf8")).toBe(raw);
+        expect(getPropertyValue("B")).toBe("");
+      } finally {
+        delete workspace.textDocuments;
+        delete workspace.applyEdit;
+        delete api.WorkspaceEdit;
+      }
+    });
+  });
+
   it("properties の値を一度だけ復号し、Unicode 表記の引数とバックスラッシュを区別する", async () => {
     globs = ["messages.properties"];
     findFiles(
