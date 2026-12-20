@@ -159,16 +159,22 @@ export async function activate(
   };
 
   const initialPropertyFileGlobs = getPropertyFileGlobs();
-  await loadPropertyDefinitions(initialPropertyFileGlobs);
-
-  outputChannel.appendLine("✅ Java Message Key Navigator is now active");
-
   const selector = { language: "java", scheme: "file" } as const;
   const propDiagnostics =
     vscode.languages.createDiagnosticCollection("messages");
   const phDiagnostics =
     vscode.languages.createDiagnosticCollection("placeholders");
-  context.subscriptions.push(propDiagnostics, phDiagnostics);
+  const duplicateDiagnostics = vscode.languages.createDiagnosticCollection(
+    "duplicatePropertyKeys",
+  );
+  context.subscriptions.push(
+    propDiagnostics,
+    phDiagnostics,
+    duplicateDiagnostics,
+  );
+
+  await loadPropertyDefinitions(initialPropertyFileGlobs, duplicateDiagnostics);
+  outputChannel.appendLine("✅ Java Message Key Navigator is now active");
 
   const javaValidationCache = new Map<string, string>();
   const validationTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -221,7 +227,7 @@ export async function activate(
     const propertyFileGlobs = getPropertyFileGlobs();
     const nextSignature = toGlobSignature(propertyFileGlobs);
     if (propertyCacheDirty || propertyGlobSignature !== nextSignature) {
-      await loadPropertyDefinitions(propertyFileGlobs);
+      await loadPropertyDefinitions(propertyFileGlobs, duplicateDiagnostics);
       propertyGlobSignature = nextSignature;
       propertyCacheDirty = false;
     }

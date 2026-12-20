@@ -78,10 +78,10 @@ jest.mock("../src/HoverProvider");
 jest.mock("../src/DefinitionProvider");
 
 // ===== 依存モジュールimport（jest.mockより後）=====
-import * as utils from "../src/utils";
 import * as PropertyValidator from "../src/PropertyValidator";
 import * as diagnostic from "../src/diagnostic";
 import { activate } from "../src/extension";
+import * as utils from "../src/utils";
 
 describe("activate", () => {
   let context: any;
@@ -143,7 +143,14 @@ describe("activate", () => {
       true,
     );
     assert.strictEqual(registerCommand.mock.calls.length > 0, true);
-    assert.strictEqual(createDiagnosticCollection.mock.calls.length, 2);
+    expect(createDiagnosticCollection.mock.calls).toEqual([
+      ["messages"],
+      ["placeholders"],
+      ["duplicatePropertyKeys"],
+    ]);
+    for (const { value } of createDiagnosticCollection.mock.results) {
+      expect(context.subscriptions).toContain(value);
+    }
   });
 
   it("プロパティファイル追加: globsが未設定なら警告", async () => {
@@ -501,7 +508,10 @@ describe("activate", () => {
 
     await validateAllHandler();
 
-    expect(utils.loadPropertyDefinitions).toHaveBeenCalledWith(globs);
+    expect(utils.loadPropertyDefinitions).toHaveBeenCalledWith(
+      globs,
+      createDiagnosticCollection.mock.results[2].value,
+    );
     assert.strictEqual(openTextDocument.mock.calls.length, 2);
     assert.strictEqual(
       (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,

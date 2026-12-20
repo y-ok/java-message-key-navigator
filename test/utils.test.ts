@@ -1,7 +1,7 @@
+import { strict as assert } from "assert";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { strict as assert } from "assert";
 import * as vscode from "vscode";
 import { outputChannel } from "../src/outputChannel";
 
@@ -48,18 +48,18 @@ jest.mock("../src/outputChannel", () => ({
 }));
 
 import {
-  loadPropertyDefinitions,
-  isMessageFile,
-  getAllPropertyKeys,
-  getPropertyValue,
-  isPropertyDefined,
-  getCustomPatterns,
-  findPropertyLocation,
-  isExcludedFile,
   addPropertyKey,
   findPropertiesFiles,
-  readPropertiesFile,
+  findPropertyLocation,
+  getAllPropertyKeys,
+  getCustomPatterns,
   getMessageValueForKey,
+  getPropertyValue,
+  isExcludedFile,
+  isMessageFile,
+  isPropertyDefined,
+  loadPropertyDefinitions,
+  readPropertiesFile,
 } from "../src/utils";
 
 describe("utils.ts", () => {
@@ -248,6 +248,28 @@ describe("utils.ts", () => {
       });
     });
 
+    it("行をまたぐキーは続きの行までを定義範囲とし、値末尾の二重バックスラッシュは行をつながない", async () => {
+      globs = ["app.properties"];
+      const file = writeFile(
+        "app.properties",
+        ["path=dir\\\\", "  user.\\", "\tname=Display", "user\\tid=Tab"].join(
+          "\n",
+        ),
+      );
+      findFiles(file);
+      await loadPropertyDefinitions();
+
+      expect(getPropertyValue("user.name")).toBe("Display");
+      expect(getPropertyValue("user\tid")).toBe("Tab");
+      expect(await findPropertyLocation("user.name")).toEqual({
+        filePath: file,
+        range: new vscode.Range(
+          new vscode.Position(1, 2),
+          new vscode.Position(2, 5),
+        ),
+      });
+    });
+
     it("異なるファイルの同一キーは最初に設定したファイルを読み込み前後とも優先する", async () => {
       globs = ["custom.properties", "base.properties"];
       const custom = writeFile(globs[0], "title=\nhello=Welcome {0}");
@@ -340,6 +362,45 @@ describe("utils.ts", () => {
         '⚠️ "aaa" already exists in app.properties.',
       );
       assert.strictEqual(fs.readFileSync(file, "utf8"), "aaa=1\nccc=3");
+    });
+
+    it.each(["title:First", "title First", "t\\u0069tle=First"])(
+      "既存の定義が %s でも同じキーの追加を拒否する",
+      async (source) => {
+        fs.writeFileSync(file, source);
+        await addPropertyKey("title", file);
+        expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
+          expect.stringContaining('"title" already exists'),
+        );
+        expect(fs.readFileSync(file, "utf8")).toBe(source);
+        expect(vscode.workspace.openTextDocument).not.toHaveBeenCalled();
+      },
+    );
+
+    it("別ファイルだけに存在するキーは追加できる", async () => {
+      const other = writeFile("other.properties", "bbb=Existing");
+      findFiles(file, other);
+      await loadPropertyDefinitions(["*.properties"]);
+      await addPropertyKey("bbb", file);
+
+      expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
+      expect(fs.readFileSync(file, "utf8")).toBe("aaa=1\nbbb=\nccc=3");
+      expect(fs.readFileSync(other, "utf8")).toBe("bbb=Existing");
+    });
+
+    it("キーに含まれる区切り記号はエスケープし、保存後も既存キーと区別する", async () => {
+      fs.writeFileSync(file, "option=base");
+      await addPropertyKey("option=a", file);
+      expect(fs.readFileSync(file, "utf8")).toBe("option=base\noption\\=a=");
+      expect(editor.selection).toEqual(
+        new vscode.Selection(
+          new vscode.Position(1, 10),
+          new vscode.Position(1, 10),
+        ),
+      );
+      await loadPropertyDefinitions(["app.properties"]);
+      expect(getPropertyValue("option")).toBe("base");
+      expect(getPropertyValue("option=a")).toBe("");
     });
 
     it("辞書順に挿入して再度開き、値の入力位置にカーソルを移動する", async () => {

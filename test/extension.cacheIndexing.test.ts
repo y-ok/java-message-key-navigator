@@ -1,4 +1,8 @@
 import { strict as assert } from "assert";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import type { Diagnostic, Position, Range, Uri } from "vscode";
 
 const JAVA_INCLUDE_PATTERN = "**/src/main/java/**/*.java";
 const JAVA_EXCLUDE_PATTERN =
@@ -32,7 +36,8 @@ let onChangeDocCb: ((e: { document: any }) => void) | undefined;
 let onSaveDocCb: ((doc: any) => void) | undefined;
 let onCloseDocCb: ((doc: any) => void) | undefined;
 let onConfigChangeCb:
-  ((e: { affectsConfiguration: (key: string) => boolean }) => void) | undefined;
+  | ((e: { affectsConfiguration: (key: string) => boolean }) => void)
+  | undefined;
 let onActiveEditorCb: ((ed: { document: any } | undefined) => void) | undefined;
 let watcherCreateCb: ((uri: any) => void) | undefined;
 let watcherChangeCb: ((uri: any) => void) | undefined;
@@ -89,16 +94,29 @@ jest.mock("vscode", () => ({
   CodeActionKind: {
     QuickFix: "quickfix",
   },
-  Position: jest.fn().mockImplementation((line: number, character: number) => ({
-    line,
-    character,
-  })),
+  DiagnosticSeverity: { Warning: 1 },
+  Diagnostic: class {
+    constructor(
+      public range: Range,
+      public message: string,
+      public severity: number,
+    ) {}
+  },
+  Position: class {
+    constructor(
+      public line: number,
+      public character: number,
+    ) {}
+  },
   Selection: jest
     .fn()
     .mockImplementation((start: any, end: any) => ({ start, end })),
-  Range: jest
-    .fn()
-    .mockImplementation((start: any, end: any) => ({ start, end })),
+  Range: class {
+    constructor(
+      public start: Position,
+      public end: Position,
+    ) {}
+  },
 }));
 
 jest.mock("../src/outputChannel", () => ({
@@ -149,10 +167,10 @@ jest.mock("../src/PropertiesQuickFixProvider", () => {
   };
 });
 
-import * as utils from "../src/utils";
 import * as PropertyValidator from "../src/PropertyValidator";
 import * as diagnostic from "../src/diagnostic";
 import { activate } from "../src/extension";
+import * as utils from "../src/utils";
 
 function disposable() {
   return { dispose: jest.fn() };
@@ -266,6 +284,211 @@ describe("activate cache/index behavior (additional cases)", () => {
       undefined,
     );
     (diagnostic.validatePlaceholders as jest.Mock).mockResolvedValue(undefined);
+  });
+
+  describe("メッセージファイル内の重複キー", () => {
+    let directory: string;
+    let file: string;
+    const warnings = new Map<string, Diagnostic[]>();
+    const actualUtils =
+      jest.requireActual<typeof import("../src/utils")>("../src/utils");
+
+    beforeEach(() => {
+      directory = fs.mkdtempSync(path.join(os.tmpdir(), "jmk-duplicates-"));
+      file = path.join(directory, "messages.properties");
+      warnings.clear();
+      jest
+        .mocked(utils.loadPropertyDefinitions)
+        .mockImplementation(actualUtils.loadPropertyDefinitions);
+      findFiles.mockImplementation(async (glob: string) =>
+        glob === "messages.properties" && fs.existsSync(file)
+          ? [{ fsPath: file }]
+          : [],
+      );
+      createDiagnosticCollection.mockImplementation((name: string) => {
+        const entries = name === "duplicatePropertyKeys" ? warnings : new Map();
+        return {
+          clear: () => entries.clear(),
+          set: (uri: Uri, diagnostics: Diagnostic[]) =>
+            entries.set(uri.fsPath, diagnostics),
+          delete: (uri: Uri) => entries.delete(uri.fsPath),
+          dispose: () => entries.clear(),
+        };
+      });
+    });
+
+    afterEach(() => {
+      fs.rmSync(directory, { recursive: true, force: true });
+    });
+
+    it("起動時に2回目以降のキーだけに警告し、最初の定義行を示す", async () => {
+      fs.writeFileSync(
+        file,
+        [
+          "# title=comment",
+          "title=First",
+          "  ! title=ignored",
+          "",
+          "  title = First",
+          "Title=Different key",
+          "\ttitle=Last=Value",
+        ].join("\r\n"),
+      );
+      await activate(context);
+
+      expect(warnings.get(file)).toMatchObject(
+        [4, 6].map((line, index) => ({
+          code: "duplicatePropertyKey",
+          severity: 1,
+          message: "Duplicate property key 'title'. First defined on line 2.",
+          range: {
+            start: { line, character: index === 0 ? 2 : 1 },
+            end: { line, character: index === 0 ? 7 : 6 },
+          },
+        })),
+      );
+      expect(actualUtils.getPropertyValue("title")).toBe("Last=Value");
+      await getCommandHandler("java-message-key-navigator.validateAll")();
+      expect(warnings.get(file)).toHaveLength(2);
+    });
+
+    it("別ファイルの同名キーと、複数パターンで見つかる同じファイルには警告しない", async () => {
+      const other = path.join(directory, "other.properties");
+      fs.writeFileSync(file, "title=First\n");
+      fs.writeFileSync(other, "title=Second\n");
+      getConfiguration.mockReturnValue({
+        get: () => ["messages.properties", "*.properties"],
+      });
+      findFiles.mockImplementation(async (glob: string) =>
+        (glob === "*.properties" ? [file, other] : [file]).map((fsPath) => ({
+          fsPath,
+        })),
+      );
+      await activate(context);
+
+      expect(warnings.size).toBe(0);
+      expect(actualUtils.getPropertyValue("title")).toBe("First");
+    });
+
+    it("区切り記号が異なる定義とエスケープされた同じキーの重複を検出する", async () => {
+      fs.writeFileSync(
+        file,
+        [
+          "title:First",
+          "title Second",
+          "title=Third",
+          "user.name=Name",
+          "  user\\u002ename = Display name",
+        ].join("\n"),
+      );
+      await activate(context);
+
+      expect(warnings.get(file)).toMatchObject([
+        {
+          message: "Duplicate property key 'title'. First defined on line 1.",
+          range: { start: { line: 1 } },
+        },
+        {
+          message: "Duplicate property key 'title'. First defined on line 1.",
+          range: { start: { line: 2 } },
+        },
+        {
+          message:
+            "Duplicate property key 'user.name'. First defined on line 4.",
+          range: {
+            start: { line: 4, character: 2 },
+            end: { line: 4, character: 16 },
+          },
+        },
+      ]);
+    });
+
+    it("値の続きと、等号を含む異なるキーを重複扱いしない", async () => {
+      fs.writeFileSync(
+        file,
+        [
+          "title=First",
+          "description=Part one\\",
+          "  title=Part two",
+          "option\\=a=First",
+          "option\\=b=Second",
+        ].join("\n"),
+      );
+      await activate(context);
+
+      expect(warnings.size).toBe(0);
+      expect(actualUtils.getPropertyValue("title")).toBe("First");
+      expect(actualUtils.getPropertyValue("description")).toBe(
+        "Part onetitle=Part two",
+      );
+      expect(actualUtils.getPropertyValue("option=a")).toBe("First");
+      expect(actualUtils.getPropertyValue("option=b")).toBe("Second");
+    });
+
+    it("キーの末尾1文字が次の行にある場合は続きの文字まで警告範囲に含める", async () => {
+      fs.writeFileSync(file, "name=First\n  nam\\\n    e=Second");
+      await activate(context);
+
+      expect(warnings.get(file)).toMatchObject([
+        {
+          message: "Duplicate property key 'name'. First defined on line 1.",
+          range: {
+            start: { line: 1, character: 2 },
+            end: { line: 2, character: 5 },
+          },
+        },
+      ]);
+    });
+
+    it("保存時に重複したキーを再検証し、解消した警告だけを消す", async () => {
+      fs.writeFileSync(file, "name=\nname=Name\n");
+      await activate(context);
+      expect(warnings.get(file)).toHaveLength(1);
+
+      const doc = { languageId: "properties", uri: { fsPath: file } };
+      fs.writeFileSync(file, "name=Name\ncode=100\ncode=200\n");
+      onSaveDocCb?.(doc);
+      await getCommandHandler("java-message-key-navigator.validateAll")();
+      expect(warnings.get(file)).toMatchObject([
+        {
+          message: "Duplicate property key 'code'. First defined on line 2.",
+        },
+      ]);
+
+      fs.writeFileSync(file, "name=Name\ncode=200\n");
+      onSaveDocCb?.(doc);
+      await getCommandHandler("java-message-key-navigator.validateAll")();
+      expect(warnings.has(file)).toBe(false);
+    });
+
+    it("ファイルを削除すると警告を消し、再作成したら再検証する", async () => {
+      fs.writeFileSync(file, "key=one\nkey=two");
+      await activate(context);
+      expect(warnings.get(file)).toHaveLength(1);
+      const index = createFileSystemWatcher.mock.calls.findIndex(
+        ([glob]) => glob === "messages.properties",
+      );
+      const watcher = createFileSystemWatcher.mock.results[index].value;
+
+      fs.unlinkSync(file);
+      await watcher.onDidDelete.mock.calls[0][0]({ fsPath: file });
+      expect(warnings.has(file)).toBe(false);
+
+      fs.writeFileSync(file, "key=one\nkey=two");
+      await watcher.onDidCreate.mock.calls[0][0]({ fsPath: file });
+      expect(warnings.get(file)).toHaveLength(1);
+    });
+
+    it("検索対象から外したファイルの警告を消す", async () => {
+      fs.writeFileSync(file, "key=one\nkey=two");
+      await activate(context);
+      expect(warnings.get(file)).toHaveLength(1);
+
+      getConfiguration.mockReturnValue({ get: () => [] });
+      onConfigChangeCb?.({ affectsConfiguration: () => true });
+      await getCommandHandler("java-message-key-navigator.validateAll")();
+      expect(warnings.has(file)).toBe(false);
+    });
   });
 
   it("workspaceFolders がある場合は初回ウォームアップで全 Java を走査する", async () => {
@@ -655,7 +878,10 @@ describe("activate cache/index behavior (additional cases)", () => {
     jest.advanceTimersByTime(500);
     await flushMicrotasks(8);
 
-    expect(utils.loadPropertyDefinitions).toHaveBeenCalledWith(currentGlobs);
+    expect(utils.loadPropertyDefinitions).toHaveBeenCalledWith(
+      currentGlobs,
+      createDiagnosticCollection.mock.results[2].value,
+    );
     expect(
       (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
     ).toBe(1);
