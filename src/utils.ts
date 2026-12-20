@@ -19,7 +19,10 @@ import {
  * In-memory cache of resolved message keys and property values.
  */
 let propertyCache: Record<string, string> = Object.create(null);
-let loadedFiles = new Set<string>();
+type MessageSnapshot = ReturnType<typeof parseMessageFile>;
+let loadedFiles = new Map<string, MessageSnapshot>();
+let latestLoad: Promise<Map<vscode.Uri, PropertyRanges>>;
+let pendingPatterns: string | undefined;
 export let hasInvalidMessageFile = false;
 export let messageFileLabel = "properties file";
 
@@ -197,6 +200,63 @@ function parseMessageFile(filePath: string, text: string) {
 }
 
 /**
+ * Gives unsaved local edits precedence over the copy on disk. Other schemes
+ * can share a path with a file, for example when comparing revisions.
+ */
+function openMessages() {
+  const open = new Map<string, vscode.TextDocument>();
+  for (const document of vscode.workspace.textDocuments ?? []) {
+    if (document.isDirty && document.uri.scheme === "file") {
+      open.set(document.uri.fsPath, document);
+    }
+  }
+  return open;
+}
+
+/**
+ * Updates one selected file in memory, keeping the first file's precedence.
+ * No glob search or disk read is needed while typing.
+ *
+ * @param document Edited local message document.
+ */
+export function updateMessageDocument(document: vscode.TextDocument) {
+  const file = document.uri.fsPath;
+  const previous = loadedFiles.get(file);
+  if (!previous) {
+    return;
+  }
+  const snapshot = parseMessageFile(file, document.getText());
+  loadedFiles.set(file, snapshot);
+  const changed = new Set<string>();
+  for (const [key, entry] of previous.entries) {
+    if (snapshot.entries.get(key)?.value !== entry.value) {
+      changed.add(key);
+    }
+  }
+  for (const key of snapshot.entries.keys()) {
+    if (!previous.entries.has(key)) {
+      changed.add(key);
+    }
+  }
+  for (const key of changed) {
+    delete propertyCache[key];
+  }
+  hasInvalidMessageFile = false;
+  for (const current of loadedFiles.values()) {
+    hasInvalidMessageFile ||= !!current.problem;
+    for (const key of changed) {
+      const entry = current.entries.get(key);
+      if (entry) {
+        propertyCache[key] = entry.value;
+        changed.delete(key);
+      }
+    }
+  }
+  invalidatePropertyKeyIndex();
+  return propertyKeyRanges(snapshot.lines, snapshot.entries);
+}
+
+/**
  * Resolves definitions from the open buffer, including pending edits.
  *
  * @param document Selected message file.
@@ -252,14 +312,6 @@ export async function loadPropertyDefinitions(
   customPropertyGlobs: string[] = [],
   duplicateDiagnostics?: vscode.DiagnosticCollection,
 ): Promise<Map<vscode.Uri, PropertyRanges>> {
-  const definitions = new Map<vscode.Uri, PropertyRanges>();
-  // Publish paths and values together after all globs have resolved.
-  const files = new Set<string>();
-  const values: Record<string, string> = Object.create(null);
-  const warnings = new Map<vscode.Uri, vscode.Diagnostic[]>();
-  let invalid = false;
-  let includesYaml = false;
-
   // Choose the glob list, falling back to workspace settings when needed.
   const config = vscode.workspace.getConfiguration(
     "java-message-key-navigator",
@@ -269,17 +321,60 @@ export async function loadPropertyDefinitions(
       ? customPropertyGlobs
       : config.get<string[]>("propertyFileGlobs", []);
 
-  for (const uri of await resolvePropertyFiles(globs)) {
+  const signature = JSON.stringify(globs);
+  // Navigation can join an ongoing scan. A workspace refresh must still
+  // rebuild diagnostics, even when the previous request used the same globs.
+  if (!duplicateDiagnostics && signature === pendingPatterns) {
+    return latestLoad;
+  }
+  pendingPatterns = signature;
+  const request: Promise<Map<vscode.Uri, PropertyRanges>> =
+    resolvePropertyFiles(globs).then((matches) => {
+      // Old callers follow the current request, including while it is pending.
+      if (request !== latestLoad) {
+        return latestLoad;
+      }
+      return publishDefinitions(matches, duplicateDiagnostics);
+    });
+  latestLoad = request;
+  try {
+    return await request;
+  } finally {
+    if (request === latestLoad) {
+      pendingPatterns = undefined;
+    }
+  }
+}
+
+/**
+ * Publishes values, ranges and diagnostics from one completed file search.
+ *
+ * @param matches Files in lookup order.
+ * @param duplicateDiagnostics Collection refreshed by workspace scans.
+ */
+function publishDefinitions(
+  matches: vscode.Uri[],
+  duplicateDiagnostics?: vscode.DiagnosticCollection,
+) {
+  const definitions = new Map<vscode.Uri, PropertyRanges>();
+  const files = new Map<string, MessageSnapshot>();
+  const values: Record<string, string> = Object.create(null);
+  const warnings = new Map<vscode.Uri, vscode.Diagnostic[]>();
+  let invalid = false;
+  let includesYaml = false;
+  const open = openMessages();
+  for (const uri of matches) {
     const { fsPath } = uri;
     if (!fs.existsSync(fsPath)) {
       continue;
     }
-    files.add(fsPath);
     outputChannel.appendLine(`🔄 Loading properties: ${fsPath}`);
-    const { lines, entries, duplicates, problem } = parseMessageFile(
+    const snapshot = parseMessageFile(
       fsPath,
-      fs.readFileSync(fsPath, "utf-8"),
+      open.get(fsPath)?.getText() ?? fs.readFileSync(fsPath, "utf-8"),
     );
+    files.set(fsPath, snapshot);
+    const { lines, entries, duplicates, problem } = snapshot;
     const yaml = isYamlFile(fsPath);
     includesYaml ||= yaml;
     if (problem) {
@@ -302,7 +397,7 @@ export async function loadPropertyDefinitions(
     for (const [key, entry] of entries) {
       values[key] ??= entry.value;
     }
-    if (duplicateDiagnostics && (yaml || fsPath.endsWith(".properties"))) {
+    if (duplicateDiagnostics) {
       definitions.set(uri, propertyKeyRanges(lines, entries));
     }
     if (duplicateDiagnostics && duplicates.length) {
@@ -321,7 +416,7 @@ export async function loadPropertyDefinitions(
       );
     }
   }
-  pruneYamlCache(files);
+  pruneYamlCache(new Set(files.keys()));
   hasInvalidMessageFile = invalid;
   messageFileLabel = includesYaml ? "message file" : "properties file";
   propertyCache = values;
@@ -384,17 +479,29 @@ export function getCustomPatterns(
  * `null` if no configured file defines the key.
  *
  * @param key Property key to locate.
+ * @param loaded Use the snapshot just refreshed for a definition request.
  */
 export async function findPropertyLocation(
   key: string,
+  loaded = false,
 ): Promise<{ filePath: string; range: vscode.Range } | null> {
+  if (loaded) {
+    for (const [filePath, { lines, entries }] of loadedFiles) {
+      const entry = entries.get(key);
+      if (entry) {
+        return { filePath, range: propertyKeyRange(lines, entry) };
+      }
+    }
+    return null;
+  }
+  const open = openMessages();
   for (const { fsPath } of await findPropertiesFiles()) {
     if (!fs.existsSync(fsPath)) {
       continue;
     }
     const { lines, entries } = parseMessageFile(
       fsPath,
-      fs.readFileSync(fsPath, "utf-8"),
+      open.get(fsPath)?.getText() ?? fs.readFileSync(fsPath, "utf-8"),
     );
     const entry = entries.get(key);
     if (!entry) {

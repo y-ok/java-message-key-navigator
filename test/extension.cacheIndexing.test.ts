@@ -1,10 +1,10 @@
-import { projectFlow } from "../src/projectFlow";
 import { strict as assert } from "assert";
 import * as fs from "fs";
+import { parse, ParseError } from "jsonc-parser";
 import * as os from "os";
 import * as path from "path";
-import { parse, ParseError } from "jsonc-parser";
 import type { Diagnostic, Position, Range, Uri } from "vscode";
+import { projectFlow } from "../src/projectFlow";
 
 const JAVA_INCLUDE_PATTERN = "**/src/main/java/**/*.java";
 const JAVA_EXCLUDE_PATTERN =
@@ -221,8 +221,8 @@ jest.mock("../src/PropertiesQuickFixProvider", () => {
 
 import * as PropertyValidator from "../src/PropertyValidator";
 import * as diagnostic from "../src/diagnostic";
-import { libraryPaths } from "../src/javaLibraries";
 import { activate } from "../src/extension";
+import { libraryPaths } from "../src/javaLibraries";
 import * as utils from "../src/utils";
 
 function disposable() {
@@ -1353,6 +1353,59 @@ describe("activate cache/index behavior (additional cases)", () => {
         await edited.click();
         expect(applyEdit).not.toHaveBeenCalled();
         expect(executeCommand).not.toHaveBeenCalled();
+      });
+
+      it("編集中の値を検索なしで更新し、未保存のまま閉じたらディスクの値を復元する", async () => {
+        const other = path.join(directory, "fallback.properties");
+        fs.writeFileSync(other, "MSG001=Fallback\nSECOND=Another\n");
+        fs.writeFileSync(file, "MSG001=Original\nREMOVED=Old\n");
+        const resolve = findFiles.getMockImplementation()!;
+        findFiles.mockImplementation(async (pattern: string) =>
+          pattern === "messages.properties"
+            ? [{ fsPath: file }]
+            : pattern === "fallback.properties"
+              ? [{ fsPath: other }]
+              : resolve(pattern),
+        );
+        getConfiguration.mockReturnValue({
+          get: (key: string, fallback: unknown) =>
+            key === "propertyFileGlobs"
+              ? ["messages.properties", "fallback.properties"]
+              : fallback,
+        });
+        await activate(context);
+        await getCommandHandler(command)();
+        const doc = {
+          ...propertiesDoc("MSG001=Edit\nADDED=Pending\n"),
+          isDirty: true,
+        };
+        mockWorkspace.textDocuments = [doc];
+        findFiles.mockClear();
+        onChangeDocCb?.({ document: doc, contentChanges: [{ text: "Edit" }] });
+        expect(actualUtils.getPropertyValue("MSG001")).toBe("Edit");
+        expect(actualUtils.getPropertyValue("ADDED")).toBe("Pending");
+        expect(actualUtils.getPropertyValue("REMOVED")).toBeUndefined();
+        expect(actualUtils.getPropertyValue("SECOND")).toBe("Another");
+        doc.getText = () => "ADDED=Pending";
+        onChangeDocCb?.({ document: doc, contentChanges: [{ text: "" }] });
+        expect(actualUtils.getPropertyValue("MSG001")).toBe("Fallback");
+        expect(findFiles).not.toHaveBeenCalled();
+        mockWorkspace.textDocuments = [];
+        onCloseDocCb?.(doc);
+        await flushMicrotasks(20);
+        expect(actualUtils.getPropertyValue("MSG001")).toBe("Original");
+        expect(actualUtils.getPropertyValue("ADDED")).toBeUndefined();
+      });
+
+      it("未選択ファイルの編集で読み込み済みの文言を変更しない", async () => {
+        await activate(context);
+        await getCommandHandler(command)();
+        const doc = propertiesDoc(
+          "MSG001=Other",
+          path.join(directory, "other.properties"),
+        );
+        onChangeDocCb?.({ document: doc, contentChanges: [{ text: "Other" }] });
+        expect(actualUtils.getPropertyValue("MSG001")).toBe("Message");
       });
 
       it("ホバー後、Javaの自動検証を待つ間に参照を追加したキーは削除しない", async () => {

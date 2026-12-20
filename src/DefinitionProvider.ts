@@ -1,7 +1,7 @@
-import { prepareKotlin } from "./source";
 import * as vscode from "vscode";
 import { messageKeyAt } from "./inference";
 import { outputChannel } from "./outputChannel";
+import { prepareKotlin } from "./source";
 import {
   findPropertyLocation,
   getCustomPatterns,
@@ -46,7 +46,7 @@ export class PropertiesDefinitionProvider implements vscode.DefinitionProvider {
       return null;
     }
     outputChannel.appendLine(`✅ Jump target key: ${key}`);
-    const loc = await findPropertyLocation(key);
+    const loc = await findPropertyLocation(key, true);
     if (!loc) {
       outputChannel.appendLine(`❌ Definition not found: ${key}`);
       return null;

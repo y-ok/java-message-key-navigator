@@ -31,6 +31,7 @@ import {
   isMessageFile,
   loadPropertyDefinitions,
   messageFileLabel,
+  updateMessageDocument,
 } from "./utils";
 import { isYamlFile } from "./yamlMessages";
 
@@ -654,6 +655,22 @@ export async function activate(
     scheduleAll(document);
   };
 
+  // Keep editor and disk versions separate until the user saves or discards.
+  const editedMessages = new Set<string>();
+
+  /**
+   * Shares freshly parsed key ranges with the unused-key check.
+   *
+   * @param document Local message file being edited.
+   */
+  const updateMessage = (document: vscode.TextDocument) => {
+    const ranges = updateMessageDocument(document);
+    if (ranges) {
+      editedMessages.add(document.uri.fsPath);
+      unused.updateProperties(document, ranges);
+    }
+  };
+
   // Trigger validation on open, change, save, and active-editor switches.
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument(checkDocument),
@@ -668,12 +685,14 @@ export async function activate(
             uri.fsPath,
             setTimeout(() => {
               validationTimers.delete(uri.fsPath);
-              unused.updateProperties(document);
+              updateMessage(document);
             }, 500),
           );
           return;
         }
-        unused.updateProperties(document);
+        if (isPropertiesFile(uri)) {
+          updateMessage(document);
+        }
       }
       scheduleAll(e.document);
     }),
@@ -688,15 +707,19 @@ export async function activate(
         isMessageFile(doc.uri)
       ) {
         clearValidationTimer(doc.uri);
+        editedMessages.delete(doc.uri.fsPath);
         void revalidateOnPropChange();
       }
     }),
     vscode.window.onDidChangeActiveTextEditor(
       (ed) => ed?.document && checkDocument(ed.document),
     ),
-    vscode.workspace.onDidCloseTextDocument((doc) =>
-      clearValidationTimer(doc.uri),
-    ),
+    vscode.workspace.onDidCloseTextDocument((doc) => {
+      clearValidationTimer(doc.uri);
+      if (editedMessages.delete(doc.uri.fsPath) && isMessageFile(doc.uri)) {
+        void revalidateOnPropChange();
+      }
+    }),
   );
 
   const updateSetup = registerMessageFiles(

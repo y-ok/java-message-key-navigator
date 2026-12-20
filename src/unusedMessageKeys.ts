@@ -138,14 +138,15 @@ export class UnusedMessageKeys
    * Refreshes the selected file from its editor, including unsaved edits.
    *
    * @param document Properties document opened, focused or changed.
+   * @param ranges Ranges already parsed for an editor change.
    * @returns Whether this file participates in unused-key detection.
    */
-  updateProperties(document: vscode.TextDocument) {
+  updateProperties(document: vscode.TextDocument, ranges?: PropertyRanges) {
     const file = this.definitions.get(document.uri.fsPath);
     if (!file || !this.settings.enabled) {
       return false;
     }
-    file.keys = messageKeyRanges(document);
+    file.keys = ranges ?? messageKeyRanges(document);
     this.publish(file);
     return true;
   }

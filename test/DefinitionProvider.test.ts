@@ -1,9 +1,9 @@
-import { projectFlow } from "../src/projectFlow";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 import { PropertiesDefinitionProvider } from "../src/DefinitionProvider";
+import { projectFlow } from "../src/projectFlow";
 import * as utils from "../src/utils";
 
 jest.mock("../src/outputChannel", () => ({
@@ -58,7 +58,6 @@ describe("PropertiesDefinitionProvider", () => {
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
-
   it("Kotlin の連結文字列から定義行へ移動する", async () => {
     const source = 'messageSource.getMessage("MSG_" + "KEY", null, locale)';
     const document = {
@@ -93,6 +92,89 @@ describe("PropertiesDefinitionProvider", () => {
       new vscode.Range(new vscode.Position(1, 2), new vscode.Position(1, 9)),
     );
   });
+
+  it("同じ設定で同時にジャンプした場合は検索を共有し、完了後は更新を反映する", async () => {
+    const text = 'messageSource.getMessage("MSG_KEY", null, locale);';
+    const find = vscode.workspace.findFiles as jest.Mock;
+    find.mockClear();
+    const jump = () => definition(text, text.indexOf("MSG_KEY"));
+    const [left, right] = await Promise.all([jump(), jump()]);
+    expect(left?.range.start.line).toBe(1);
+    expect(right).toEqual(left);
+    expect(find).toHaveBeenCalledTimes(1);
+    fs.writeFileSync(file, "MSG_KEY=Changed");
+    expect((await jump())?.range.start.line).toBe(0);
+    expect(find).toHaveBeenCalledTimes(2);
+  });
+
+  it("設定変更前に開始した定義検索が遅れても新しい設定のキャッシュを上書きしない", async () => {
+    const second = path.join(directory, "second.properties");
+    fs.writeFileSync(second, "MSG_KEY=New message\nCURRENT=Now");
+    let resume!: (uris: vscode.Uri[]) => void;
+    const pending = new Promise<vscode.Uri[]>((resolve) => {
+      resume = resolve;
+    });
+    const find = vscode.workspace.findFiles as jest.Mock;
+    find.mockClear().mockReturnValueOnce(pending);
+    const text = 'messageSource.getMessage("MSG_KEY", null, locale);';
+    const jump = definition(text, text.indexOf("MSG_KEY"));
+    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
+      get: () => ["second.properties"],
+    });
+    find.mockResolvedValue([vscode.Uri.file(second)]);
+    await utils.loadPropertyDefinitions();
+    resume([vscode.Uri.file(file)]);
+    expect((await jump)?.uri.fsPath).toBe(second);
+    expect(utils.getPropertyValue("MSG_KEY")).toBe("New message");
+    expect(utils.getAllPropertyKeys()).toEqual(["MSG_KEY", "CURRENT"]);
+    expect(utils.isMessageFile(vscode.Uri.file(file))).toBe(false);
+    expect(find).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([
+    ["application.properties", "MSG_KEY=old", "A=a\nMSG_KEY=edited", 0],
+    ["application.yaml", "MSG_KEY: old", "A: a\nMSG_KEY: edited", 0],
+    ["application.yml", "MSG:\n  KEY: old", "A: a\nMSG:\n  KEY: edited", 2],
+  ] as const)(
+    "未保存の %s と同じ版の値と定義位置を返す",
+    async (name, initial, current, indent) => {
+      const target = path.join(directory, name);
+      fs.writeFileSync(target, initial);
+      const key = indent ? "MSG.KEY" : "MSG_KEY";
+      const workspace = vscode.workspace as any;
+      workspace.getConfiguration.mockReturnValue({ get: () => [name] });
+      workspace.findFiles
+        .mockClear()
+        .mockResolvedValue([vscode.Uri.file(target)]);
+      workspace.textDocuments = [
+        {
+          uri: { scheme: "file", fsPath: target },
+          isDirty: true,
+          getText: () => current,
+        },
+        {
+          uri: { scheme: "git", fsPath: target },
+          isDirty: true,
+          getText: () => initial,
+        },
+      ];
+      try {
+        const code = 'messageSource.getMessage("' + key + '", null, locale)';
+        const result = await definition(code, code.indexOf(key));
+        expect(result?.range.start).toEqual(
+          new vscode.Position(current.split("\n").length - 1, indent),
+        );
+        expect(utils.getPropertyValue(key)).toBe("edited");
+        expect(workspace.findFiles).toHaveBeenCalledTimes(1);
+        expect((await utils.findPropertyLocation(key))?.range).toEqual(
+          result?.range,
+        );
+        expect(fs.readFileSync(target, "utf8")).toBe(initial);
+      } finally {
+        delete workspace.textDocuments;
+      }
+    },
+  );
 
   it("プロパティファイルの更新後は新しい定義にジャンプする", async () => {
     const text = 'messageSource.getMessage("NEW", null, locale);';
