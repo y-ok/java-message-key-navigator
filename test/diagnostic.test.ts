@@ -1,21 +1,16 @@
-/**
- * test/diagnostic.test.ts
- */
 import { strict as assert } from "assert";
 
 const executeCommand = jest.fn();
 const openTextDocument = jest.fn();
-
-// ——— getMessageValueForKey をモック
 const getMessageValueForKey = jest.fn();
 const getAllPropertyKeys = jest.fn();
+
 jest.mock("../src/utils", () => ({
   __esModule: true,
   getMessageValueForKey,
   getAllPropertyKeys,
 }));
 
-// ——— vscode API モック
 jest.mock("vscode", () => ({
   __esModule: true,
   workspace: { getConfiguration: jest.fn(), openTextDocument },
@@ -156,6 +151,52 @@ describe("validatePlaceholders", () => {
       };
     });
   });
+
+  it.each([
+    "Total {0,number,integer}",
+    "{0,date,short} {0,time,HH:mm}",
+    "Amount {0, number, #,##0.00}",
+    "'{1}' {0}",
+    "It''s '{1}' and ''{0}''",
+    "Count {0,choice,0#zero|1#one|1<{0,number} items}",
+  ])(
+    "MessageFormat の書式と引用符を解釈して引数を一つと数える（%s）",
+    async (message) => {
+      text = 'messageSource.getMessage("key", new Object[]{123}, locale)';
+      getMessageValueForKey.mockResolvedValue(message);
+      await validatePlaceholders(doc, collection);
+      expect(seen).toEqual([[]]);
+      text = 'messageSource.getMessage("key", null, locale)';
+      await validatePlaceholders(doc, collection);
+      expect(seen[1]).toMatchObject([
+        { message: expect.stringContaining("Placeholder count (1)") },
+      ]);
+    },
+  );
+
+  it("単一引用符で囲んだ書式はリテラルとして扱い、二重の引用符の間は引数として数える", async () => {
+    text = 'messageSource.getMessage("key", null, locale)';
+    getMessageValueForKey.mockResolvedValueOnce("'{0,number}'");
+    await validatePlaceholders(doc, collection);
+    expect(seen[0]).toEqual([]);
+    getMessageValueForKey.mockResolvedValueOnce("''{0,number}''");
+    await validatePlaceholders(doc, collection);
+    expect(seen[1]).toHaveLength(1);
+  });
+
+  it.each([
+    "Amount {0,number,",
+    "Unknown {0,other}",
+    "Value {0,choice,0#zero|1#{1}",
+  ])(
+    "未完成または未対応の書式で引数不一致を断定しない（%s）",
+    async (message) => {
+      text = 'messageSource.getMessage("key", new Object[]{a,b,c}, locale)';
+      getMessageValueForKey.mockResolvedValue(message);
+      await validatePlaceholders(doc, collection);
+      expect(seen[0]).toEqual([]);
+    },
+  );
 
   it("does nothing when languageId isn't java", async () => {
     (doc as any).languageId = "xml";

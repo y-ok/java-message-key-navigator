@@ -52,18 +52,21 @@ export type PropertyEntry = {
 };
 
 /**
- * Decodes Java properties escapes before comparing keys.
+ * Decodes one layer of Java properties escapes in a key or value.
  *
- * @param rawKey Key text before escape processing.
+ * @param raw Text before escape processing.
  */
-function decodePropertyKey(rawKey: string): string {
+function decodeProperty(raw: string): string {
+  if (!raw.includes("\\")) {
+    return raw;
+  }
   const escapes: Record<string, string> = {
     t: "\t",
     n: "\n",
     r: "\r",
     f: "\f",
   };
-  return rawKey.replace(/\\(?:u([\da-fA-F]{4})|(.))/gs, (_, unicode, char) =>
+  return raw.replace(/\\(?:u([\da-fA-F]{4})|(.))/gs, (_, unicode, char) =>
     unicode
       ? String.fromCharCode(parseInt(unicode, 16))
       : (escapes[char] ?? char),
@@ -93,7 +96,7 @@ function parseProperties(lines: string[]) {
     }
     // The first unescaped equals sign, colon or whitespace terminates a key.
     const [rawKey] = /^(?:\\.|[^\\=:\t\f ])*/s.exec(text)!;
-    const key = decodePropertyKey(rawKey);
+    const key = decodeProperty(rawKey);
     const value = text
       .slice(rawKey.length)
       .trimStart()
@@ -102,7 +105,7 @@ function parseProperties(lines: string[]) {
     const firstLine = entries.get(key)?.firstLine ?? line;
     const entry = {
       key,
-      value,
+      value: decodeProperty(value),
       line,
       lastLine: i,
       start,

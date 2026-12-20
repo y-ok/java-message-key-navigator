@@ -110,6 +110,29 @@ describe("utils.ts", () => {
     fs.rmSync(directory, { recursive: true, force: true });
   });
 
+  it("properties の値を一度だけ復号し、Unicode 表記の引数とバックスラッシュを区別する", async () => {
+    globs = ["messages.properties"];
+    findFiles(
+      writeFile(
+        "messages.properties",
+        [
+          "HELLO=\\u3053\\u3093\\u306b\\u3061\\u306f",
+          "TOTAL=Total \\u007b0\\u007d",
+          "RAW=\\\\u3053",
+          "LINE=first\\nsecond\\tend",
+          "EMOJI=\\uD83D\\uDE00",
+        ].join("\n"),
+      ),
+    );
+    expect(await getMessageValueForKey("HELLO")).toBe("こんにちは");
+    await loadPropertyDefinitions();
+    expect(getPropertyValue("HELLO")).toBe("こんにちは");
+    expect(getPropertyValue("TOTAL")).toBe("Total {0}");
+    expect(getPropertyValue("RAW")).toBe("\\u3053");
+    expect(getPropertyValue("LINE")).toBe("first\nsecond\tend");
+    expect(getPropertyValue("EMOJI")).toBe("😀");
+  });
+
   describe("loadPropertyDefinitions", () => {
     it("設定したファイルからコメントと空行を除いて読み込む", async () => {
       globs = ["app.properties"];
