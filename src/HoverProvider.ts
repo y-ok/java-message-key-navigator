@@ -1,70 +1,89 @@
 import * as vscode from "vscode";
-import { getCustomPatterns, getPropertyValue } from "./utils";
+import { messageKeyAt } from "./inference";
+import { addPropertyKeyCommand } from "./messageFiles";
 import { outputChannel } from "./outputChannel";
+import { undefinedKeyMessage } from "./PropertyValidator";
+import { prepareKotlin } from "./source";
+import { getCustomPatterns, getPropertyValue, messageFileLabel } from "./utils";
 
 /**
- * Shows the resolved property value when hovering a supported message key.
+ * Shows the resolved value or an action for a current undefined-key warning.
  */
 export class PropertiesHoverProvider implements vscode.HoverProvider {
+  constructor(
+    private readonly diagnostics?: Pick<vscode.DiagnosticCollection, "get">,
+  ) {}
+
   /**
-   * Returns hover content for the message key under the cursor.
+   * Offers to add only the missing key under the pointer. A defined key
+   * with an empty value does not need another entry.
    *
-   * @param document Document containing candidate message-key usages.
-   * @param position Cursor position where hover was triggered.
+   * @param document Source document containing the key reference.
+   * @param position Cursor position where hover was requested.
    */
   public provideHover(
     document: vscode.TextDocument,
-    position: vscode.Position
+    position: vscode.Position,
   ): vscode.ProviderResult<vscode.Hover> {
-    const text = document.getText();
-    const offset = document.offsetAt(position);
-
-    // Collect configured extraction patterns such as method calls and annotations.
-    const patterns = getCustomPatterns(text);
-    const processedKeys = new Set<string>();
-
-    for (const regex of patterns) {
-      regex.lastIndex = 0;
-      let match: RegExpExecArray | null;
-
-      // Match the configured pattern across the whole document.
-      while ((match = regex.exec(text)) !== null) {
-        // Treat every captured group as a possible message key.
-        const keys = match
-          .slice(1)
-          .filter((g): g is string => typeof g === "string");
-
-        for (const key of keys) {
-          if (!key || processedKeys.has(key)) {continue;}
-
-          // Compute the captured key range inside the document text.
-          const start = match.index + match[0].indexOf(key);
-          const end = start + key.length;
-
-          // Return hover content only when the cursor is inside the key range.
-          if (offset >= start && offset <= end) {
-            processedKeys.add(key);
-            outputChannel.appendLine(
-              `✅ Hover target key: ${key} (pattern: ${regex})`
-            );
-
-            let value = getPropertyValue(key);
-            if (value) {
-              // Render multi-part values in a code block when they contain "=".
-              if (value.includes("=")) {
-                value = "```\n" + value + "\n```";
-              }
-              outputChannel.appendLine(
-                `📢 Displaying hover message: 🔤 Message: ${value}`
-              );
-              return new vscode.Hover(new vscode.MarkdownString(value));
-            }
-          }
-        }
-      }
+    if (document.uri?.fsPath.endsWith(".kt")) {
+      return prepareKotlin().then(() => this.lookup(document, position));
     }
+    return this.lookup(document, position);
+  }
 
-    // Return nothing when the cursor is not on a supported key reference.
-    return;
+  /**
+   * Resolves a key after the appropriate parser is ready.
+   *
+   * @param document Current editor document.
+   * @param position Cursor over the key.
+   */
+  private lookup(document: vscode.TextDocument, position: vscode.Position) {
+    const path = document.uri?.fsPath;
+    const text = document.getText();
+    const key = messageKeyAt(
+      text,
+      getCustomPatterns(text, path),
+      document.offsetAt(position),
+      path,
+    );
+    if (!key) {
+      return;
+    }
+    outputChannel.appendLine(`✅ Hover target key: ${key}`);
+    let value = getPropertyValue(key);
+    if (value === undefined) {
+      const warning = this.diagnostics
+        ?.get(document.uri)
+        ?.find(
+          (d) =>
+            d.code === "undefinedMessageKey" &&
+            d.range.contains(position) &&
+            d.message === undefinedKeyMessage(key),
+        );
+      if (!warning) {
+        return;
+      }
+      // Keep Source text out of the Markdown label and URL delimiters.
+      const args = encodeURIComponent(JSON.stringify([key]))
+        .replace(/\(/g, "%28")
+        .replace(/\)/g, "%29");
+      const link = new vscode.MarkdownString(
+        `[Add to ${messageFileLabel}](command:${addPropertyKeyCommand}?${args})`,
+      );
+      Object.assign(link, {
+        isTrusted: { enabledCommands: [addPropertyKeyCommand] },
+      });
+      return new vscode.Hover(link, warning.range);
+    }
+    if (!value) {
+      return;
+    }
+    if (value.includes("=")) {
+      value = "```\n" + value + "\n```";
+    }
+    outputChannel.appendLine(
+      `📢 Displaying hover message: 🔤 Message: ${value}`,
+    );
+    return new vscode.Hover(new vscode.MarkdownString(value));
   }
 }

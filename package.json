@@ -1,9 +1,10 @@
 {
   "name": "java-message-key-navigator",
   "displayName": "Java Message Key Navigator",
-  "description": "A VS Code extension to assist with Java I18N (internationalization) message management",
+  "description": "A VS Code extension to assist with Java and Kotlin I18N (internationalization) message management",
   "publisher": "y-ok",
-  "version": "1.1.1",
+  "version": "1.2.0",
+  "license": "MIT",
   "icon": "icon.png",
   "engines": {
     "vscode": "^1.85.0"
@@ -12,7 +13,12 @@
     "Programming Languages"
   ],
   "activationEvents": [
-    "onLanguage:java"
+    "onLanguage:java",
+    "onLanguage:kotlin",
+    "workspaceContains:**/*.kt",
+    "onLanguage:properties",
+    "onLanguage:yaml",
+    "workspaceContains:**/src/main/resources/**/*.{properties,yml,yaml}"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -21,11 +27,26 @@
       "properties": {
         "java-message-key-navigator.propertyFileGlobs": {
           "type": "array",
-          "description": "Paths to additional .properties files to include in validation (supports glob patterns)",
+          "description": "Workspace-relative .properties, .yml or .yaml message files or glob patterns. Use Manage Message Files to select files.",
           "items": {
             "type": "string"
           },
           "default": []
+        },
+        "java-message-key-navigator.enableUnusedKeyWarnings": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check for unused message keys. Turning this off stops the check and keeps individually ignored keys."
+        },
+        "java-message-key-navigator.ignoredUnusedKeys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "default": [],
+          "description": "Exact, case-sensitive message keys to exclude from unused key warnings across all selected files. Wildcards and regular expressions are treated literally."
         }
       }
     },
@@ -34,8 +55,48 @@
         "command": "java-message-key-navigator.validateAll",
         "title": "Java Message Key Navigator: Validate All Files",
         "category": "Java Message Key Navigator"
+      },
+      {
+        "command": "java-message-key-navigator.manageMessageFiles",
+        "title": "Manage Message Files",
+        "category": "Java Message Key Navigator"
+      },
+      {
+        "command": "java-message-key-navigator.manageIgnoredKeys",
+        "title": "Manage Ignored Keys",
+        "category": "Java Message Key Navigator"
+      },
+      {
+        "command": "java-message-key-navigator.toggleMessageFile",
+        "title": "Add or Remove Message File",
+        "category": "Java Message Key Navigator"
+      },
+      {
+        "command": "java-message-key-navigator.addMessageFolder",
+        "title": "Add Message Folder",
+        "category": "Java Message Key Navigator"
       }
-    ]
+    ],
+    "menus": {
+      "commandPalette": [
+        {
+          "command": "java-message-key-navigator.toggleMessageFile",
+          "when": "false"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "java-message-key-navigator.toggleMessageFile",
+          "when": "resourceExtname == .properties || resourceExtname == .yml || resourceExtname == .yaml",
+          "group": "javaMessageKeyNavigator"
+        },
+        {
+          "command": "java-message-key-navigator.addMessageFolder",
+          "when": "explorerResourceIsFolder",
+          "group": "javaMessageKeyNavigator"
+        }
+      ]
+    }
   },
   "readme": "README.md",
   "scripts": {
@@ -54,27 +115,39 @@
   },
   "devDependencies": {
     "@types/jest": "^30.0.0",
-    "@types/mocha": "^10.0.10",
     "@types/node": "^25.5.0",
     "@types/proxyquire": "^1.3.31",
+    "@types/vscode": "1.85.0",
     "@typescript-eslint/eslint-plugin": "^8.57.2",
     "@typescript-eslint/parser": "^8.57.2",
     "@vscode/test-electron": "^2.5.2",
-    "@vscode/vsce": "^3.7.1",
+    "@vscode/vsce": "^4.1.1",
     "cross-env": "^10.1.0",
-    "esbuild": "^0.27.4",
+    "esbuild": "^0.28.2",
     "eslint": "^10.1.0",
     "jest": "^30.3.0",
-    "mocha": "^11.7.5",
     "proxyquire": "^2.1.3",
     "rimraf": "^6.1.3",
     "ts-jest": "^29.4.6",
     "ts-node": "^10.9.2",
-    "typescript": "^5.9.3",
-    "vscode": "^1.1.37"
+    "typescript": "^5.9.3"
   },
   "repository": {
     "type": "git",
     "url": "https://github.com/y-ok/java-message-key-navigator.git"
+  },
+  "dependencies": {
+    "@lezer/common": "^1.5.7",
+    "@lezer/java": "^1.2.4",
+    "@lumis-sh/wasm-kotlin": "0.26.7",
+    "@xmcl/asm": "1.0.1",
+    "fflate": "0.8.4",
+    "jsonc-parser": "^3.3.1",
+    "web-tree-sitter": "0.27.3",
+    "yaml": "2.9.1"
+  },
+  "overrides": {
+    "glob@^10 || ^13": "14.0.9",
+    "minimatch@^10": "11.0.19"
   }
 }

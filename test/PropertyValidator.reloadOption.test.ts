@@ -27,8 +27,8 @@ jest.mock("../src/outputChannel", () => ({
   },
 }));
 
-import * as utils from "../src/utils";
 import { validateProperties } from "../src/PropertyValidator";
+import * as utils from "../src/utils";
 
 describe("validateProperties reload option", () => {
   beforeEach(() => {
@@ -48,16 +48,13 @@ describe("validateProperties reload option", () => {
       set: jest.fn(),
     };
 
-    await validateProperties(
-      document,
-      diagnostics,
-      ["**/*.properties"],
-      { reloadPropertyDefinitions: false }
-    );
+    await validateProperties(document, diagnostics, ["**/*.properties"], {
+      reloadPropertyDefinitions: false,
+    });
 
     assert.strictEqual(
       (utils.loadPropertyDefinitions as jest.Mock).mock.calls.length,
-      0
+      0,
     );
   });
 
@@ -71,11 +68,12 @@ describe("validateProperties reload option", () => {
       set: jest.fn(),
     };
 
-    await validateProperties(document, diagnostics, ["**/*.properties"]);
+    await validateProperties(document, diagnostics);
 
     assert.strictEqual(
       (utils.loadPropertyDefinitions as jest.Mock).mock.calls.length,
-      1
+      1,
     );
+    expect(utils.loadPropertyDefinitions).toHaveBeenCalledWith([]);
   });
 });

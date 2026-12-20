@@ -5,6 +5,6 @@ esbuild.build({
   bundle: true,
   outfile: 'dist/extension.js',
   platform: 'node',
-  external: ['vscode'],
+  external: ['vscode', 'web-tree-sitter', '@lumis-sh/wasm-kotlin'],
   sourcemap: true,
 }).catch(() => process.exit(1));

@@ -1,231 +1,658 @@
 import * as fs from "fs";
-import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
+import { messagePatterns, type MessagePattern } from "./inference";
 import { outputChannel } from "./outputChannel";
 import {
-  inferAnnotationRegexSources,
-  inferMethodPatterns,
-} from "./inference";
+  invalidatePropertyKeyIndex,
+  propertyKeyIndex,
+} from "./propertyKeyIndex";
+import { isGeneratedSource, isMessagePath, sourcePath } from "./source";
+import {
+  insertYamlMessage,
+  isYamlFile,
+  pruneYamlCache,
+  yamlMessages,
+} from "./yamlMessages";
 
 /**
  * In-memory cache of resolved message keys and property values.
  */
-let propertyCache: Record<string, string> = {};
+let propertyCache: Record<string, string> = Object.create(null);
+type MessageSnapshot = ReturnType<typeof parseMessageFile>;
+let loadedFiles = new Map<string, MessageSnapshot>();
+let latestLoad: Promise<Map<vscode.Uri, PropertyRanges>>;
+let pendingPatterns: string | undefined;
+export let hasInvalidMessageFile = false;
+export let messageFileLabel = "properties file";
 
 /**
- * Loads `.properties` files matched by the configured globs into memory.
+ * Returns whether the last property load included the file, including files
+ * matched by a glob.
  *
- * @param customPropertyGlobs Optional glob overrides used by tests or dynamic
- * configuration flows.
+ * @param uri File selected in the workspace or Explorer.
+ */
+export function isMessageFile(uri: vscode.Uri): boolean {
+  return loadedFiles.has(uri.fsPath);
+}
+
+/**
+ * A property value and the source coordinates of its key before decoding.
+ * The first definition and the physical end of a continued line are tracked
+ * separately from the line where this definition starts.
+ */
+export type PropertyEntry = {
+  key: string;
+  value: string;
+  line: number;
+  lastLine: number;
+  start: number;
+  keyLength: number;
+  firstLine: number;
+  hasSeparator: boolean;
+  readOnly?: boolean;
+  commentStart?: number;
+};
+
+/**
+ * Decodes one layer of Java properties escapes in a key or value.
+ *
+ * @param raw Text before escape processing.
+ */
+function decodeProperty(raw: string): string {
+  if (!raw.includes("\\")) {
+    return raw;
+  }
+  const escapes: Record<string, string> = {
+    t: "\t",
+    n: "\n",
+    r: "\r",
+    f: "\f",
+  };
+  return raw.replace(/\\(?:u([\da-fA-F]{4})|(.))/gs, (_, unicode, char) =>
+    unicode
+      ? String.fromCharCode(parseInt(unicode, 16))
+      : (escapes[char] ?? char),
+  );
+}
+
+/**
+ * Reads one file in source order. The last definition wins, while each
+ * duplicate points back to the first definition in this file.
+ *
+ * @param lines Physical lines of a properties file.
+ */
+function parseProperties(lines: string[]) {
+  const entries = new Map<string, PropertyEntry>();
+  const duplicates: PropertyEntry[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const line = i;
+    let text = lines[line].trimStart();
+    if (!text || /^[#!]/.test(text)) {
+      continue;
+    }
+    const start = lines[line].length - text.length;
+
+    // Only an odd number of trailing backslashes continues the logical line.
+    while (i + 1 < lines.length && /(?<!\\)(?:\\\\)*\\$/.test(text)) {
+      text = text.slice(0, -1) + lines[++i].trimStart();
+    }
+    // The first unescaped equals sign, colon or whitespace terminates a key.
+    const [rawKey] = /^(?:\\.|[^\\=:\t\f ])*/s.exec(text)!;
+    const key = decodeProperty(rawKey);
+    const value = text
+      .slice(rawKey.length)
+      .trimStart()
+      .replace(/^[:=]/, "")
+      .trim();
+    const firstLine = entries.get(key)?.firstLine ?? line;
+    const entry = {
+      key,
+      value: decodeProperty(value),
+      line,
+      lastLine: i,
+      start,
+      firstLine,
+      keyLength: rawKey.length,
+      hasSeparator: rawKey.length < text.length,
+    };
+    if (firstLine !== line) {
+      duplicates.push(entry);
+    }
+    entries.set(key, entry);
+  }
+  return { entries, duplicates };
+}
+
+/**
+ * Maps the key's source spelling to editor positions across continued lines.
+ *
+ * @param lines File contents before joining continuations.
+ * @param entry Property whose key should be highlighted.
+ */
+function propertyKeyRange(lines: string[], entry: PropertyEntry): vscode.Range {
+  let line = entry.line;
+  let end = entry.start + entry.keyLength;
+  while (line < entry.lastLine && end >= lines[line].length) {
+    end -= lines[line].length - 1;
+    line++;
+    end += lines[line].length - lines[line].trimStart().length;
+  }
+  return new vscode.Range(
+    new vscode.Position(entry.line, entry.start),
+    new vscode.Position(line, end),
+  );
+}
+
+/**
+ * Key ranges highlight the spelling in the file. The final physical line
+ * includes any continuations of the property value.
+ */
+export type PropertyRanges = Map<
+  string,
+  {
+    range: vscode.Range;
+    lastLine: number;
+    readOnly?: boolean;
+    commentStart?: number;
+  }
+>;
+
+/**
+ * Maps decoded keys to their effective definitions, preserving the source
+ * spelling and line continuations when computing the highlighted ranges.
+ *
+ * @param lines Physical lines of one properties file.
+ * @param entries Parsed entries when the file is already being loaded.
+ */
+export function propertyKeyRanges(
+  lines: string[],
+  entries = parseProperties(lines).entries,
+): PropertyRanges {
+  const ranges: PropertyRanges = new Map();
+  for (const [key, entry] of entries) {
+    if (key) {
+      ranges.set(key, {
+        range: propertyKeyRange(lines, entry),
+        lastLine: entry.lastLine,
+        readOnly: entry.readOnly,
+        commentStart: entry.commentStart,
+      });
+    }
+  }
+  return ranges;
+}
+
+/**
+ * Selects the parser by file name, keeping editor offsets and disk lookups
+ * in the same coordinate system.
+ *
+ * @param filePath Absolute path of the selected message file.
+ * @param text Current file contents.
+ */
+function parseMessageFile(filePath: string, text: string) {
+  const lines = text.split(/\r?\n/);
+  if (isYamlFile(filePath)) {
+    const { entries, duplicates, problem } = yamlMessages(filePath, text);
+    return { lines, entries, duplicates, problem };
+  }
+  return { lines, ...parseProperties(lines), problem: undefined };
+}
+
+/**
+ * Gives unsaved local edits precedence over the copy on disk. Other schemes
+ * can share a path with a file, for example when comparing revisions.
+ */
+function openMessages() {
+  const open = new Map<string, vscode.TextDocument>();
+  for (const document of vscode.workspace.textDocuments ?? []) {
+    if (document.isDirty && document.uri.scheme === "file") {
+      open.set(document.uri.fsPath, document);
+    }
+  }
+  return open;
+}
+
+/**
+ * Updates one selected file in memory, keeping the first file's precedence.
+ * No glob search or disk read is needed while typing.
+ *
+ * @param document Edited local message document.
+ */
+export function updateMessageDocument(document: vscode.TextDocument) {
+  const file = document.uri.fsPath;
+  const previous = loadedFiles.get(file);
+  if (!previous) {
+    return;
+  }
+  const snapshot = parseMessageFile(file, document.getText());
+  loadedFiles.set(file, snapshot);
+  const changed = new Set<string>();
+  for (const [key, entry] of previous.entries) {
+    if (snapshot.entries.get(key)?.value !== entry.value) {
+      changed.add(key);
+    }
+  }
+  for (const key of snapshot.entries.keys()) {
+    if (!previous.entries.has(key)) {
+      changed.add(key);
+    }
+  }
+  for (const key of changed) {
+    delete propertyCache[key];
+  }
+  hasInvalidMessageFile = false;
+  for (const current of loadedFiles.values()) {
+    hasInvalidMessageFile ||= !!current.problem;
+    for (const key of changed) {
+      const entry = current.entries.get(key);
+      if (entry) {
+        propertyCache[key] = entry.value;
+        changed.delete(key);
+      }
+    }
+  }
+  invalidatePropertyKeyIndex();
+  return propertyKeyRanges(snapshot.lines, snapshot.entries);
+}
+
+/**
+ * Resolves definitions from the open buffer, including pending edits.
+ *
+ * @param document Selected message file.
+ */
+export function messageKeyRanges(document: vscode.TextDocument) {
+  const text = document.getText();
+  const path = document.uri.fsPath;
+  return propertyKeyRanges(
+    text.split(/\r?\n/),
+    isYamlFile(path) ? yamlMessages(path, text).entries : undefined,
+  );
+}
+
+/**
+ * Expands patterns in configuration order, sorting the matches within each
+ * pattern by path. Overlapping patterns retain the first match for each file.
+ *
+ * @param globs File patterns in order of priority.
+ */
+async function resolvePropertyFiles(globs: string[]): Promise<vscode.Uri[]> {
+  const files = new Map<string, vscode.Uri>();
+  for (const pattern of globs) {
+    outputChannel.appendLine(`🔍 findFiles pattern: ${pattern}`);
+    const uris = await vscode.workspace.findFiles(pattern);
+    outputChannel.appendLine(
+      `  → found: ${uris.map((u) => u.fsPath).join(", ") || "none"}`,
+    );
+    for (const uri of [...uris].sort((a, b) =>
+      a.fsPath.localeCompare(b.fsPath, "en"),
+    )) {
+      // Keep legacy properties-only selections isolated from other formats.
+      if (
+        !isMessagePath(uri.fsPath) ||
+        (pattern.endsWith(".properties") && !uri.fsPath.endsWith(".properties"))
+      ) {
+        continue;
+      }
+      files.set(uri.fsPath, uri);
+    }
+  }
+  return [...files.values()];
+}
+
+/**
+ * Loads each file once and publishes the values and paths together. For each
+ * key the first file defining it takes priority. Returns the definition
+ * ranges for workspace diagnostics alongside the duplicate check.
+ *
+ * @param customPropertyGlobs Optional patterns overriding workspace settings.
+ * @param duplicateDiagnostics Collection to refresh when loading the workspace's message files.
  */
 export async function loadPropertyDefinitions(
-  customPropertyGlobs: string[] = []
-): Promise<void> {
-  // 1) Reset the in-memory cache.
-  propertyCache = {};
-
-  // 2) Choose the glob list, falling back to workspace settings when needed.
+  customPropertyGlobs: string[] = [],
+  duplicateDiagnostics?: vscode.DiagnosticCollection,
+): Promise<Map<vscode.Uri, PropertyRanges>> {
+  // Choose the glob list, falling back to workspace settings when needed.
   const config = vscode.workspace.getConfiguration(
-    "java-message-key-navigator"
+    "java-message-key-navigator",
   );
   const globs: string[] =
     customPropertyGlobs.length > 0
       ? customPropertyGlobs
       : config.get<string[]>("propertyFileGlobs", []);
 
-  // 3) Expand each glob and load every matching properties file.
-  for (const pattern of globs) {
-    outputChannel.appendLine(`🔍 findFiles pattern: ${pattern}`);
-    const uris = await vscode.workspace.findFiles(pattern);
-    outputChannel.appendLine(
-      `  → found: ${uris.map((u) => u.fsPath).join(", ") || "none"}`
-    );
-    for (const uri of uris) {
-      const fp = uri.fsPath;
-      if (!fs.existsSync(fp)) {continue;}
-      outputChannel.appendLine(`🔄 Loading properties: ${fp}`);
-      const content = fs.readFileSync(fp, "utf-8");
-      content
-        .split(/\r?\n/)
-        .filter((l) => l.trim() && !l.startsWith("#"))
-        .forEach((line) => {
-          const [key, ...valueParts] = line.split("=");
-          propertyCache[key.trim()] = valueParts.join("=").trim();
-        });
+  const signature = JSON.stringify(globs);
+  // Navigation can join an ongoing scan. A workspace refresh must still
+  // rebuild diagnostics, even when the previous request used the same globs.
+  if (!duplicateDiagnostics && signature === pendingPatterns) {
+    return latestLoad;
+  }
+  pendingPatterns = signature;
+  const request: Promise<Map<vscode.Uri, PropertyRanges>> =
+    resolvePropertyFiles(globs).then((matches) => {
+      // Old callers follow the current request, including while it is pending.
+      if (request !== latestLoad) {
+        return latestLoad;
+      }
+      return publishDefinitions(matches, duplicateDiagnostics);
+    });
+  latestLoad = request;
+  try {
+    return await request;
+  } finally {
+    if (request === latestLoad) {
+      pendingPatterns = undefined;
     }
   }
 }
 
 /**
- * Returns every property key currently present in the cache.
+ * Publishes values, ranges and diagnostics from one completed file search.
+ *
+ * @param matches Files in lookup order.
+ * @param duplicateDiagnostics Collection refreshed by workspace scans.
+ */
+function publishDefinitions(
+  matches: vscode.Uri[],
+  duplicateDiagnostics?: vscode.DiagnosticCollection,
+) {
+  const definitions = new Map<vscode.Uri, PropertyRanges>();
+  const files = new Map<string, MessageSnapshot>();
+  const values: Record<string, string> = Object.create(null);
+  const warnings = new Map<vscode.Uri, vscode.Diagnostic[]>();
+  let invalid = false;
+  let includesYaml = false;
+  const open = openMessages();
+  for (const uri of matches) {
+    const { fsPath } = uri;
+    if (!fs.existsSync(fsPath)) {
+      continue;
+    }
+    outputChannel.appendLine(`🔄 Loading properties: ${fsPath}`);
+    const snapshot = parseMessageFile(
+      fsPath,
+      open.get(fsPath)?.getText() ?? fs.readFileSync(fsPath, "utf-8"),
+    );
+    files.set(fsPath, snapshot);
+    const { lines, entries, duplicates, problem } = snapshot;
+    const yaml = isYamlFile(fsPath);
+    includesYaml ||= yaml;
+    if (problem) {
+      invalid = true;
+      if (duplicateDiagnostics) {
+        const { line, start, message } = problem;
+        const warning = new vscode.Diagnostic(
+          new vscode.Range(
+            new vscode.Position(line, start),
+            new vscode.Position(line, start + 1),
+          ),
+          "Invalid message YAML: " + message,
+          vscode.DiagnosticSeverity.Warning,
+        );
+        warning.code = "invalidMessageYaml";
+        warning.source = "Java Message Key Navigator";
+        warnings.set(uri, [warning]);
+      }
+    }
+    for (const [key, entry] of entries) {
+      values[key] ??= entry.value;
+    }
+    if (duplicateDiagnostics) {
+      definitions.set(uri, propertyKeyRanges(lines, entries));
+    }
+    if (duplicateDiagnostics && duplicates.length) {
+      warnings.set(
+        uri,
+        duplicates.map((entry) => {
+          const warning = new vscode.Diagnostic(
+            propertyKeyRange(lines, entry),
+            `Duplicate property key '${entry.key}'. First defined on line ${entry.firstLine + 1}.`,
+            vscode.DiagnosticSeverity.Warning,
+          );
+          warning.code = "duplicatePropertyKey";
+          warning.source = "Java Message Key Navigator";
+          return warning;
+        }),
+      );
+    }
+  }
+  pruneYamlCache(new Set(files.keys()));
+  hasInvalidMessageFile = invalid;
+  messageFileLabel = includesYaml ? "message file" : "properties file";
+  propertyCache = values;
+  invalidatePropertyKeyIndex();
+  loadedFiles = files;
+  if (duplicateDiagnostics) {
+    duplicateDiagnostics.clear();
+    for (const [uri, diagnostics] of warnings) {
+      duplicateDiagnostics.set(uri, diagnostics);
+    }
+  }
+  return definitions;
+}
+
+/**
+ * Returns a new array containing all cached property keys.
  */
 export function getAllPropertyKeys(): string[] {
   return Object.keys(propertyCache);
 }
 
 /**
- * Returns whether the given key exists in the in-memory cache.
+ * Returns whether the cache contains the key, including keys with empty values.
  *
- * @param key Property key to check in cache.
+ * @param key Property key to look up.
  */
 export function isPropertyDefined(key: string): boolean {
   return Object.prototype.hasOwnProperty.call(propertyCache, key);
 }
 
 /**
- * Returns the cached property value for the given key.
+ * Returns the cached property value or `undefined` if the key is missing.
  *
- * @param key Property key whose value should be returned.
+ * @param key Property key to look up.
  */
 export function getPropertyValue(key: string): string | undefined {
   return propertyCache[key];
 }
 
 /**
- * Builds extraction regexes from the extension configuration.
+ * Builds message key patterns from Java source and the shared property key
+ * index. An empty document yields the default Spring pattern.
  *
- * @param documentText Java source text used for inference-based pattern expansion.
+ * @param documentText Source text used for message key inference.
+ * @param path Source file path.
  */
-export function getCustomPatterns(documentText = ""): RegExp[] {
-  const definedKeys = new Set(getAllPropertyKeys());
-  const shouldInfer = documentText.trim().length > 0;
-  const inferredMethods = shouldInfer
-    ? inferMethodPatterns(documentText, definedKeys)
-    : [];
-  const inferredAnnotationPatterns = shouldInfer
-    ? inferAnnotationRegexSources(documentText, definedKeys)
-    : [];
-
-  const invocationRegexes = [...inferredMethods, "messageSource.getMessage"].map(
-    (method) => {
-      const esc = method.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`(?:[\\w$]+\\.)?${esc}\\(\\s*['"]([^'"]+)['"]`, "g");
-    }
+export function getCustomPatterns(
+  documentText = "",
+  path?: string,
+): MessagePattern[] {
+  return messagePatterns(
+    documentText,
+    propertyKeyIndex(getAllPropertyKeys),
+    path,
   );
-
-  // 2) Compile inferred annotation regex patterns.
-  const annotationRegexes = inferredAnnotationPatterns.map((pat) =>
-    new RegExp(pat, "g")
-  );
-
-  // 3) Return the combined pattern list.
-  return [...invocationRegexes, ...annotationRegexes];
 }
 
 /**
- * Finds the location of the first properties entry that defines the key.
+ * Returns the file path and key range of the effective definition, or
+ * `null` if no configured file defines the key.
  *
- * @param key Property key to locate in configured `.properties` files.
+ * @param key Property key to locate.
+ * @param loaded Use the snapshot just refreshed for a definition request.
  */
 export async function findPropertyLocation(
-  key: string
+  key: string,
+  loaded = false,
 ): Promise<{ filePath: string; range: vscode.Range } | null> {
-  const config = vscode.workspace.getConfiguration(
-    "java-message-key-navigator"
-  );
-  const customGlobs = config.get<string[]>("propertyFileGlobs", []);
-  for (const pattern of customGlobs) {
-    const uris = await vscode.workspace.findFiles(pattern);
-    for (const uri of uris) {
-      const fp = uri.fsPath;
-      if (!fs.existsSync(fp)) {continue;}
-      const lines = fs.readFileSync(fp, "utf-8").split(/\r?\n/);
-      const idx = lines.findIndex((l) => l.trim().startsWith(`${key}=`));
-      if (idx !== -1) {
-        const keyStart = lines[idx].indexOf(key);
-        return {
-          filePath: fp,
-          range: new vscode.Range(
-            new vscode.Position(idx, keyStart),
-            new vscode.Position(idx, keyStart + key.length)
-          ),
-        };
+  if (loaded) {
+    for (const [filePath, { lines, entries }] of loadedFiles) {
+      const entry = entries.get(key);
+      if (entry) {
+        return { filePath, range: propertyKeyRange(lines, entry) };
       }
     }
+    return null;
+  }
+  const open = openMessages();
+  for (const { fsPath } of await findPropertiesFiles()) {
+    if (!fs.existsSync(fsPath)) {
+      continue;
+    }
+    const { lines, entries } = parseMessageFile(
+      fsPath,
+      open.get(fsPath)?.getText() ?? fs.readFileSync(fsPath, "utf-8"),
+    );
+    const entry = entries.get(key);
+    if (!entry) {
+      continue;
+    }
+    return { filePath: fsPath, range: propertyKeyRange(lines, entry) };
   }
   return null;
 }
 
 /**
- * Inserts a new property key into the selected file and moves the cursor to
- * the value position.
+ * Keeps the properties file's existing separators, comments and line endings.
+ *
+ * @param raw File text before insertion.
+ * @param allLines Physical lines to edit.
+ * @param entries Effective property definitions.
+ * @param key Decoded message key to insert.
+ */
+function insertPropertyMessage(
+  raw: string,
+  allLines: string[],
+  entries: Map<string, PropertyEntry>,
+  key: string,
+) {
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  // Preserve standalone lines without a separator when choosing where to insert.
+  const sorted = [...entries.keys(), key].sort((a, b) => a.localeCompare(b));
+  const next = entries.get(sorted[sorted.indexOf(key) + 1]);
+  const line = next?.hasSeparator ? next.line : allLines.length;
+
+  // Escape separators before inserting the key.
+  const escapedKey = key
+    .replace(/[\\:= \t\f]|^[#!]/g, "\\$&")
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n");
+  const entry = escapedKey + "=";
+  const append = line === allLines.length;
+  let offset = raw.length;
+  if (!append) {
+    offset = 0;
+    for (let i = 0; i < line; i++) {
+      offset = raw.indexOf("\n", offset) + 1;
+    }
+  }
+  const addition = append ? eol + entry : entry + eol;
+  const text = raw.slice(0, offset) + addition + raw.slice(offset);
+  // A final continuation can swallow the new line even though the write succeeds.
+  const updated = parseProperties(text.split(/\r?\n/)).entries;
+  if (
+    updated.get(key)?.value !== "" ||
+    !Array.from(entries).every(
+      ([name, old]) => updated.get(name)?.value === old.value,
+    )
+  ) {
+    return;
+  }
+  return { text, offset, addition, line, escapedKey };
+}
+
+/**
+ * Inserts a missing key with an empty value, updates the cache, and moves the
+ * caret to the value. Existing keys are left unchanged.
  *
  * @param key Property key to insert.
  * @param fileToUse Glob, relative path, or absolute path to the target file.
  */
 export async function addPropertyKey(key: string, fileToUse: string) {
-  // 1) Capture the source URI from the active editor.
-  const sourceUri = vscode.window.activeTextEditor?.document.uri;
-
-  // 2) Resolve a glob or relative path to a concrete properties file.
+  // Resolve a glob or relative path to a concrete properties file.
   let targetPath = fileToUse;
-  if (!path.isAbsolute(fileToUse) || !fs.existsSync(fileToUse)) {
-    const uris = await vscode.workspace.findFiles(fileToUse);
+  if (!path.isAbsolute(fileToUse)) {
+    const uris = await resolvePropertyFiles([fileToUse]);
     if (uris.length === 0) {
       vscode.window.showErrorMessage(
-        `❌ Property file not found: ${fileToUse}`
+        `❌ Property file not found: ${fileToUse}`,
       );
       return;
     }
     targetPath = uris[0].fsPath;
+  }
+  if (!isMessagePath(targetPath)) {
+    vscode.window.showErrorMessage(
+      "Select a .properties, .yml or .yaml message file.",
+    );
+    return;
   }
   if (!fs.existsSync(targetPath)) {
     vscode.window.showErrorMessage(`❌ Property file not found: ${targetPath}`);
     return;
   }
 
-  // 3) Read the file while preserving its original line ending style.
+  // Read the file while preserving its original line ending style.
   const raw = fs.readFileSync(targetPath, "utf-8");
-  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
-  const allLines = raw.split(/\r?\n/);
   const label = path.basename(targetPath);
-
-  // Build the list of existing keys, excluding blank lines and comments.
-  const keys = allLines
-    .map((line) => line.split("=", 1)[0].trim())
-    .filter((k) => k && !k.startsWith("#"));
-
-  // 4) Reject duplicate keys.
-  if (keys.includes(key)) {
+  const yaml = isYamlFile(targetPath)
+    ? yamlMessages(targetPath, raw)
+    : undefined;
+  const allLines = raw.split(/\r?\n/);
+  const { entries } = yaml ?? parseProperties(allLines);
+  if (entries.has(key)) {
     vscode.window.showWarningMessage(`⚠️ "${key}" already exists in ${label}.`);
     return;
   }
 
-  // 5) Build a key-to-line-number map used to choose the insertion point.
-  const keyLineMap = new Map<string, number>();
-  allLines.forEach((line, idx) => {
-    const rawKey = line.split("=", 1)[0].trim();
-    if (rawKey && !rawKey.startsWith("#") && line.includes("=")) {
-      keyLineMap.set(rawKey, idx);
-    }
-  });
-
-  // Combine and sort existing keys with the new key.
-  const allKeysSorted = [...keys, key].sort((a, b) => a.localeCompare(b));
-  const newIdx = allKeysSorted.indexOf(key);
-
-  let insertIdx: number;
-  if (newIdx === allKeysSorted.length - 1) {
-    // Insert at the end when the new key sorts last.
-    insertIdx = allLines.length;
-  } else {
-    // Otherwise insert before the next key in sorted order.
-    const nextKey = allKeysSorted[newIdx + 1];
-    insertIdx = keyLineMap.get(nextKey) ?? allLines.length;
+  const openDocument = vscode.workspace.textDocuments?.find(
+    (doc) => doc.uri.scheme === "file" && doc.uri.fsPath === targetPath,
+  );
+  if (
+    openDocument &&
+    (openDocument.isDirty || openDocument.getText() !== raw)
+  ) {
+    vscode.window.showWarningMessage(
+      `Cannot safely add "${key}" to ${label}. Save or reload the file first.`,
+    );
+    return;
   }
-
-  // 6) Insert the new line and save the file.
-  allLines.splice(insertIdx, 0, `${key}=`);
-  fs.writeFileSync(targetPath, allLines.join(eol), "utf-8");
+  const insertion = yaml
+    ? insertYamlMessage(raw, yaml, key)
+    : insertPropertyMessage(raw, allLines, entries, key);
+  if (!insertion) {
+    vscode.window.showWarningMessage(
+      `Cannot safely add "${key}" to ${label}. Check the file structure and save any pending edits.`,
+    );
+    return;
+  }
+  const { line: insertIdx } = insertion;
+  if (openDocument) {
+    const edit = new vscode.WorkspaceEdit();
+    edit.insert(
+      openDocument.uri,
+      openDocument.positionAt(insertion.offset),
+      insertion.addition,
+    );
+    if (
+      !(await vscode.workspace.applyEdit(edit)) ||
+      !(await openDocument.save())
+    ) {
+      vscode.window.showWarningMessage(`Could not save "${key}" in ${label}.`);
+      return;
+    }
+  } else {
+    fs.writeFileSync(targetPath, insertion.text, "utf-8");
+  }
   vscode.window.showInformationMessage(
-    `✅ Added "${key}" to ${label}! (line ${insertIdx + 1})`
+    `✅ Added "${key}" to ${label}! (line ${insertIdx + 1})`,
   );
 
-  // 7) Update only the new key in cache without rebuilding other entries.
+  // Update only the new key in cache without rebuilding other entries.
   propertyCache[key] = "";
+  invalidatePropertyKeyIndex();
 
-  // 8) Open the properties file in the primary editor column.
+  // Open the message file in the primary editor column.
   const propDoc = await vscode.workspace.openTextDocument(targetPath);
   const propEd = await vscode.window.showTextDocument(propDoc, {
     viewColumn: vscode.ViewColumn.One,
@@ -233,36 +660,32 @@ export async function addPropertyKey(key: string, fileToUse: string) {
     preview: false,
   });
 
-  // 9) Move the caret to the value position on the inserted line.
-  if (propEd) {
-    // Read the inserted line back from the VS Code document.
+  // Move the caret to the value position on the inserted line.
+  let character: number;
+  if ("character" in insertion) {
+    character = insertion.character;
+  } else {
     const line = propDoc.lineAt(insertIdx);
-    // Place the caret after "=" when present, otherwise at the end of the line.
-    const eqIdx = line.text.indexOf("=");
-    const eqPos = eqIdx >= 0 ? eqIdx + 1 : line.text.length;
-    const pos = new vscode.Position(insertIdx, eqPos);
-    propEd.selection = new vscode.Selection(pos, pos);
-    propEd.revealRange(new vscode.Range(pos, pos));
+    const eqIdx = line.text.indexOf("=", insertion.escapedKey.length);
+    character = eqIdx >= 0 ? eqIdx + 1 : line.text.length;
   }
+  const pos = new vscode.Position(insertIdx, character);
+  propEd.selection = new vscode.Selection(pos, pos);
+  propEd.revealRange(new vscode.Range(pos, pos));
 
   outputChannel.appendLine(
-    `📍 Added ${key}= to ${label} at line ${insertIdx + 1}`
+    `📍 Added ${key} to ${label} at line ${insertIdx + 1}`,
   );
 }
 
 /**
- * Returns every `.properties` file matched by the configured globs.
+ * Returns each matching properties file once in lookup order.
  */
 export async function findPropertiesFiles(): Promise<vscode.Uri[]> {
   const globs = vscode.workspace
     .getConfiguration("java-message-key-navigator")
     .get<string[]>("propertyFileGlobs", []);
-  const uris: vscode.Uri[] = [];
-  for (const glob of globs) {
-    const found = await vscode.workspace.findFiles(glob);
-    uris.push(...found);
-  }
-  return uris;
+  return resolvePropertyFiles(globs);
 }
 
 /**
@@ -271,56 +694,55 @@ export async function findPropertiesFiles(): Promise<vscode.Uri[]> {
  * @param uri URI of the properties file to read.
  */
 export async function readPropertiesFile(
-  uri: vscode.Uri
+  uri: vscode.Uri,
 ): Promise<{ lines: string[] }> {
   const doc = await vscode.workspace.openTextDocument(uri);
   return { lines: doc.getText().split(/\r?\n/) };
 }
 
 /**
- * Returns the first property value found for the given key.
+ * Returns the cached value when available. On a cache miss, searches the
+ * configured files in order and returns the first match or `undefined`.
  *
- * @param key Property key whose value should be resolved.
+ * @param key Message key to look up.
  */
 export async function getMessageValueForKey(
-  key: string
+  key: string,
 ): Promise<string | undefined> {
   const cached = getPropertyValue(key);
   if (cached !== undefined) {
     return cached;
   }
 
+  if (hasInvalidMessageFile) {
+    return undefined;
+  }
   for (const uri of await findPropertiesFiles()) {
     const { lines } = await readPropertiesFile(uri);
-    for (const line of lines) {
-      const m = line.match(/^([^=]+)=(.*)$/);
-      if (m && m[1] === key) {
-        return m[2].trim();
-      }
+    const entry = isYamlFile(uri.fsPath)
+      ? yamlMessages(uri.fsPath, lines.join("\n")).entries.get(key)
+      : parseProperties(lines).entries.get(key);
+    if (entry) {
+      return entry.value;
     }
   }
   return undefined;
 }
 
+const excludedPath =
+  /(?:^|[\\/])(?:\.git|node_modules|target|build|out|dist|tmp|temp|src[\\/](?:test|generated))[\\/]/;
+
 /**
- * Returns whether the given file path should be excluded from validation.
+ * Checks workspace-relative paths so that parent folders cannot hide a
+ * project. Ordinary Java paths need no workspace lookup.
  *
  * @param filePath Absolute path or workspace-relative path.
  */
 export function isExcludedFile(filePath: string): boolean {
-  const excludedDirs = [
-    "/.git/",
-    "/node_modules/",
-    "/target/",
-    "/build/",
-    "/out/",
-    "/dist/",
-    "/tmp/",
-    "/temp/",
-    "/src/test/",
-    "/src/generated/",
-  ];
-  // Normalize path separators so the check works on Windows as well.
-  const normalized = filePath.replace(/\\/g, "/");
-  return excludedDirs.some((dir) => normalized.includes(dir));
+  const kotlin = filePath.endsWith(".kt");
+  if (!kotlin && !excludedPath.test(filePath)) {
+    return false;
+  }
+  const relative = sourcePath(filePath);
+  return excludedPath.test(relative) || (kotlin && isGeneratedSource(relative));
 }

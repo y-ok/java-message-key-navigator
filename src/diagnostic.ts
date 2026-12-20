@@ -1,190 +1,157 @@
+import type { SyntaxNode } from "@lezer/common";
 import * as vscode from "vscode";
+import { inferMethodPatterns } from "./inference";
+import { elements, parseJava, type JavaCall, type KeyLiteral } from "./javaAst";
+import { projectFlow, type PlaceholderUse } from "./projectFlow";
+import { propertyKeyIndex } from "./propertyKeyIndex";
+import { isSource, prepareKotlin } from "./source";
 import { getAllPropertyKeys, getMessageValueForKey } from "./utils";
-import { inferMethodPatterns, parseCallLikeArg } from "./inference";
 
 /**
- * Represents a split argument together with its start offset inside the call.
+ * Reads Java MessageFormat argument indices, ignoring quoted braces.
+ * Two adjacent apostrophes represent one literal apostrophe.
+ *
+ * @param value Decoded message pattern.
  */
-interface ArgPart {
-  text: string;
-  start: number;
+function placeholderIndices(value: string) {
+  const indices = new Set<number>();
+  let quoted = false;
+  let depth = 0;
+  const tokens =
+    /''|'|(?<!\\)\{(?:(\d+)(?=\}|,\s*(?:number|date|time|choice)\s*[,}]))?|(?<!\\)\}/gi;
+  for (const [token, index] of value.matchAll(tokens)) {
+    if (token === "'") {
+      quoted = !quoted;
+    } else if (!quoted && token !== "''") {
+      if (token === "}") {
+        depth--;
+      } else if (index) {
+        indices.add(Number(index));
+        depth++;
+      } else {
+        // An incomplete or unsupported format has no reliable argument count.
+        return;
+      }
+    }
+  }
+  if (depth !== 0) {
+    return;
+  }
+  return [...indices].sort((a, b) => a - b);
 }
 
 /**
- * Validates placeholder usage for supported Java message-key invocations.
+ * Checks placeholder indices and counts at individual key literals.
+ * For annotation attributes, distinguish a proven argument count from a key
+ * printed as text. Unresolved calls retain the existing call-site checks.
  *
- * @param document Java source document to validate.
- * @param collection Diagnostic collection receiving placeholder mismatches.
+ * @param document Source document to validate.
+ * @param collection Diagnostic collection receiving placeholder diagnostics.
  */
 export async function validatePlaceholders(
   document: vscode.TextDocument,
-  collection: vscode.DiagnosticCollection
+  collection: vscode.DiagnosticCollection,
 ) {
-  if (document.languageId !== "java") {return;}
+  if (!isSource(document)) {
+    return;
+  }
   const diagnostics: vscode.Diagnostic[] = [];
-  const seenDiagnostics = new Set<string>();
+  const path = document.uri?.fsPath;
+  if (path?.endsWith(".kt")) {
+    await prepareKotlin();
+  }
   const text = document.getText();
+  const keys = propertyKeyIndex(getAllPropertyKeys);
+  const methods = new Set(inferMethodPatterns(text, keys, path));
+  const ast = projectFlow.syntax(text, path);
 
-  const patterns = inferMethodPatterns(text, new Set(getAllPropertyKeys()));
-  const regexes = patterns
-    .map(normalizeMethodPattern)
-    .filter((pat) => pat.length > 0)
-    .map((pat) => new RegExp(`(?<![\\w$])${escapeRegExp(pat)}\\s*\\(`, "g"));
+  const flow = projectFlow.forSource(text, path);
+  const check = async (
+    key: KeyLiteral,
+    supplied: JavaCall | PlaceholderUse,
+    severity = vscode.DiagnosticSeverity.Error,
+  ) => {
+    if (keys.size && !keys.has(key.value)) {
+      return;
+    }
+    const value = await getMessageValueForKey(key.value);
+    // Plain messages without arguments need neither parsing nor range lookups.
+    if (!value || (supplied === 0 && !value.includes("{"))) {
+      return;
+    }
 
-  for (const regex of regexes) {
-    regex.lastIndex = 0;
-    let match: RegExpExecArray | null;
-    while ((match = regex.exec(text)) !== null) {
-      // 1. Extract the entire argument list enclosed by the call parentheses.
-      const callStart = regex.lastIndex - 1; // Position of the opening parenthesis.
-      let callEnd = callStart,
-        depth = 0;
-      for (let i = callStart; i < text.length; i++) {
-        if (text[i] === "(") {depth++;}
-        else if (text[i] === ")") {depth--;}
-        if (depth === 0) {
-          callEnd = i;
-          break;
-        }
-      }
-      const argString = text.slice(callStart + 1, callEnd);
-
-      // 2. Split arguments safely; the first entry is the key and the rest are values.
-      const parts = safeSplitWithOffsets(argString);
-      if (parts.length === 0) {continue;}
-      const firstArg = parts[0].text.trim();
-      const keyMatch = firstArg.match(/^(['"])([\s\S]*)\1$/);
-      if (!keyMatch) {continue;}
-
-      const key = keyMatch[2];
-      const firstArgOffset = text.indexOf(firstArg, match.index);
-      const keyPos = document.positionAt(firstArgOffset + 1);
-      const keyRange = new vscode.Range(
-        keyPos,
-        keyPos.translate(0, key.length)
+    const report = (message: string) => {
+      const range = new vscode.Range(
+        document.positionAt(key.start),
+        document.positionAt(key.end),
       );
-      const args = parts.slice(1);
-
-      const removedLocaleArg = stripTrailingLocaleArg(args);
-      if (removedLocaleArg && args.length === 0) {
-        continue;
-      }
-
-      // 3. Resolve the message and derive the expected placeholder count.
-      const messageValue = await getMessageValueForKey(key);
-      if (!messageValue) {continue;}
-      const placeholders = Array.from(
-        messageValue.matchAll(/(?<!\\)\{(\d+)\}/g)
-      ).map((m) => Number(m[1]));
-
-      // Validate placeholder ordering, for example missing {0} or skipped indices.
-      if (placeholders.length > 0) {
-        const sorted = [...new Set(placeholders)].sort((a, b) => a - b);
-        const isContinuous = sorted[0] === 0 && sorted.every((v, i) => v === i);
-        if (!isContinuous) {
-          pushDiagnosticOnce(
-            diagnostics,
-            seenDiagnostics,
-            new vscode.Diagnostic(
-              keyRange,
-              `⚠️ Placeholders must start at {0} and be contiguous, but found invalid ordering: {${sorted.join(
-                "}, {"
-              )}}`,
-              vscode.DiagnosticSeverity.Error
-            )
-          );
-        }
-      }
-
-      const expectedArgCount =
-        placeholders.length > 0 ? Math.max(...placeholders) + 1 : 0;
-
-      // === Ignore special trailing arguments that should not count as placeholders. ===
-      if (
-        expectedArgCount === 0 &&
-        args.length === 1 &&
-        isLikelyExceptionArg(args[0].text)
-      ) {
-        // Calls such as log("KEY", e) pass only an exception object, which should
-        // not be counted as a placeholder argument.
-        args.pop();
-      }
-
-      if (args.length > 1) {
-        const lastArg = args[args.length - 1].text.trim();
-        const prevArg = args[args.length - 2].text.trim();
-
-        const isSingleVar = /^[A-Za-z_$][\w$]*$/.test(lastArg);
-        const prevIsArrayLiteral =
-          /^new\s+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*\[\s*\]\s*{[\s\S]*}$/.test(
-            prevArg
-          );
-        const prevIsJoinCall = /\.join\s*\(/.test(prevArg);
-
-        if (isSingleVar) {
-          if (prevIsArrayLiteral) {
-            // Treat a trailing identifier after an array literal as an exception argument.
-            args.pop();
-          } else if (!prevIsJoinCall) {
-            // For plain varargs calls, only ignore the trailing argument when its
-            // resolved type is throwable-like.
-            const precedingCount = args.length - 1;
-            if (
-              precedingCount >= 2 ||
-              (precedingCount === 1 && expectedArgCount === 1)
-            ) {
-              const shouldIgnore = await isThrowableArgument(
-                document,
-                args[args.length - 1],
-                callStart + 1
-              );
-              if (shouldIgnore) {
-                args.pop();
-              }
-            }
-          }
-        }
-      }
-
-      // 4. Count the effective arguments after applying supported shortcuts.
-      let actualArgCount = countActualArguments(args, expectedArgCount);
-      if (args.length === 1) {
-        const singleArgText = args[0].text;
-        const isJoinCall = /\.join\s*\(/.test(singleArgText);
-        const isArrayLiteral =
-          /^new\s+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*\[\s*\]\s*{[\s\S]*}$/.test(
-            singleArgText.trim()
-          );
-        if (isJoinCall || isArrayLiteral) {
-          // Preserve existing special handling for join()/array literal inputs.
-          actualArgCount = countActualArguments(args, expectedArgCount);
-        } else {
-          const inferred = parseCallLikeArg(singleArgText);
-          if (inferred) {
-            const inferredArrayArgCount = inferReturnedArrayArgCountForCall(
-              text,
-              inferred.methodName,
-              inferred.argCount
-            );
-            actualArgCount = inferredArrayArgCount ?? inferred.argCount;
-          }
-        }
-      }
-
-      // 5. Emit a diagnostic when the placeholder count does not match.
-      if (
-        (expectedArgCount === 0 && actualArgCount > 0) ||
-        (expectedArgCount > 0 && actualArgCount !== expectedArgCount)
-      ) {
-        pushDiagnosticOnce(
-          diagnostics,
-          seenDiagnostics,
-          new vscode.Diagnostic(
-            keyRange,
-            `⚠️ Placeholder count (${expectedArgCount}) doesn’t match provided argument count (${actualArgCount}).`,
-            vscode.DiagnosticSeverity.Error
-          )
+      diagnostics.push(new vscode.Diagnostic(range, message, severity));
+    };
+    const sorted = placeholderIndices(value);
+    if (!sorted) {
+      return;
+    }
+    if (supplied === "unexpanded") {
+      if (sorted.length) {
+        const label = sorted.length === 1 ? "placeholder" : "placeholders";
+        report(
+          `⚠️ Message key '${key.value}' is output directly, leaving ${sorted.length} ${label} unexpanded.`,
         );
+      }
+      return;
+    }
+    if (sorted.some((index, i) => index !== i)) {
+      report(
+        `⚠️ Placeholders must start at {0} and be contiguous, but found invalid ordering: {${sorted.join("}, {")}}`,
+      );
+    }
+
+    const expected = sorted.length ? sorted[sorted.length - 1] + 1 : 0;
+    const actual =
+      typeof supplied === "object"
+        ? await countArguments(
+            document,
+            text,
+            supplied,
+            parseJava(text).arrayReturns,
+            expected,
+          )
+        : supplied;
+    if (typeof actual === "number" && actual !== expected) {
+      report(
+        `⚠️ Placeholder count (${expected}) doesn’t match provided argument count (${actual}).`,
+      );
+    }
+  };
+  for (const call of ast.calls) {
+    const matches = flow?.calls.get(call);
+    const match = matches?.[0];
+    const key = match?.key ?? call.key;
+    if (!key?.value || (!match && !call.spring && !methods.has(call.target))) {
+      continue;
+    }
+    // Separate keys in one wrapper do not share a predictable argument list.
+    const supplied =
+      matches && matches.length > 1 ? "unknown" : flow?.counts.get(key.start);
+    await check(
+      key,
+      supplied ??
+        ("supplied" in call
+          ? call.supplied
+          : call.args.length === 1
+            ? 0
+            : call),
+    );
+  }
+  if (flow?.counts.size) {
+    for (const { key } of ast.attributes) {
+      const count = flow.counts.get(key.start);
+      if (
+        key.value &&
+        (typeof count === "number" ||
+          (count === "unexpanded" && keys.has(key.value)))
+      ) {
+        await check(key, count, vscode.DiagnosticSeverity.Warning);
       }
     }
   }
@@ -192,92 +159,111 @@ export async function validatePlaceholders(
 }
 
 /**
- * Adds a diagnostic only once for the same location and message pair.
+ * Counts values supplied to placeholders or returns `undefined` when the count
+ * is unknown. For Spring calls with three or four arguments, only the second
+ * argument supplies values. A null array counts as zero.
  *
- * @param diagnostics Target diagnostic array.
- * @param seenDiagnostics Deduplication key set.
- * @param diagnostic Diagnostic candidate to add.
+ * @param document Source document used to resolve exception types.
+ * @param text Source text matching the argument offsets.
+ * @param call Message invocation including the key argument.
+ * @param returns Array lengths indexed by helper name and parameter count.
+ * @param expected Required placeholder count used for the `join` heuristic.
  */
-function pushDiagnosticOnce(
-  diagnostics: vscode.Diagnostic[],
-  seenDiagnostics: Set<string>,
-  diagnostic: vscode.Diagnostic
-): void {
-  const { start, end } = diagnostic.range;
-  const key = `${start.line}:${start.character}:${end.line}:${end.character}:${diagnostic.message}`;
-  if (seenDiagnostics.has(key)) {
-    return;
+async function countArguments(
+  document: vscode.TextDocument,
+  text: string,
+  call: JavaCall,
+  returns: Map<string, number>,
+  expected: number,
+): Promise<number | undefined> {
+  const source = (node: SyntaxNode) => text.slice(node.from, node.to);
+  const isJoin = (node: SyntaxNode) =>
+    node.name === "MethodInvocation" &&
+    source(node.getChild("MethodName")!) === "join";
+  const spring =
+    call.spring && (call.args.length === 3 || call.args.length === 4);
+  const args = spring ? [call.args[1]] : call.args.slice(1);
+
+  if (
+    !spring &&
+    args.length &&
+    isLikelyLocaleArg(source(args[args.length - 1]))
+  ) {
+    args.pop();
+    if (!args.length) {
+      return undefined;
+    }
+  }
+  const last = args[args.length - 1];
+  if (!spring && last?.name === "Identifier") {
+    if (args.length === 1 && !expected && isLikelyExceptionArg(source(last))) {
+      return 0;
+    }
+    if (args.length > 1) {
+      const previous = args[args.length - 2];
+      if (
+        previous.getChild("ArrayInitializer") ||
+        (!isJoin(previous) &&
+          (args.length > 2 || expected === 1) &&
+          (await isThrowableArgument(document, last.from)))
+      ) {
+        args.pop();
+      }
+    }
   }
 
-  seenDiagnostics.add(key);
-  diagnostics.push(diagnostic);
-}
-
-/**
- * Normalizes a configured method pattern so it can be converted to a call regex.
- *
- * @param pattern Method pattern from configuration or inference.
- */
-function normalizeMethodPattern(pattern: string): string {
-  return pattern.trim().replace(/\(\s*$/, "");
-}
-
-/**
- * Escapes regular-expression metacharacters in literal method names.
- *
- * @param value Literal value to escape.
- */
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/**
- * Removes a trailing locale argument from the parsed argument list.
- *
- * @param args Parsed argument list from a message call.
- */
-function stripTrailingLocaleArg(args: ArgPart[]): boolean {
-  if (args.length === 0) {
-    return false;
+  if (args.length !== 1) {
+    return args.length;
   }
-
-  const lastArg = args[args.length - 1].text;
-  if (!isLikelyLocaleArg(lastArg)) {
-    return false;
+  const arg = args[0];
+  if (
+    arg.name === "null" ||
+    (arg.name === "CastExpression" && arg.getChild("null"))
+  ) {
+    return 0;
   }
-
-  args.pop();
-  return true;
+  const initializer = arg.getChild("ArrayInitializer");
+  if (initializer) {
+    const values = elements(initializer);
+    if (!spring && values.length === 1 && isJoin(values[0])) {
+      return expected;
+    }
+    return values.length;
+  }
+  if (arg.name === "MethodInvocation") {
+    if (isJoin(arg)) {
+      return expected;
+    }
+    const name = source(arg.getChild("MethodName")!);
+    const arity = elements(arg.getChild("ArgumentList")!).length;
+    return returns.get(name + "/" + arity) ?? (spring ? undefined : arity);
+  }
+  // A variable holding a Spring argument array has no statically known length.
+  return spring ? undefined : 1;
 }
 
 /**
- * Heuristically detects locale-like expressions that should not count as
- * message placeholders.
+ * Checks whether a trailing argument looks like a locale expression.
  *
- * @param arg Argument token to evaluate.
+ * @param arg Java argument text to inspect.
  */
 function isLikelyLocaleArg(arg: string): boolean {
-  const trimmed = arg.trim();
-
-  return (
-    /(?:^|[.])getLocale\s*\(\s*\)\s*$/.test(trimmed) ||
-    /locale/i.test(trimmed) ||
-    /\bLocale\b/.test(trimmed)
-  );
+  return /locale/i.test(arg);
 }
 
 /**
- * Heuristically detects exception-like identifiers used without type
- * information.
+ * Checks whether an identifier follows an exception naming convention.
  *
- * @param arg Argument token to evaluate.
+ * @param arg Java argument text to inspect.
  */
 function isLikelyExceptionArg(arg: string): boolean {
   const trimmed = arg.trim();
   const isIdentifier = /^[A-Za-z_$][\w$]*$/.test(trimmed);
-  if (!isIdentifier) {return false;}
+  if (!isIdentifier) {
+    return false;
+  }
 
-  if (/^(e|ex|err|error|exception|throwable|cause)$/i.test(trimmed)) {
+  if (/^(e|ex|err)$/i.test(trimmed)) {
     return true;
   }
 
@@ -285,295 +271,16 @@ function isLikelyExceptionArg(arg: string): boolean {
 }
 
 /**
- * Splits a raw argument list while respecting nested syntax and string literals.
+ * Checks whether a trailing argument resolves to a throwable type. Returns
+ * `false` if VS Code cannot resolve the type.
  *
- * @param argString Raw text inside call parentheses.
- */
-function safeSplit(argString: string): string[] {
-  return safeSplitWithOffsets(argString).map((part) => part.text);
-}
-
-/**
- * Splits a raw argument list and preserves each part's relative offset.
- *
- * @param argString Raw text inside call parentheses.
- */
-function safeSplitWithOffsets(argString: string): ArgPart[] {
-  const result: ArgPart[] = [];
-  let buffer = "";
-  let inQuotes = false;
-  let quoteChar = "";
-  let parenDepth = 0; // ()
-  let braceDepth = 0; // {}
-  let bracketDepth = 0; // []
-  let tokenStart = -1;
-
-  for (let i = 0; i < argString.length; i++) {
-    const ch = argString[i];
-    if (tokenStart === -1 && /\S/.test(ch)) {
-      tokenStart = i;
-    }
-
-    if (inQuotes) {
-      buffer += ch;
-      if (ch === quoteChar && argString[i - 1] !== "\\") {
-        inQuotes = false;
-        quoteChar = "";
-      }
-      continue;
-    }
-
-    if (ch === '"' || ch === "'") {
-      inQuotes = true;
-      quoteChar = ch;
-      buffer += ch;
-      continue;
-    }
-
-    if (ch === "(") {
-      parenDepth++;
-      buffer += ch;
-      continue;
-    }
-    if (ch === ")") {
-      parenDepth--;
-      buffer += ch;
-      continue;
-    }
-    if (ch === "{") {
-      braceDepth++;
-      buffer += ch;
-      continue;
-    }
-    if (ch === "}") {
-      braceDepth--;
-      buffer += ch;
-      continue;
-    }
-    if (ch === "[") {
-      bracketDepth++;
-      buffer += ch;
-      continue;
-    }
-    if (ch === "]") {
-      bracketDepth--;
-      buffer += ch;
-      continue;
-    }
-
-    // Split only on top-level commas.
-    if (
-      ch === "," &&
-      parenDepth === 0 &&
-      braceDepth === 0 &&
-      bracketDepth === 0
-    ) {
-      pushArgPart(result, buffer, tokenStart);
-      buffer = "";
-      tokenStart = -1;
-      continue;
-    }
-
-    buffer += ch;
-  }
-
-  pushArgPart(result, buffer, tokenStart);
-  return result;
-}
-
-/**
- * Pushes a trimmed argument token into the parsed result list.
- *
- * @param result Destination array for parsed arguments.
- * @param raw Raw token text before trimming.
- * @param tokenStart Relative start offset of the token.
- */
-function pushArgPart(result: ArgPart[], raw: string, tokenStart: number): void {
-  const trimmed = raw.trim();
-  if (trimmed === "") {
-    return;
-  }
-
-  const leadingWhitespace = raw.length - raw.trimStart().length;
-  result.push({
-    text: trimmed,
-    start: tokenStart,
-  });
-}
-
-/**
- * Counts effective placeholder arguments after applying supported shortcuts.
- *
- * @param args Parsed placeholder argument candidates.
- * @param expectedArgCount Placeholder count expected from message template.
- */
-function countActualArguments(
-  args: ArgPart[],
-  expectedArgCount: number
-): number {
-  const argTexts = args.map((arg) => arg.text);
-  if (
-    argTexts.length === 0 ||
-    (argTexts.length === 1 && argTexts[0].trim() === "")
-  ) {
-    return 0;
-  }
-
-  if (argTexts.length === 1) {
-    if (isNullArrayArgument(argTexts[0])) {
-      return 0;
-    }
-
-    const arrayMatch = argTexts[0].match(
-      /new\s+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*\[\s*\]\s*{([\s\S]*?)}/
-    );
-    if (arrayMatch) {
-      const arr = safeSplit(arrayMatch[1]);
-      if (arr.length === 1 && /\.join\s*\(/.test(arr[0])) {
-        return expectedArgCount;
-      }
-      return arr.filter((e) => e.trim() !== "").length;
-    }
-
-    if (/\.join\s*\(/.test(argTexts[0])) {
-      return expectedArgCount;
-    }
-
-    return 1;
-  }
-
-  return argTexts.filter((e) => e.trim() !== "").length;
-}
-
-/**
- * Detects arguments that explicitly pass no placeholder values, such as
- * `null` or `(Object[]) null`.
- *
- * @param argText Single argument text.
- */
-function isNullArrayArgument(argText: string): boolean {
-  const trimmed = argText.trim();
-  if (trimmed === "null") {
-    return true;
-  }
-
-  return /^\(\s*[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*(?:\s*\[\s*\])+\s*\)\s*null$/.test(
-    trimmed
-  );
-}
-
-/**
- * Infers argument count when a single helper-call argument resolves to a
- * locally-declared method that returns an array literal.
- *
- * This logic targets syntactically valid Java method declarations.
- *
- * @param source Full Java source text.
- * @param methodName Helper method name used at the call site.
- * @param callArgCount Argument count at the helper call site.
- */
-function inferReturnedArrayArgCountForCall(
-  source: string,
-  methodName: string,
-  callArgCount: number
-): number | null {
-  const declarationRegex = new RegExp(
-    `\\b(?:public|protected|private|static|final|synchronized|native|abstract|strictfp|\\s)+` +
-      `[A-Za-z_$][\\w$]*(?:\\.[A-Za-z_$][\\w$]*)*\\s*\\[\\s*]\\s*` +
-      `${escapeRegExp(methodName)}\\s*\\(([^)]*)\\)\\s*\\{`,
-    "g"
-  );
-
-  let declarationMatch: RegExpExecArray | null;
-  while ((declarationMatch = declarationRegex.exec(source)) !== null) {
-    const declaredParamCount = countMethodParams(declarationMatch[1].trim());
-    if (declaredParamCount !== callArgCount) {
-      continue;
-    }
-
-    const bodyStart = declarationRegex.lastIndex - 1;
-    const bodyEnd = findMatchingBrace(source, bodyStart);
-    const body = source.slice(bodyStart + 1, bodyEnd);
-    const arrayReturnMatch = body.match(
-      /return\s+new\s+[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*\[\s*]\s*{([\s\S]*?)}\s*;/
-    );
-    if (!arrayReturnMatch) {
-      continue;
-    }
-
-    return safeSplit(arrayReturnMatch[1]).filter((item) => item.trim() !== "").length;
-  }
-
-  return null;
-}
-
-/**
- * Counts method parameters while ignoring commas inside generic type brackets.
- *
- * @param paramsText Raw parameter-list text from a method declaration.
- */
-function countMethodParams(paramsText: string): number {
-  if (paramsText.length === 0) {
-    return 0;
-  }
-
-  let count = 1;
-  let angleDepth = 0;
-  for (let i = 0; i < paramsText.length; i++) {
-    const ch = paramsText[i];
-    if (ch === "<") {
-      angleDepth++;
-      continue;
-    }
-    if (ch === ">" && angleDepth > 0) {
-      angleDepth--;
-      continue;
-    }
-    if (ch === "," && angleDepth === 0) {
-      count++;
-    }
-  }
-  return count;
-}
-
-/**
- * Finds the matching `}` for a method body that starts with `{`.
- *
- * @param source Source text containing a method body.
- * @param openBraceIndex Index of the opening `{`.
- */
-function findMatchingBrace(source: string, openBraceIndex: number): number {
-  let depth = 0;
-  let endIndex = openBraceIndex;
-  for (let i = openBraceIndex; i < source.length; i++) {
-    if (source[i] === "{") {
-      depth++;
-      continue;
-    }
-    if (source[i] === "}") {
-      depth--;
-      if (depth === 0) {
-        endIndex = i;
-        break;
-      }
-    }
-  }
-  return endIndex;
-}
-
-/**
- * Resolves the trailing argument type and returns whether it is throwable-like.
- *
- * @param document Java source document that owns the call expression.
- * @param arg Parsed trailing argument candidate.
- * @param baseOffset Offset of the first argument character in source text.
+ * @param document Source document containing the invocation.
+ * @param queryOffset UTF-16 offset of the argument in the document.
  */
 async function isThrowableArgument(
   document: vscode.TextDocument,
-  arg: ArgPart,
-  baseOffset: number
+  queryOffset: number,
 ): Promise<boolean> {
-  const queryOffset = baseOffset + arg.start;
   let locations: Array<vscode.Location | vscode.LocationLink> = [];
   try {
     locations =
@@ -582,7 +289,7 @@ async function isThrowableArgument(
       >(
         "vscode.executeTypeDefinitionProvider",
         document.uri,
-        document.positionAt(queryOffset)
+        document.positionAt(queryOffset),
       )) ?? [];
   } catch {
     return false;
@@ -598,29 +305,28 @@ async function isThrowableArgument(
 }
 
 /**
- * Follows a type-definition location chain to determine whether it resolves to
- * a throwable type.
+ * Follows base types to identify a throwable, stopping at a repeated location
+ * or after eight inheritance steps.
  *
- * @param location Current type-definition location to inspect.
- * @param visited Visited location keys used to avoid recursion loops.
- * @param depth Current recursion depth.
+ * @param location Type definition to inspect.
+ * @param visited Locations already examined during this lookup.
+ * @param depth Number of inheritance steps from the original type.
  */
 async function locationResolvesToThrowable(
   location: vscode.Location | vscode.LocationLink,
   visited: Set<string>,
-  depth: number
+  depth: number,
 ): Promise<boolean> {
   if (depth > 8) {
     return false;
   }
 
-  const targetUri = isLocationLink(location) ? location.targetUri : location.uri;
+  const targetUri = isLocationLink(location)
+    ? location.targetUri
+    : location.uri;
   const targetRange = isLocationLink(location)
     ? (location.targetSelectionRange ?? location.targetRange)
     : location.range;
-  if (!targetRange) {
-    return false;
-  }
   const visitKey = `${targetUri.toString()}:${targetRange.start.line}:${targetRange.start.character}`;
   if (visited.has(visitKey)) {
     return false;
@@ -660,7 +366,7 @@ async function locationResolvesToThrowable(
       >(
         "vscode.executeTypeDefinitionProvider",
         doc.uri,
-        new vscode.Position(declaration.line, extendsIndex)
+        new vscode.Position(declaration.line, extendsIndex),
       )) ?? [];
   } catch {
     return false;
@@ -681,32 +387,34 @@ async function locationResolvesToThrowable(
  * @param location Location result returned by VS Code APIs.
  */
 function isLocationLink(
-  location: vscode.Location | vscode.LocationLink
+  location: vscode.Location | vscode.LocationLink,
 ): location is vscode.LocationLink {
   return "targetUri" in location;
 }
 
 /**
- * Finds a nearby class or record declaration for a resolved Java type.
+ * Finds the first class or record declaration within five lines of the type
+ * definition location.
  *
- * @param document Opened Java type-definition document.
- * @param aroundLine Line near the type-definition target.
+ * @param document Source document containing the type definition.
+ * @param aroundLine Zero-based line reported by the type definition provider.
  */
 function findTypeDeclaration(
   document: vscode.TextDocument,
-  aroundLine: number
-): { name: string; extendsName?: string; line: number; lineText: string } | null {
-  const lineCount =
-    typeof (document as any).lineCount === "number"
-      ? (document as any).lineCount
-      : Math.max(aroundLine + 1, 1);
+  aroundLine: number,
+): {
+  name: string;
+  extendsName?: string;
+  line: number;
+  lineText: string;
+} | null {
   const startLine = Math.max(0, aroundLine - 5);
-  const endLine = Math.min(lineCount - 1, aroundLine + 5);
+  const endLine = Math.min(document.lineCount - 1, aroundLine + 5);
 
   for (let line = startLine; line <= endLine; line++) {
     const lineText = document.lineAt(line).text;
     const match = lineText.match(
-      /\b(?:class|record)\s+([A-Za-z_$][\w$]*)(?:\s+extends\s+([A-Za-z_$][\w$.]*))?/
+      /\b(?:class|record)\s+([A-Za-z_$][\w$]*)(?:\s+extends\s+([A-Za-z_$][\w$.]*))?/,
     );
     if (match) {
       return {
@@ -728,6 +436,6 @@ function findTypeDeclaration(
  */
 function isThrowableTypeName(typeName: string): boolean {
   return /^(?:Throwable|Exception|RuntimeException|Error)$/.test(
-    typeName.split(".").pop()!
+    typeName.split(".").pop()!,
   );
 }

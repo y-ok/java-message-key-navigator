@@ -23,19 +23,24 @@ jest.mock("vscode", () => ({
     constructor(
       public range: any,
       public message: string,
-      public severity: any
+      public severity: any,
     ) {}
   },
   DiagnosticSeverity: { Error: 0 },
   Range: class {
-    constructor(public start: any, public end: any) {}
+    constructor(
+      public start: any,
+      public end: any,
+    ) {}
   },
   Position: class {
-    constructor(public line: number, public character: number) {}
+    constructor(
+      public line: number,
+      public character: number,
+    ) {}
   },
 }));
 
-import * as vscode from "vscode";
 import type { DiagnosticCollection, TextDocument } from "vscode";
 import { validatePlaceholders } from "../src/diagnostic";
 
@@ -54,7 +59,10 @@ describe("validatePlaceholders inference mode", () => {
       positionAt: (offset: number) => ({
         line: 0,
         character: offset,
-        translate: (_l: number, c: number) => ({ line: 0, character: offset + c }),
+        translate: (_l: number, c: number) => ({
+          line: 0,
+          character: offset + c,
+        }),
       }),
       uri: { fsPath: "/fake/Doc.java" },
     } as any;

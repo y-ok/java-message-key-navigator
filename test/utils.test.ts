@@ -1,20 +1,7 @@
-// test/utils.test.ts
-
-/**
- * まず最初に、fs.existsSync を jest.fn() で置き換えておく
- */
-jest.mock("fs", () => {
-  const real = jest.requireActual("fs");
-  return {
-    ...real,
-    existsSync: jest.fn(),
-  };
-});
-
+import { strict as assert } from "assert";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { strict as assert } from "assert";
 import * as vscode from "vscode";
 import { outputChannel } from "../src/outputChannel";
 
@@ -22,28 +9,34 @@ import { outputChannel } from "../src/outputChannel";
 jest.mock("vscode", () => ({
   __esModule: true,
   workspace: {
-    workspaceFolders: undefined as any,
     getConfiguration: jest.fn(),
     findFiles: jest.fn(),
     openTextDocument: jest.fn(),
-    applyEdit: jest.fn(),
   },
   window: {
     showErrorMessage: jest.fn(),
     showWarningMessage: jest.fn(),
     showInformationMessage: jest.fn(),
-    createOutputChannel: jest.fn(),
     showTextDocument: jest.fn(),
   },
   Selection: class {
-    constructor(public start: any, public end: any) {}
+    constructor(
+      public start: any,
+      public end: any,
+    ) {}
   },
   Uri: { file: (fsPath: string) => ({ fsPath }) },
   Position: class {
-    constructor(public line: number, public character: number) {}
+    constructor(
+      public line: number,
+      public character: number,
+    ) {}
   },
   Range: class {
-    constructor(public start: any, public end: any) {}
+    constructor(
+      public start: any,
+      public end: any,
+    ) {}
   },
   ViewColumn: { One: 1 },
 }));
@@ -55,70 +48,271 @@ jest.mock("../src/outputChannel", () => ({
 }));
 
 import {
-  loadPropertyDefinitions,
-  getAllPropertyKeys,
-  getPropertyValue,
-  isPropertyDefined,
-  getCustomPatterns,
-  findPropertyLocation,
-  isExcludedFile,
   addPropertyKey,
   findPropertiesFiles,
-  readPropertiesFile,
+  findPropertyLocation,
+  getAllPropertyKeys,
+  getCustomPatterns,
   getMessageValueForKey,
+  getPropertyValue,
+  isExcludedFile,
+  isMessageFile,
+  isPropertyDefined,
+  loadPropertyDefinitions,
+  readPropertiesFile,
 } from "../src/utils";
 
 describe("utils.ts", () => {
-  describe("loadPropertyDefinitions / キャッシュ取得", () => {
-    let tmpDir: string;
-    let propFile: string;
+  let directory: string;
+  let globs: string[];
+  const editor = { selection: undefined, revealRange: jest.fn() };
 
-    beforeEach(async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      propFile = path.join(tmpDir, "test.properties");
-      fs.writeFileSync(
-        propFile,
-        `
-        # コメント行
-        key1=val1
-        key2=val2
-        `.trim()
-      );
+  function writeFile(name: string, text: string) {
+    const file = path.join(directory, name);
+    fs.writeFileSync(file, text);
+    return file;
+  }
 
-      (fs.existsSync as jest.Mock).mockReturnValue(true);
-      (vscode.workspace as any).workspaceFolders = [
-        { uri: vscode.Uri.file(tmpDir) },
-      ];
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(propFile),
-      ]);
+  function findFiles(...files: string[]) {
+    (vscode.workspace.findFiles as jest.Mock).mockResolvedValue(
+      files.map(vscode.Uri.file),
+    );
+  }
 
-      await loadPropertyDefinitions(["**/*.properties"]);
+  beforeEach(async () => {
+    jest.resetAllMocks();
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), "jmk-utils-"));
+    globs = [];
+    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
+      get: (key: string, defaultValue: string[]) =>
+        key === "propertyFileGlobs" && globs.length ? globs : defaultValue,
+    });
+    findFiles();
+    (vscode.workspace.openTextDocument as jest.Mock).mockImplementation(
+      async (target: string | vscode.Uri) => {
+        const file = typeof target === "string" ? target : target.fsPath;
+        const text = fs.readFileSync(file, "utf8");
+        const lines = text.split(/\r?\n/);
+        return {
+          getText: () => text,
+          lineAt: (index: number) => ({ text: lines[index] }),
+        };
+      },
+    );
+    editor.selection = undefined;
+    (vscode.window.showTextDocument as jest.Mock).mockResolvedValue(editor);
+    await loadPropertyDefinitions();
+    jest.clearAllMocks();
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  describe("メッセージファイルの安全な更新", () => {
+    it("広い glob に一致した JSON は読み込まず、絶対パスで直接指定しても変更しない", async () => {
+      const raw = '{"title":"Welcome"}';
+      const json = writeFile("messages.json", raw);
+      const properties = writeFile("messages.properties", "MSG=OK");
+      const yaml = writeFile("messages.yml", "LABEL: Title");
+      globs = ["messages.*"];
+      findFiles(json, properties, yaml);
+      await loadPropertyDefinitions();
+      expect(getAllPropertyKeys()).toEqual(["MSG", "LABEL"]);
+      expect(isMessageFile(vscode.Uri.file(json))).toBe(false);
+      await addPropertyKey("NEW", json);
+      expect(fs.readFileSync(json, "utf8")).toBe(raw);
+      expect(vscode.window.showErrorMessage).toHaveBeenCalledTimes(1);
+      expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+      expect(vscode.workspace.openTextDocument).not.toHaveBeenCalled();
     });
 
-    it("プロパティキーと値が正しくキャッシュされる", () => {
-      const keys = getAllPropertyKeys();
-      assert.deepStrictEqual(new Set(keys), new Set(["key1", "key2"]));
-      assert.strictEqual(getPropertyValue("key1"), "val1");
-      assert.strictEqual(getPropertyValue("key2"), "val2");
+    it("末尾に未完の継続行があれば追加を拒否し、ファイルとキャッシュを維持する", async () => {
+      const raw = "MAIN=hello\\";
+      const file = writeFile("messages.properties", raw);
+      globs = ["messages.properties"];
+      findFiles(file);
+      await loadPropertyDefinitions();
+      await addPropertyKey("NEXT", file);
+      expect(fs.readFileSync(file, "utf8")).toBe(raw);
+      expect(isPropertyDefined("NEXT")).toBe(false);
+      expect(vscode.window.showWarningMessage).toHaveBeenCalledTimes(1);
+      expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+      expect(vscode.window.showTextDocument).not.toHaveBeenCalled();
+    });
+
+    it("末尾の二重バックスラッシュは保持し、独立したキーを追加する", async () => {
+      const raw = "MAIN=hello\\\\";
+      const file = writeFile("messages.properties", raw);
+      await addPropertyKey("NEXT", file);
+      expect(fs.readFileSync(file, "utf8")).toBe(raw + "\nNEXT=");
+      findFiles(file);
+      await loadPropertyDefinitions(["messages.properties"]);
+      expect(getPropertyValue("MAIN")).toBe("hello\\");
+      expect(getPropertyValue("NEXT")).toBe("");
+    });
+
+    it.each([true, false])(
+      "未保存またはディスクと異なる properties には書き込まない（isDirty=%s）",
+      async (isDirty) => {
+        const file = writeFile("messages.properties", "A=old");
+        const workspace = vscode.workspace as any;
+        const save = jest.fn();
+        workspace.textDocuments = [
+          {
+            uri: { scheme: "file", fsPath: file },
+            isDirty,
+            getText: () => "A=unsaved",
+            save,
+          },
+        ];
+        try {
+          await addPropertyKey("B", file);
+          expect(fs.readFileSync(file, "utf8")).toBe("A=old");
+          expect(save).not.toHaveBeenCalled();
+          expect(vscode.window.showWarningMessage).toHaveBeenCalledTimes(1);
+          expect(vscode.window.showInformationMessage).not.toHaveBeenCalled();
+          expect(isPropertyDefined("B")).toBe(false);
+        } finally {
+          delete workspace.textDocuments;
+        }
+      },
+    );
+
+    it("開いている properties の既存行を置き換えず、エディターに挿入して保存する", async () => {
+      const raw = "A=first\r\nC=third";
+      const file = writeFile("messages.properties", raw);
+      const workspace = vscode.workspace as any;
+      const api = vscode as any;
+      const uri = { scheme: "file", fsPath: file };
+      const insert = jest.fn();
+      const save = jest.fn().mockResolvedValue(true);
+      const positionAt = jest.fn().mockReturnValue(new vscode.Position(1, 0));
+      workspace.textDocuments = [
+        { uri, getText: () => raw, isDirty: false, positionAt, save },
+      ];
+      workspace.applyEdit = jest.fn().mockResolvedValue(true);
+      api.WorkspaceEdit = class {
+        insert = insert;
+      };
+      try {
+        await addPropertyKey("B", file);
+        expect(positionAt).toHaveBeenCalledWith(raw.indexOf("C="));
+        expect(insert).toHaveBeenCalledWith(
+          uri,
+          new vscode.Position(1, 0),
+          "B=\r\n",
+        );
+        expect(save).toHaveBeenCalledTimes(1);
+        expect(fs.readFileSync(file, "utf8")).toBe(raw);
+        expect(getPropertyValue("B")).toBe("");
+      } finally {
+        delete workspace.textDocuments;
+        delete workspace.applyEdit;
+        delete api.WorkspaceEdit;
+      }
+    });
+  });
+
+  it("properties の値を一度だけ復号し、Unicode 表記の引数とバックスラッシュを区別する", async () => {
+    globs = ["messages.properties"];
+    findFiles(
+      writeFile(
+        "messages.properties",
+        [
+          "HELLO=\\u3053\\u3093\\u306b\\u3061\\u306f",
+          "TOTAL=Total \\u007b0\\u007d",
+          "RAW=\\\\u3053",
+          "LINE=first\\nsecond\\tend",
+          "EMOJI=\\uD83D\\uDE00",
+        ].join("\n"),
+      ),
+    );
+    expect(await getMessageValueForKey("HELLO")).toBe("こんにちは");
+    await loadPropertyDefinitions();
+    expect(getPropertyValue("HELLO")).toBe("こんにちは");
+    expect(getPropertyValue("TOTAL")).toBe("Total {0}");
+    expect(getPropertyValue("RAW")).toBe("\\u3053");
+    expect(getPropertyValue("LINE")).toBe("first\nsecond\tend");
+    expect(getPropertyValue("EMOJI")).toBe("😀");
+  });
+
+  it("親フォルダ名でプロジェクトを除外せず、その中の生成物とテストだけを除外する", () => {
+    const workspace = vscode.workspace as any;
+    const root = "/Users/dev/temp/build/project";
+    workspace.workspaceFolders = [{ uri: vscode.Uri.file(root) }];
+    workspace.asRelativePath = (uri: vscode.Uri) =>
+      path.relative(root, uri.fsPath);
+    try {
+      expect(isExcludedFile(root + "/src/main/java/App.java")).toBe(false);
+      expect(isExcludedFile(root + "/src/main/kotlin/App.kt")).toBe(false);
+      expect(isExcludedFile(root + "/target/classes/App.java")).toBe(true);
+      expect(isExcludedFile(root + "/build/App.kt")).toBe(true);
+      expect(isExcludedFile(root + "/src/test/java/App.java")).toBe(true);
+    } finally {
+      delete workspace.workspaceFolders;
+      delete workspace.asRelativePath;
+    }
+  });
+
+  describe("loadPropertyDefinitions", () => {
+    it("設定したファイルからコメントと空行を除いて読み込む", async () => {
+      globs = ["app.properties"];
+      findFiles(
+        writeFile(
+          "app.properties",
+          "# comment\nkey1=value=1\n\n key2=value2\n",
+        ),
+      );
+      await loadPropertyDefinitions();
+
+      expect(vscode.workspace.findFiles).toHaveBeenCalledWith("app.properties");
+      assert.deepStrictEqual(getAllPropertyKeys(), ["key1", "key2"]);
+      assert.strictEqual(getPropertyValue("key1"), "value=1");
+      assert.strictEqual(getPropertyValue("key2"), "value2");
       assert.strictEqual(isPropertyDefined("key1"), true);
       assert.strictEqual(isPropertyDefined("missing"), false);
     });
 
-    it("存在しないファイルは読み込みからスキップされる", async () => {
-      const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      (vscode.workspace as any).workspaceFolders = [
-        { uri: vscode.Uri.file(tmp2) },
-      ];
-      const missing = path.join(tmp2, "no.properties");
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(missing),
-      ]);
-      (fs.existsSync as jest.Mock).mockReturnValue(false);
+    it("引数でパターンを指定した場合は設定値を読み取らずに検索する", async () => {
+      const get = jest.fn().mockReturnValue(["other.properties"]);
+      (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({ get });
+      findFiles(writeFile("custom.properties", "ckey=cval"));
+      await loadPropertyDefinitions(["custom.properties"]);
 
-      await loadPropertyDefinitions(["**/*.properties"]);
-      const keysAfter = getAllPropertyKeys();
-      assert.deepStrictEqual(keysAfter, [], "Missing file should be skipped");
+      expect(get).not.toHaveBeenCalled();
+      expect(vscode.workspace.findFiles).toHaveBeenCalledTimes(1);
+      expect(vscode.workspace.findFiles).toHaveBeenCalledWith(
+        "custom.properties",
+      );
+      expect(getPropertyValue("ckey")).toBe("cval");
+    });
+
+    it("複数のパターンに一致しても一度だけ読み込み、解除後は対象外になる", async () => {
+      const file = writeFile("test.properties", "key=value");
+      const uri = vscode.Uri.file(file);
+      findFiles(file);
+      const read = jest.spyOn(require("fs"), "readFileSync");
+      await loadPropertyDefinitions(["**/*.properties", "test.properties"]);
+      expect(read.mock.calls.filter(([name]) => name === file)).toHaveLength(1);
+      expect(isMessageFile(uri)).toBe(true);
+
+      findFiles();
+      await loadPropertyDefinitions(["other.properties"]);
+      expect(isMessageFile(uri)).toBe(false);
+      expect(getAllPropertyKeys()).toEqual([]);
+      expect(outputChannel.appendLine).toHaveBeenCalledWith(
+        expect.stringContaining("found: none"),
+      );
+    });
+
+    it("検索後に削除されたファイルはスキップする", async () => {
+      const file = path.join(directory, "missing.properties");
+      findFiles(file);
+      await loadPropertyDefinitions(["*.properties"]);
+      expect(getAllPropertyKeys()).toEqual([]);
+      expect(isMessageFile(vscode.Uri.file(file))).toBe(false);
     });
   });
 
@@ -130,56 +324,12 @@ describe("utils.ts", () => {
     });
   });
 
-  describe("findPropertyLocation", () => {
-    let tmpDir: string;
-    let propFile: string;
-
-    beforeEach(() => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      propFile = path.join(tmpDir, "app.properties");
-      fs.writeFileSync(propFile, ["a=1", "b=2", "c=3"].join("\n"));
-      (vscode.workspace as any).workspaceFolders = [
-        { uri: vscode.Uri.file(tmpDir) },
-      ];
-      (fs.existsSync as jest.Mock).mockReturnValue(true);
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: () => [path.join(tmpDir, "*.properties")],
-      } as any);
-    });
-
-    it("fs.existsSync=false の場合はスキップして null を返す", async () => {
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(path.join(tmpDir, "no.properties")),
-      ]);
-      (fs.existsSync as jest.Mock).mockReturnValue(false);
-
-      const loc = await findPropertyLocation("any");
-      assert.strictEqual(loc, null);
-    });
-
-    it("キーが見つからない場合は null を返す", async () => {
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(propFile),
-      ]);
-      const loc = await findPropertyLocation("missing");
-      assert.strictEqual(loc, null);
-    });
-
-    it("キーが見つかればファイルパスと行位置を返す", async () => {
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(propFile),
-      ]);
-      const loc = await findPropertyLocation("b");
-      assert.ok(loc);
-      assert.strictEqual(loc!.filePath, propFile);
-      assert.strictEqual(loc!.range.start.line, 1);
-      assert.strictEqual(loc!.range.start.character, 0);
-      assert.strictEqual(loc!.range.end.line, 1);
-      assert.strictEqual(loc!.range.end.character, 1);
-    });
-  });
-
   describe("isExcludedFile", () => {
+    it("Kotlin は生成コードを除外し、通常のソースを対象にする", () => {
+      expect(isExcludedFile("C:\\app\\generated\\Page.kt")).toBe(true);
+      expect(isExcludedFile("/module/src/main/kotlin/Service.kt")).toBe(false);
+    });
+
     for (const [p, ex] of [
       ["/.git/x", true],
       ["C:\\node_modules\\y", true],
@@ -191,746 +341,549 @@ describe("utils.ts", () => {
     }
   });
 
-  describe("addPropertyKey の動作", () => {
-    let tmpDir: string;
-    let propFile: string;
-
-    beforeEach(() => {
-      // テスト用ディレクトリとプロパティファイルを用意
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      propFile = path.join(tmpDir, "app.properties");
-      fs.writeFileSync(propFile, ["aaa=1", "ccc=3"].join("\n"));
-
-      // existsSync はデフォルト true
-      (fs.existsSync as jest.Mock).mockReturnValue(true);
-
-      // findFiles は常に自ファイルを返す
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(propFile),
-      ]);
-
-      // openTextDocument / showTextDocument のスタブ
-      (vscode.workspace.openTextDocument as jest.Mock).mockResolvedValue({
-        lineAt: () => ({ text: "ccc=3" }),
-        getText: () => fs.readFileSync(propFile, "utf8"),
-        uri: { fsPath: propFile },
-        save: jest.fn(),
-      } as any);
-      (vscode.window.showTextDocument as jest.Mock).mockResolvedValue({
-        selection: undefined,
-        revealRange: jest.fn(),
-      } as any);
+  describe("プロパティファイルの検索と読み取り", () => {
+    it("未設定ならファイルを検索しない", async () => {
+      expect(await findPropertiesFiles()).toEqual([]);
+      expect(await findPropertyLocation("key")).toBeNull();
+      expect(vscode.workspace.findFiles).not.toHaveBeenCalled();
     });
 
-    afterEach(() => {
-      jest.clearAllMocks();
+    it("存在しないファイルを飛ばして定義の位置を返す", async () => {
+      globs = ["*.properties"];
+      const file = writeFile("app.properties", "foo=123\n  bar=XYZ");
+      findFiles(path.join(directory, "missing.properties"), file);
+      expect(await findPropertyLocation("bar")).toEqual({
+        filePath: file,
+        range: new vscode.Range(
+          new vscode.Position(1, 2),
+          new vscode.Position(1, 5),
+        ),
+      });
+      expect(await findPropertyLocation("unknown")).toBeNull();
     });
 
-    it("globでマッチなしならエラーを表示する", async () => {
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([]);
-      await addPropertyKey("foo", "no.glob");
-      assert.strictEqual(
-        (vscode.window.showErrorMessage as jest.Mock).mock.calls[0][0],
-        "❌ Property file not found: no.glob"
+    it("パターンの設定順を守り、各パターン内はパス順で重複なく全件返す", async () => {
+      globs = ["msg*.properties", "*.properties"];
+      const [first, second, extra] = [
+        "msg1.properties",
+        "msg2.properties",
+        "app.properties",
+      ].map((name) => vscode.Uri.file(writeFile(name, "key=value")));
+      (vscode.workspace.findFiles as jest.Mock)
+        .mockResolvedValueOnce([second, first])
+        .mockResolvedValueOnce([first, extra, second]);
+
+      expect(await findPropertiesFiles()).toEqual([first, second, extra]);
+      expect(vscode.workspace.findFiles).toHaveBeenNthCalledWith(1, globs[0]);
+      expect(vscode.workspace.findFiles).toHaveBeenNthCalledWith(2, globs[1]);
+    });
+
+    it("同じファイルに同一キーが複数あれば最後の定義を検索・表示する", async () => {
+      globs = ["app.properties"];
+      const file = writeFile(
+        "app.properties",
+        "key=old\n  key = new=value\n  # key=comment",
       );
+      findFiles(file);
+
+      expect(await getMessageValueForKey("key")).toBe("new=value");
+      await loadPropertyDefinitions();
+      expect(getAllPropertyKeys()).toEqual(["key"]);
+      expect(getPropertyValue("key")).toBe("new=value");
+      expect(await findPropertyLocation("key")).toEqual({
+        filePath: file,
+        range: new vscode.Range(
+          new vscode.Position(1, 2),
+          new vscode.Position(1, 5),
+        ),
+      });
     });
 
-    it("絶対パスかつ existsSync=false ならエラーを表示する", async () => {
-      const abs = path.join(tmpDir, "doesNotExist.properties");
-      // fileToUse の existsSync
-      (fs.existsSync as jest.Mock)
-        .mockReturnValueOnce(false) // fileToUse チェック
-        .mockReturnValueOnce(false); // targetPath チェック（今回は同じパスを返す設定）
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(abs),
-      ]);
-
-      await addPropertyKey("foo", abs);
-      assert.strictEqual(
-        (vscode.window.showErrorMessage as jest.Mock).mock.calls[0][0],
-        `❌ Property file not found: ${abs}`
+    it("行をまたぐキーは続きの行までを定義範囲とし、値末尾の二重バックスラッシュは行をつながない", async () => {
+      globs = ["app.properties"];
+      const file = writeFile(
+        "app.properties",
+        ["path=dir\\\\", "  user.\\", "\tname=Display", "user\\tid=Tab"].join(
+          "\n",
+        ),
       );
+      findFiles(file);
+      await loadPropertyDefinitions();
+
+      expect(getPropertyValue("user.name")).toBe("Display");
+      expect(getPropertyValue("user\tid")).toBe("Tab");
+      expect(await findPropertyLocation("user.name")).toEqual({
+        filePath: file,
+        range: new vscode.Range(
+          new vscode.Position(1, 2),
+          new vscode.Position(2, 5),
+        ),
+      });
     });
 
-    it("キー重複なら警告を表示しファイルは変更されない", async () => {
-      await addPropertyKey("aaa", propFile);
-      assert.strictEqual(
-        (vscode.window.showWarningMessage as jest.Mock).mock.calls[0][0],
-        `⚠️ "aaa" already exists in ${path.basename(propFile)}.`
+    it("異なるファイルの同一キーは最初に設定したファイルを読み込み前後とも優先する", async () => {
+      globs = ["custom.properties", "base.properties"];
+      const custom = writeFile(globs[0], "title=\nhello=Welcome {0}");
+      const base = writeFile(
+        globs[1],
+        "title=Title\nhello=Welcome\nextra=More",
       );
-      assert.deepStrictEqual(fs.readFileSync(propFile, "utf8").split("\n"), [
-        "aaa=1",
-        "ccc=3",
-      ]);
-    });
-
-    it("新規キーをソート順で挿入し保存→再オープンを行う", async () => {
-      await addPropertyKey("bbb", propFile);
-      assert.deepStrictEqual(fs.readFileSync(propFile, "utf8").split(/\r?\n/), [
-        "aaa=1",
-        "bbb=",
-        "ccc=3",
-      ]);
-      assert.ok(
-        (vscode.window.showInformationMessage as jest.Mock).mock.calls.length >
-          0
-      );
-      assert.ok(
-        (vscode.workspace.openTextDocument as jest.Mock).mock.calls.length > 0
-      );
-      assert.ok(
-        (vscode.window.showTextDocument as jest.Mock).mock.calls.length > 0
-      );
-    });
-
-    it("コメント行に同じキーがあっても新規に追加される", async () => {
-      fs.writeFileSync(propFile, ["# aaa=comment", "ccc=3"].join("\n"));
-      await addPropertyKey("aaa", propFile);
-      const lines = fs.readFileSync(propFile, "utf8").split(/\r?\n/);
-      assert.ok(lines.includes("aaa="));
-    });
-
-    it("不正行があってもキーを正常に追加する", async () => {
-      fs.writeFileSync(propFile, ["ccc=3", "BAD_LINE"].join("\n"));
-      await addPropertyKey("bbb", propFile);
-      const lines = fs.readFileSync(propFile, "utf8").split(/\r?\n/);
-      assert.ok(lines.includes("bbb="));
-      assert.ok(lines.includes("BAD_LINE"));
-    });
-
-    it("findFilesでヒットしたが targetPath が存在しない場合は第２のエラー分岐を実行する", async () => {
-      const fakePath = path.join(tmpDir, "fake.properties");
-      // fileToUse を相対パターンとし、existsSync は最初 fileToUse チェックで false、
-      // 次に targetPath(fakePath) チェックでも false を返す
-      (fs.existsSync as jest.Mock)
-        .mockReturnValueOnce(false) // fileToUse
-        .mockReturnValueOnce(false); // targetPath
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(fakePath),
-      ]);
-
-      await addPropertyKey("newKey", "*.properties");
-      assert.strictEqual(
-        (vscode.window.showErrorMessage as jest.Mock).mock.calls[0][0],
-        `❌ Property file not found: ${fakePath}`
-      );
-    });
-
-    it("辞書順に追加される", async () => {
-      await addPropertyKey("bbb", propFile);
-      const lines = fs.readFileSync(propFile, "utf8").split(/\r?\n/);
-      assert.deepStrictEqual(lines, ["aaa=1", "bbb=", "ccc=3"]);
-    });
-
-    it("プロパティファイルを開き editor が返ってきたら selection/revealRange が呼ばれる", async () => {
-      // showTextDocument が返すエディタをモック
-      const mockEditor: any = {
-        selection: undefined,
-        revealRange: jest.fn(),
-      };
-      (vscode.window.showTextDocument as jest.Mock).mockResolvedValueOnce(
-        mockEditor
+      (vscode.workspace.findFiles as jest.Mock).mockImplementation(
+        async (glob: string) => [
+          vscode.Uri.file(glob === globs[0] ? custom : base),
+        ],
       );
 
-      // addPropertyKey 実行（beforeEach で propFile は ["aaa=1","ccc=3"]）
-      await addPropertyKey("bbb", propFile);
-
-      // editor.selection がセットされている
-      expect(mockEditor.selection).toBeDefined();
-      // revealRange が呼ばれている
-      expect(mockEditor.revealRange).toHaveBeenCalled();
+      expect(await getMessageValueForKey("hello")).toBe("Welcome {0}");
+      expect(await getMessageValueForKey("title")).toBe("");
+      await loadPropertyDefinitions();
+      expect(getPropertyValue("hello")).toBe("Welcome {0}");
+      expect(getPropertyValue("title")).toBe("");
+      expect(getPropertyValue("extra")).toBe("More");
+      expect(await getMessageValueForKey("hello")).toBe("Welcome {0}");
+      expect((await findPropertyLocation("hello"))?.filePath).toBe(custom);
     });
 
-    it("次のキーが keyLineMap にないときは allLines.length を使ってファイル末尾に挿入される", async () => {
-      // 1) 一時ファイルを準備
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      const file = path.join(tmp, "fallback.properties");
-      // 存在する内容: b=1 (mapに入る), badline (mapに入らない), c=2 (mapに入る)
-      fs.writeFileSync(file, ["b=1", "badline", "c=2"].join("\n"), "utf-8");
-
-      // 2) config でこのファイルを検索対象にする
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_section: string, _def: string[]) => [file],
-      } as any);
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(file),
-      ]);
-
-      // 3) openTextDocument/showTextDocument のスタブ
-      (vscode.workspace.openTextDocument as jest.Mock).mockResolvedValue({
-        lineAt: (_: number) => ({ text: "" }),
-        getText: () => fs.readFileSync(file, "utf-8"),
-        uri: { fsPath: file },
-        save: jest.fn(),
-      } as any);
-      const mockEd: any = { selection: undefined, revealRange: jest.fn() };
-      (vscode.window.showTextDocument as jest.Mock).mockResolvedValue(mockEd);
-
-      // 4) 新キー "ba" を挿入 (ソート順 ["b","ba","badline","c"] → nextKey="badline" → mapに無い)
-      await addPropertyKey("ba", file);
-
-      // 5) 末尾に "ba=" が追加されていること
-      const lines = fs.readFileSync(file, "utf-8").split(/\r?\n/);
-      assert.deepStrictEqual(lines, ["b=1", "badline", "c=2", "ba="]);
+    it.each([
+      ["", [""]],
+      ["a=1\nb=2", ["a=1", "b=2"]],
+      ["a=1\r\nb=2", ["a=1", "b=2"]],
+    ] as const)("内容 %j を行ごとに読み取る", async (text, lines) => {
+      const uri = vscode.Uri.file(writeFile("demo.properties", text));
+      expect(await readPropertiesFile(uri)).toEqual({ lines });
     });
 
-    it("showTextDocument が undefined を返した場合、selection/revealRange をスキップしてエラーにしない", async () => {
-      // showTextDocument が undefined を返すようにセット
-      (vscode.window.showTextDocument as jest.Mock).mockResolvedValueOnce(
-        undefined
+    it("未キャッシュのキーは最初の定義を返し、未定義なら undefined を返す", async () => {
+      globs = ["*.properties"];
+      findFiles(
+        writeFile("one.properties", "# comment\nk1=v1\nk2=v2"),
+        writeFile("two.properties", "k1=duplicate\nk3=v3"),
       );
 
-      // 問題なく完了すること
-      await addPropertyKey("xyz", propFile);
-
-      // エラー表示は出ていないこと
-      expect(
-        vscode.window.showErrorMessage as jest.Mock
-      ).not.toHaveBeenCalled();
-      // 情報表示は出ていること（挿入自体は行われているはず）
-      expect(
-        vscode.window.showInformationMessage as jest.Mock
-      ).toHaveBeenCalled();
-    });
-  });
-
-  describe("findPropertiesFiles / readPropertiesFile / getMessageValueForKey", () => {
-    let tmpDir: string, f1: string, f2: string;
-
-    beforeEach(() => {
-      // テスト用ディレクトリとプロパティファイルを作成
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      f1 = path.join(tmpDir, "one.properties");
-      f2 = path.join(tmpDir, "two.properties");
-      fs.writeFileSync(f1, "k1=v1\nk2=v2");
-      fs.writeFileSync(f2, "k3=v3\nk4=v4");
-
-      // workspace.getConfiguration のモック
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: () => [path.join(tmpDir, "*.properties")],
-      } as any);
-
-      // findFiles のモック
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(f1),
-        vscode.Uri.file(f2),
-      ]);
-
-      // openTextDocument のモック実装：可変長引数で受け取り、args[0] を Uri として扱う
-      jest
-        .spyOn(vscode.workspace as any, "openTextDocument")
-        .mockImplementation(async (...args: any[]) => {
-          const uri = args[0] as vscode.Uri;
-          return {
-            getText: () => fs.readFileSync(uri.fsPath, "utf8"),
-          };
-        });
-    });
-
-    it("findPropertiesFiles は一致する URI を返す", async () => {
-      const uris = await findPropertiesFiles();
-      assert.deepStrictEqual(uris.map((u) => u.fsPath).sort(), [f1, f2].sort());
-    });
-
-    it("readPropertiesFile は行配列を返す", async () => {
-      const { lines } = await readPropertiesFile(vscode.Uri.file(f1));
-      assert.deepStrictEqual(lines, ["k1=v1", "k2=v2"]);
-    });
-
-    it("getMessageValueForKey は最初の一致を返す", async () => {
       assert.strictEqual(await getMessageValueForKey("k1"), "v1");
       assert.strictEqual(await getMessageValueForKey("k3"), "v3");
-    });
-
-    it("getMessageValueForKey は未定義キーで undefined を返す", async () => {
       assert.strictEqual(await getMessageValueForKey("missing"), undefined);
     });
   });
 
-  // ── test/utils.test.ts の末尾に追記 ──
-
-  describe("findPropertiesFiles – propertyFileGlobs デフォルト値", () => {
-    it("設定未指定 → globs が []（default） → 空の URI 配列を返す", async () => {
-      // config.get で defaultValue (= []) を返すようにモック
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_section: string, defaultValue: any) => defaultValue,
-      } as any);
-
-      // findFiles が呼ばれてもしない想定なので空
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([]);
-
-      const uris = await findPropertiesFiles();
-      assert.deepStrictEqual(uris, []);
-    });
-  });
-
-  describe("findPropertyLocation – propertyFileGlobs デフォルト値", () => {
-    it("設定未指定 → customGlobs が [] → for-of をスキップして null を返す", async () => {
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_section: string, defaultValue: any) => defaultValue,
-      } as any);
-
-      // findFiles は呼び出されないので何を返しても OK
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([]);
-
-      const loc = await findPropertyLocation("ANY_KEY");
-      assert.strictEqual(loc, null);
-    });
-  });
-
-  describe("readPropertiesFile 空ファイル分岐 (allLines.length)", () => {
-    it("内容ゼロバイトの .properties は [''] を返し、length=1 になる", async () => {
-      // 空ファイルを作成
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "empty-"));
-      const emptyPath = path.join(tmp, "empty.properties");
-      fs.writeFileSync(emptyPath, "");
-
-      const { lines } = await readPropertiesFile(vscode.Uri.file(emptyPath));
-      // split(/\r?\n/) の結果は [""] なので length=1
-      assert.deepStrictEqual(lines, [""]);
-      assert.strictEqual(lines.length, 1);
-    });
-  });
-
-  describe("findPropertiesFiles / propertyFileGlobs デフォルト", () => {
-    it("設定未指定 → globs が空配列となり、空の URI 配列を返す", async () => {
-      // config.get の mock が defaultValue を正しく返すようにする
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_section: string, defaultValue: string[]) => defaultValue,
-      } as any);
-
-      // findFiles が呼ばれても何も返さない（呼ばれないはず）
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file("/should/not/be/used.properties"),
-      ]);
-
-      const uris = await findPropertiesFiles();
-      assert.deepStrictEqual(uris, []);
-    });
-
-    it("設定あり → globs に従って findFiles を呼び出し、その結果を返す", async () => {
-      // f1, f2 は describe ブロック外で定義済みと仮定
-      const f1 = vscode.Uri.file("/tmp/a.properties");
-      const f2 = vscode.Uri.file("/tmp/b.properties");
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_section: string, _defaultValue: string[]) => ["**/*.properties"],
-      } as any);
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValueOnce([f1, f2]);
-
-      const uris = await findPropertiesFiles();
-      assert.deepStrictEqual(uris.map((u) => u.fsPath).sort(), [
-        "/tmp/a.properties",
-        "/tmp/b.properties",
-      ]);
-    });
-  });
-
-  describe("findPropertyLocation / propertyFileGlobs デフォルト", () => {
-    it("設定未指定 → customGlobs が空配列となり、null を返す", async () => {
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_section: string, defaultValue: string[]) => defaultValue,
-      } as any);
-
-      // findFiles が呼ばれても何も返さない（呼ばれないはず）
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file("/should/not/be/used.properties"),
-      ]);
-
-      const loc = await findPropertyLocation("anyKey");
-      assert.strictEqual(loc, null);
-    });
-  });
-
-  // ── 1) loadPropertyDefinitions の customPropertyGlobs 分岐 ──
-  describe("loadPropertyDefinitions – customPropertyGlobs が指定された場合", () => {
-    it("customPropertyGlobs を優先して読み込み、config.get は呼ばれない", async () => {
-      // 1) 一時ディレクトリと .properties を作成
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      const file = path.join(tmp, "custom.properties");
-      fs.writeFileSync(file, "ckey=cval\n");
-
-      // 2) config.get が呼ばれたらエラーを投げるようにモック
-      const getSpy = jest.fn(() => {
-        throw new Error("should not call");
-      });
-      jest
-        .spyOn(vscode.workspace, "getConfiguration")
-        .mockReturnValue({ get: getSpy } as any);
-
-      // 3) findFiles が custom globs を受け取って自ファイルを返す
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(file),
-      ]);
-
-      // 4) customPropertyGlobs に tmp/*.properties を渡す
-      await loadPropertyDefinitions([path.join(tmp, "*.properties")]);
-
-      // 5) キャッシュに ckey→cval が入っていること
-      expect(getPropertyValue("ckey")).toBe("cval");
-
-      // config.get は一切呼ばれていない
-      expect(getSpy).not.toHaveBeenCalled();
-    });
-  });
-
-  // ── 2) findPropertyLocation のキー範囲計算 ──
-  describe("findPropertyLocation – key の Range を返す", () => {
-    it("キーの開始位置から終了位置までを range にセットする", async () => {
-      // 1) 一時ディレクトリと .properties を用意
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      const file = path.join(tmp, "app.properties");
-      fs.writeFileSync(file, ["foo=123", "  bar=XYZ"].join("\n"), "utf-8");
-
-      // 2) customPropertyGlobs に自ファイルを指定
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_: string, def: string[]) => [path.join(tmp, "*.properties")],
-      } as any);
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(file),
-      ]);
-
-      // 3) "bar" を探す
-      const loc = await findPropertyLocation("bar");
-
-      expect(loc).not.toBeNull();
-      expect(loc!.range.start.line).toBe(1);
-      expect(loc!.range.start.character).toBe(2);
-      expect(loc!.range.end.line).toBe(1);
-      expect(loc!.range.end.character).toBe(5);
-    });
-  });
-
-  // ── utils.ts のカバレッジギャップを埋める追加テスト ──
-
-  describe("loadPropertyDefinitions – config.get fallback 分岐", () => {
-    it("引数なし(customPropertyGlobs=[]) → config.get の値を使って読み込み、キャッシュされる", async () => {
-      // 1) 一時ディレクトリと .properties を用意
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      const file = path.join(tmp, "cfg.properties");
-      fs.writeFileSync(file, "k1=v1\nk2=v2", "utf-8");
-
-      // 2) config.get でここを返すようにモック
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_section: string, defaultValue: string[]) => [
-          path.join(tmp, "*.properties"),
-        ],
-      } as any);
-
-      // 3) findFiles は先ほどの URI を返す
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(file),
-      ]);
-
-      // 4) カスタム引数なしで呼び出し
-      await loadPropertyDefinitions();
-
-      // 5) キャッシュが正しくとれていること
-      assert.strictEqual(getPropertyValue("k1"), "v1");
-      assert.strictEqual(getPropertyValue("k2"), "v2");
-    });
-  });
-
-  describe("addPropertyKey keyLineMap フォールバック (allLines.length) 分岐", () => {
-    it("次のキーが keyLineMap にないときは allLines.length を使って末尾に挿入される", async () => {
-      // 1) 一時ファイルを用意 (badline が混ざってる)
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      const file = path.join(tmp, "mixed.properties");
-      fs.writeFileSync(file, ["b=1", "badline", "c=2"].join("\n"), "utf-8");
-
-      // 2) workspace.findFiles→このファイルを返す
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_: string, def: string[]) => [file],
-      } as any);
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(file),
-      ]);
-
-      // 3) ここでも openTextDocument/showTextDocument を最低限モック
-      (vscode.workspace.openTextDocument as jest.Mock).mockResolvedValue({
-        lineAt: (_: any) => ({ text: "" }),
-        getText: () => fs.readFileSync(file, "utf-8"),
-        uri: { fsPath: file },
-        save: jest.fn(),
-      } as any);
-      const mockEd: any = { selection: undefined, revealRange: jest.fn() };
-      (vscode.window.showTextDocument as jest.Mock).mockResolvedValue(mockEd);
-
-      // 4) addPropertyKey で "a" を挿入
-      await addPropertyKey("a", file);
-
-      // 5) 挿入結果を検証
-      const lines = fs.readFileSync(file, "utf-8").split(/\r?\n/);
-      // badline は map にないので末尾に "a=" が入っている
-      assert.deepStrictEqual(lines, ["a=", "b=1", "badline", "c=2"]);
-    });
-  });
-
-  describe("addPropertyKey propEd フォールバック (eqIdx<0 → line.text.length) 分岐", () => {
-    it("挿入行の text に '=' がないときはキャレットを行末(line.text.length)に移動する", async () => {
-      // 1) 元ファイルを用意
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      const file = path.join(tmp, "demo.properties");
-      fs.writeFileSync(file, ["x=1", "y=2"].join("\n"), "utf-8");
-
-      // 2) findFiles → file
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_: string, def: string[]) => [file],
-      } as any);
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(file),
-      ]);
-
-      // 3) openTextDocument の stub: 挿入後の propDoc.lineAt は '=' を含まない
-      (vscode.workspace.openTextDocument as jest.Mock).mockResolvedValue({
-        lineAt: (_: number) => ({ text: "noequals" }),
-        getText: () => fs.readFileSync(file, "utf-8"),
-        uri: { fsPath: file },
-        save: jest.fn(),
-      } as any);
-
-      // 4) showTextDocument の stub: editor オブジェクトをキャプチャ
-      const mockEd: any = { selection: undefined, revealRange: jest.fn() };
-      (vscode.window.showTextDocument as jest.Mock).mockResolvedValue(mockEd);
-
-      // 5) 挿入実行
-      await addPropertyKey("z", file);
-
-      // 6) propEd.selection.character が line.text.length (9) になっている
-      const expectedLen = "noequals".length;
-      assert.strictEqual(mockEd.selection.start.character, expectedLen);
-      assert.ok(mockEd.revealRange.mock.calls.length > 0);
-    });
-  });
-
-  describe("loadPropertyDefinitions – config.get & OR-fallback “none” 分岐", () => {
-    it("customPropertyGlobs が空→config.get の glob を使い、findFiles 結果 0 件で “none” フォールバックされる", async () => {
-      // config.get でこのパターンを返すようにモック
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_section: string, defaultValue: string[]) => ["**/*.foo"],
-      } as any);
-
-      // findFiles が常に空配列を返す
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([]);
-
-      // ログをキャプチャ
-      const logs: string[] = [];
-      (outputChannel.appendLine as jest.Mock).mockImplementation((msg) => {
-        logs.push(msg);
-      });
-
-      // 引数なしで呼び出し（customPropertyGlobs = []）
-      await loadPropertyDefinitions();
-
-      // 「→ found: none」が出力されているはず
-      expect(logs.some((l) => l.match(/→ found: none$/))).toBeTruthy();
-    });
-  });
-
-  describe("addPropertyKey – eqIdx>=0 分岐 (‘=’ の直後にカーソル移動)", () => {
-    it("挿入行に ‘=’ が含まれるときは eqIdx+1 がキャレット位置になる", async () => {
-      // 1) ファイル準備
-      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      const file = path.join(tmp, "demo_eq.properties");
-      fs.writeFileSync(file, ["x=1", "y=2"].join("\n"), "utf-8");
-
-      // 2) workspace.findFiles→このファイル
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (_s: string, _d: string[]) => [file],
-      } as any);
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(file),
-      ]);
-
-      // 3) openTextDocument→propDoc.lineAt を stub。挿入行 ("z=") に合わせて返す。
-      (vscode.workspace.openTextDocument as jest.Mock).mockResolvedValue({
-        lineAt: (idx: number) => {
-          // 新キー 'z' を 末尾（idx=2）にスプライスすると、
-          // allLines = ["x=1","y=2"] → splice(2,0,"z=")
-          // 挿入行は idx===2
-          return { text: idx === 2 ? "z=" : "" };
-        },
-        getText: () => fs.readFileSync(file, "utf-8"),
-        uri: { fsPath: file },
-        save: jest.fn(),
-      } as any);
-
-      // 4) showTextDocument→editor stub
-      const mockEd: any = { selection: undefined, revealRange: jest.fn() };
-      (vscode.window.showTextDocument as jest.Mock).mockResolvedValue(mockEd);
-
-      // 5) 実行: 新キー 'z' を追加
-      await addPropertyKey("z", file);
-
-      // 6) selection.character は '=' の index( idx===2 の "z=" → eqIdx=1 ) +1 = 2
-      expect(mockEd.selection.start.character).toBe(2);
-      expect(mockEd.revealRange).toHaveBeenCalled();
-    });
-  });
-
-  describe("loadPropertyDefinitions デフォルトパラメータ時の propertyFileGlobs フォールバック", () => {
-    it("引数なしで呼び出すと設定から globs を取得してキャッシュに登録される", async () => {
-      // テスト用の一時ディレクトリ・プロパティファイルを用意
-      const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "test-utils-"));
-      const propFile = path.join(tmpDir, "fallback.properties");
-      fs.writeFileSync(propFile, "fbkey=fbval");
-
-      // config.get("propertyFileGlobs", []) がこのパターンを返すようにモック
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: (section: string, defaultValue: any) =>
-          section === "propertyFileGlobs"
-            ? [`${tmpDir}/*.properties`]
-            : defaultValue,
-      } as any);
-
-      // findFiles, existsSync 周りをモック
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(propFile),
-      ]);
-      (fs.existsSync as jest.Mock).mockReturnValue(true);
-
-      // 引数なしで呼び出す
-      await loadPropertyDefinitions();
-
-      // キャッシュに登録されていることを確認
-      assert.strictEqual(getPropertyValue("fbkey"), "fbval");
-    });
-  });
-
-  describe("addPropertyKey 後に他ファイルのキャッシュが残る", () => {
-    let tmpDir: string;
-    let file1: string;
-    let file2: string;
-
-    beforeEach(async () => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "test-bug3-"));
-      file1 = path.join(tmpDir, "messages.properties");
-      file2 = path.join(tmpDir, "errors.properties");
-      fs.writeFileSync(file1, "MSG001=Hello\nMSG002=World");
-      fs.writeFileSync(file2, "ERR001=NotFound\nERR002=Forbidden");
-
-      (fs.existsSync as jest.Mock).mockReturnValue(true);
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(file1),
-        vscode.Uri.file(file2),
-      ]);
-      await loadPropertyDefinitions(["**/*.properties"]);
-    });
-
-    it("addPropertyKey 後も他ファイルのキーがキャッシュに残っている", async () => {
-      assert.strictEqual(getPropertyValue("MSG001"), "Hello");
-      assert.strictEqual(getPropertyValue("ERR001"), "NotFound");
-      assert.strictEqual(getPropertyValue("ERR002"), "Forbidden");
-
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: () => [path.join(tmpDir, "*.properties")],
-      } as any);
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(file1),
-      ]);
-      (vscode.workspace.openTextDocument as jest.Mock).mockResolvedValue({
-        lineAt: () => ({ text: "MSG003=" }),
-        getText: () => fs.readFileSync(file1, "utf8"),
-        uri: { fsPath: file1 },
-        save: jest.fn(),
-      } as any);
-      (vscode.window.showTextDocument as jest.Mock).mockResolvedValue({
-        selection: undefined,
-        revealRange: jest.fn(),
-      } as any);
-
-      await addPropertyKey("MSG003", file1);
-
-      const allKeys = getAllPropertyKeys();
-      assert.ok(
-        allKeys.includes("ERR001"),
-        `ERR001 がキャッシュから消失した。残存キー: ${JSON.stringify(allKeys)}`
-      );
-      assert.ok(
-        allKeys.includes("ERR002"),
-        `ERR002 がキャッシュから消失した。残存キー: ${JSON.stringify(allKeys)}`
-      );
-      assert.ok(
-        allKeys.includes("MSG003"),
-        `MSG003 が追加されていない。残存キー: ${JSON.stringify(allKeys)}`
-      );
-    });
-  });
-
-  describe("addPropertyKey が元の改行コードを保持する", () => {
-    let tmpDir: string;
+  describe("addPropertyKey", () => {
+    let file: string;
 
     beforeEach(() => {
-      tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "test-bug4-"));
-      (fs.existsSync as jest.Mock).mockReturnValue(true);
+      file = writeFile("app.properties", "aaa=1\nccc=3");
+      findFiles(file);
     });
 
-    it("CRLF ファイルへの挿入後も CRLF が維持される", async () => {
-      const propFile = path.join(tmpDir, "crlf.properties");
-      fs.writeFileSync(propFile, "aaa=1\r\nccc=3\r\n");
+    it.each(["no.glob", "missing.properties"])(
+      "一致するファイルがなければエラーを表示する（%s）",
+      async (name) => {
+        findFiles();
+        const target = name === "no.glob" ? name : path.join(directory, name);
+        await addPropertyKey("foo", target);
+        expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
+          "❌ Property file not found: " + target,
+        );
+        expect(vscode.workspace.openTextDocument).not.toHaveBeenCalled();
+      },
+    );
 
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: () => [propFile],
-      } as any);
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(propFile),
-      ]);
-      (vscode.workspace.openTextDocument as jest.Mock).mockResolvedValue({
-        lineAt: () => ({ text: "bbb=" }),
-        getText: () => fs.readFileSync(propFile, "utf8"),
-        uri: { fsPath: propFile },
-        save: jest.fn(),
-      } as any);
-      (vscode.window.showTextDocument as jest.Mock).mockResolvedValue({
-        selection: undefined,
-        revealRange: jest.fn(),
-      } as any);
-
-      await addPropertyKey("bbb", propFile);
-
-      const raw = fs.readFileSync(propFile, "utf8");
-      const hasCRLF = raw.includes("\r\n");
-      const hasBareLF = raw.replace(/\r\n/g, "").includes("\n");
-
-      assert.ok(
-        hasCRLF,
-        `CRLF が LF に変換されてしまった。内容: ${JSON.stringify(raw)}`
+    it("検索後にファイルがなくなった場合は書き込まない", async () => {
+      const missing = path.join(directory, "missing.properties");
+      findFiles(missing);
+      await addPropertyKey("newKey", "*.properties");
+      expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
+        "❌ Property file not found: " + missing,
       );
-      assert.ok(
-        !hasBareLF,
-        `CRLF と LF が混在している。内容: ${JSON.stringify(raw)}`
+      expect(fs.existsSync(missing)).toBe(false);
+    });
+
+    it("選択した絶対パスが消えた場合は再検索して別のファイルに書き込まない", async () => {
+      const missing = path.join(directory, "deleted.properties");
+      await addPropertyKey("newKey", missing);
+      expect(vscode.workspace.findFiles).not.toHaveBeenCalled();
+      expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
+        "❌ Property file not found: " + missing,
+      );
+      expect(fs.readFileSync(file, "utf8")).toBe("aaa=1\nccc=3");
+    });
+
+    it("キー重複なら警告を表示しファイルを変更しない", async () => {
+      await addPropertyKey("aaa", file);
+      expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
+        '⚠️ "aaa" already exists in app.properties.',
+      );
+      assert.strictEqual(fs.readFileSync(file, "utf8"), "aaa=1\nccc=3");
+    });
+
+    it.each(["title:First", "title First", "t\\u0069tle=First"])(
+      "既存の定義が %s でも同じキーの追加を拒否する",
+      async (source) => {
+        fs.writeFileSync(file, source);
+        await addPropertyKey("title", file);
+        expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
+          expect.stringContaining('"title" already exists'),
+        );
+        expect(fs.readFileSync(file, "utf8")).toBe(source);
+        expect(vscode.workspace.openTextDocument).not.toHaveBeenCalled();
+      },
+    );
+
+    it("別ファイルだけに存在するキーは追加できる", async () => {
+      const other = writeFile("other.properties", "bbb=Existing");
+      findFiles(file, other);
+      await loadPropertyDefinitions(["*.properties"]);
+      await addPropertyKey("bbb", file);
+
+      expect(vscode.window.showWarningMessage).not.toHaveBeenCalled();
+      expect(fs.readFileSync(file, "utf8")).toBe("aaa=1\nbbb=\nccc=3");
+      expect(fs.readFileSync(other, "utf8")).toBe("bbb=Existing");
+    });
+
+    it("キーに含まれる区切り記号はエスケープし、保存後も既存キーと区別する", async () => {
+      fs.writeFileSync(file, "option=base");
+      await addPropertyKey("option=a", file);
+      expect(fs.readFileSync(file, "utf8")).toBe("option=base\noption\\=a=");
+      expect(editor.selection).toEqual(
+        new vscode.Selection(
+          new vscode.Position(1, 10),
+          new vscode.Position(1, 10),
+        ),
+      );
+      await loadPropertyDefinitions(["app.properties"]);
+      expect(getPropertyValue("option")).toBe("base");
+      expect(getPropertyValue("option=a")).toBe("");
+    });
+
+    it("辞書順に挿入して再度開き、値の入力位置にカーソルを移動する", async () => {
+      await addPropertyKey("bbb", "*.properties");
+      assert.strictEqual(fs.readFileSync(file, "utf8"), "aaa=1\nbbb=\nccc=3");
+      expect(vscode.window.showInformationMessage).toHaveBeenCalledWith(
+        expect.stringContaining("line 2"),
+      );
+      expect(vscode.workspace.openTextDocument).toHaveBeenCalledWith(file);
+      expect(vscode.window.showTextDocument).toHaveBeenCalledTimes(1);
+      const pos = new vscode.Position(1, 4);
+      expect(editor.selection).toEqual(new vscode.Selection(pos, pos));
+      expect(editor.revealRange).toHaveBeenCalledWith(
+        new vscode.Range(pos, pos),
       );
     });
 
-    it("LF ファイルへの挿入後も LF が維持される", async () => {
-      const propFile = path.join(tmpDir, "lf.properties");
-      fs.writeFileSync(propFile, "aaa=1\nccc=3\n");
+    it("末尾に追加した場合も新しい行の値を入力できる", async () => {
+      await addPropertyKey("zzz", file);
+      expect(fs.readFileSync(file, "utf8")).toBe("aaa=1\nccc=3\nzzz=");
+      const pos = new vscode.Position(2, 4);
+      expect(editor.selection).toEqual(new vscode.Selection(pos, pos));
+    });
 
-      jest.spyOn(vscode.workspace, "getConfiguration").mockReturnValue({
-        get: () => [propFile],
-      } as any);
-      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
-        vscode.Uri.file(propFile),
-      ]);
-      (vscode.workspace.openTextDocument as jest.Mock).mockResolvedValue({
-        lineAt: () => ({ text: "bbb=" }),
-        getText: () => fs.readFileSync(propFile, "utf8"),
-        uri: { fsPath: propFile },
-        save: jest.fn(),
-      } as any);
-      (vscode.window.showTextDocument as jest.Mock).mockResolvedValue({
-        selection: undefined,
-        revealRange: jest.fn(),
-      } as any);
-
-      await addPropertyKey("bbb", propFile);
-
-      const raw = fs.readFileSync(propFile, "utf8");
-      const hasCRLF = raw.includes("\r\n");
-
-      assert.ok(
-        !hasCRLF,
-        `LF が CRLF に変換されてしまった。内容: ${JSON.stringify(raw)}`
+    it("編集中の文書で挿入位置の行に = がない場合は行末に移動する", async () => {
+      const unsaved = ["aaa=1", "# draft", "ccc=3"];
+      (vscode.workspace.openTextDocument as jest.Mock).mockResolvedValueOnce({
+        lineAt: (index: number) => ({ text: unsaved[index] }),
+      });
+      await addPropertyKey("bbb", file);
+      const pos = new vscode.Position(1, unsaved[1].length);
+      expect(editor.selection).toEqual(new vscode.Selection(pos, pos));
+      expect(editor.revealRange).toHaveBeenCalledWith(
+        new vscode.Range(pos, pos),
       );
+    });
+
+    it.each([
+      ["# aaa=comment\nccc=3", "aaa", "# aaa=comment\naaa=\nccc=3"],
+      ["b=1\nbadline\nc=2", "ba", "b=1\nbadline\nc=2\nba="],
+      ["b=1\nbadline\nc=2", "a", "a=\nb=1\nbadline\nc=2"],
+    ])(
+      "コメントや不正行を保持してキーを追加する（%j、%s）",
+      async (source, key, expected) => {
+        fs.writeFileSync(file, source);
+        await addPropertyKey(key, file);
+        assert.strictEqual(fs.readFileSync(file, "utf8"), expected);
+      },
+    );
+
+    it("追加したキーと他ファイルの既存キーがキャッシュの一覧に残る", async () => {
+      findFiles(
+        file,
+        writeFile("errors.properties", "ERR001=NotFound\nERR002=Forbidden"),
+      );
+      await loadPropertyDefinitions(["*.properties"]);
+      await addPropertyKey("bbb", file);
+
+      expect(getAllPropertyKeys().sort()).toEqual([
+        "ERR001",
+        "ERR002",
+        "aaa",
+        "bbb",
+        "ccc",
+      ]);
+      expect(getPropertyValue("ERR001")).toBe("NotFound");
+      expect(getPropertyValue("ERR002")).toBe("Forbidden");
+      expect(getPropertyValue("aaa")).toBe("1");
+      expect(getPropertyValue("bbb")).toBe("");
+    });
+
+    it.each(["\r\n", "\n"])("挿入後も改行コード %j を保持する", async (eol) => {
+      fs.writeFileSync(file, ["aaa=1", "ccc=3", ""].join(eol));
+      await addPropertyKey("bbb", file);
+      expect(fs.readFileSync(file, "utf8")).toBe(
+        ["aaa=1", "bbb=", "ccc=3", ""].join(eol),
+      );
+    });
+  });
+
+  describe("YAMLメッセージファイル", () => {
+    it("階層、ドット区切り、引用符、複数行、空文字を読み込み、定義の位置を保つ", async () => {
+      const file = writeFile(
+        "任意.yml",
+        [
+          "# 日本語",
+          "error:",
+          "    user:",
+          '        "notFound": "ユーザー\\n{0}"',
+          "    task.failed: 'It''s {0}'",
+          "    404: Not Found",
+          "    001: First",
+          "PLF2065: タスク[{0}] # 注釈",
+          "empty: ''",
+          "literal: |-",
+          "  first",
+          "  second",
+          "folded: >",
+          "  first",
+          "  second",
+          "",
+        ].join("\r\n"),
+      );
+      globs = ["任意.yml"];
+      findFiles(file);
+      expect(await getMessageValueForKey("error.user.notFound")).toBe(
+        "ユーザー\n{0}",
+      );
+      await loadPropertyDefinitions();
+      expect(getAllPropertyKeys()).toEqual([
+        "error.user.notFound",
+        "error.task.failed",
+        "error.404",
+        "error.001",
+        "PLF2065",
+        "empty",
+        "literal",
+        "folded",
+      ]);
+      expect(getPropertyValue("error.task.failed")).toBe("It's {0}");
+      expect(getPropertyValue("PLF2065")).toBe("タスク[{0}]");
+      expect(getPropertyValue("empty")).toBe("");
+      expect(getPropertyValue("literal")).toBe("first\nsecond");
+      expect(getPropertyValue("folded")).toBe("first second\n");
+      expect(await findPropertyLocation("error.user.notFound")).toEqual({
+        filePath: file,
+        range: {
+          start: { line: 3, character: 8 },
+          end: { line: 3, character: 18 },
+        },
+      });
+    });
+
+    it("文字列以外の値とアンカー、別名、空のキーはメッセージに展開しない", async () => {
+      const file = writeFile(
+        "format.yaml",
+        [
+          "number: 123",
+          "flag: false",
+          "nothing: null",
+          "unset:",
+          "list: [red, blue]",
+          "objects:",
+          "  - label: text",
+          "template: &source",
+          "  name: Example",
+          "copy: *source",
+          "base: &base Value",
+          "again: *base",
+          "'': Empty",
+          "? orphan",
+          "string: '123'",
+          'truth: "true"',
+          "flow: {one: ONE, two: TWO}",
+          "__proto__: safe",
+        ].join("\n"),
+      );
+      findFiles(file);
+      await loadPropertyDefinitions(["*.yaml"]);
+      expect(getAllPropertyKeys()).toEqual([
+        "string",
+        "truth",
+        "flow.one",
+        "flow.two",
+        "__proto__",
+      ]);
+      expect(getPropertyValue("__proto__")).toBe("safe");
+      expect(getPropertyValue("truth")).toBe("true");
+    });
+
+    it("形式をまたぐ同名キーは設定順で解決し、内容の変更と選択解除を反映する", async () => {
+      const yaml = writeFile("a.yaml", "same: YAML");
+      const properties = writeFile("z.properties", "same=Properties");
+      const files = [yaml, properties];
+      (vscode.workspace.findFiles as jest.Mock).mockImplementation(
+        async (name) =>
+          files
+            .filter((file) => path.basename(file) === name)
+            .map(vscode.Uri.file),
+      );
+      globs = ["z.properties", "a.yaml"];
+      await loadPropertyDefinitions();
+      expect(getPropertyValue("same")).toBe("Properties");
+      expect((await findPropertyLocation("same"))?.filePath).toBe(properties);
+      globs.reverse();
+      await loadPropertyDefinitions();
+      expect(getPropertyValue("same")).toBe("YAML");
+      expect((await findPropertyLocation("same"))?.filePath).toBe(yaml);
+      fs.writeFileSync(yaml, "same: EDIT");
+      await loadPropertyDefinitions();
+      expect(getPropertyValue("same")).toBe("EDIT");
+      await loadPropertyDefinitions(["z.properties"]);
+      expect(isMessageFile(vscode.Uri.file(yaml))).toBe(false);
+      expect(getPropertyValue("same")).toBe("Properties");
+    });
+
+    it("既存の階層の順序、字下げ、引用符、コメントとCRLFを保ち、空の値にカーソルを置く", async () => {
+      const lines = [
+        "error:",
+        "    user:",
+        "        active: 'A'",
+        "        # keep",
+        "        unknown: 'U'",
+        "other: OK",
+        "",
+      ];
+      const file = writeFile("message.yaml", lines.join("\r\n"));
+      await addPropertyKey("error.user.locked", file);
+      lines.splice(3, 0, "        locked: ''");
+      expect(fs.readFileSync(file, "utf8")).toBe(lines.join("\r\n"));
+      expect(editor.selection).toMatchObject({
+        start: { line: 3, character: 17 },
+      });
+      expect(getPropertyValue("error.user.locked")).toBe("");
+      await addPropertyKey("error.order.結果", file);
+      lines.splice(1, 0, "    order:", '        "結果": ""');
+      expect(fs.readFileSync(file, "utf8")).toBe(lines.join("\r\n"));
+    });
+
+    it.each([
+      ["", "task.title", 'task:\n  title: ""'],
+      ["---\n", "message", '---\nmessage: ""\n'],
+      ["# messages\n", "code", '# messages\ncode: ""\n'],
+      ["a.b: A\nz: Z", "a.c", 'a.b: A\na.c: ""\nz: Z'],
+      ["a: A", "z", 'a: A\nz: ""'],
+      ["root: # group\nz: Z", "root.new", 'root: # group\n  new: ""\nz: Z'],
+      ["a: |-\n  # content\nz: Z", "b", 'a: |-\n  # content\nb: ""\nz: Z'],
+      ["a: A\n", "true", 'a: A\n"true": ""\n'],
+      ["root:\n  a: A\nz: Z", "root.b", 'root:\n  a: A\n  b: ""\nz: Z'],
+      ["x: ok\n", "a: #key", '"a: #key": ""\nx: ok\n'],
+    ])(
+      "YAML %j に %s を再読込可能な形で追加する",
+      async (initial, key, expected) => {
+        const file = writeFile("messages.yml", initial);
+        findFiles(file);
+        await addPropertyKey(key, file);
+        expect(fs.readFileSync(file, "utf8")).toBe(expected);
+        await loadPropertyDefinitions(["messages.yml"]);
+        expect(getPropertyValue(key)).toBe("");
+      },
+    );
+
+    it.each([
+      ["a: A", "a"],
+      ["a: A", "a.b"],
+      ["a: 12", "a"],
+      ["a:\n  b: B", "a"],
+      ["a: A\na: B", "b"],
+      ["a: [broken", "b"],
+      ["a: A\n---\nb: B", "c"],
+      ["- one\n- two", "new"],
+      ["a: {one: One}", "a.two"],
+      ["a: A", "b..title"],
+      ["root: null", "root.new"],
+      ["a: A", ""],
+    ])(
+      "YAML %j に %s を安全に挿入できない場合は書き換えない",
+      async (initial, key) => {
+        const file = writeFile("messages.yml", initial);
+        await addPropertyKey(key, file);
+        expect(fs.readFileSync(file, "utf8")).toBe(initial);
+        expect(vscode.window.showWarningMessage).toHaveBeenCalled();
+        expect(vscode.window.showTextDocument).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each([
+      [true, true],
+      [false, false],
+      [true, false],
+    ])(
+      "開いているYAMLを部分編集し、保存に成功した場合だけ値の入力位置を選択する（編集 %s、保存 %s）",
+      async (applied, saved) => {
+        const raw = "user:\n  created: 'C'\n  ready: R\n";
+        const file = writeFile("messages.yml", raw);
+        const uri = { scheme: "file", fsPath: file };
+        const save = jest.fn(async () => saved);
+        const insert = jest.fn();
+        const applyEdit = jest.fn(async () => applied);
+        const positionAt = jest.fn(() => new vscode.Position(2, 0));
+        const workspace = vscode.workspace as any;
+        const api = vscode as any;
+        workspace.textDocuments = [
+          { uri, getText: () => raw, positionAt, save },
+        ];
+        workspace.applyEdit = applyEdit;
+        api.WorkspaceEdit = class {
+          insert = insert;
+        };
+        try {
+          await addPropertyKey("user.missing", file);
+          expect(fs.readFileSync(file, "utf8")).toBe(raw);
+          expect(positionAt).toHaveBeenCalledWith(raw.indexOf("  ready"));
+          expect(insert).toHaveBeenCalledWith(
+            uri,
+            new vscode.Position(2, 0),
+            "  missing: ''\n",
+          );
+          expect(applyEdit).toHaveBeenCalledWith({ insert });
+          expect(save).toHaveBeenCalledTimes(applied ? 1 : 0);
+          if (saved) {
+            expect(editor.selection).toMatchObject({
+              start: { line: 2, character: 12 },
+            });
+            expect(getPropertyValue("user.missing")).toBe("");
+          } else {
+            expect(vscode.window.showWarningMessage).toHaveBeenCalled();
+            expect(editor.selection).toBeUndefined();
+            expect(getPropertyValue("user.missing")).toBeUndefined();
+          }
+        } finally {
+          delete workspace.textDocuments;
+          delete workspace.applyEdit;
+          delete api.WorkspaceEdit;
+        }
+      },
+    );
+
+    it("編集中のファイルを上書きしない", async () => {
+      const file = writeFile("messages.yml", "a: A");
+      const workspace = vscode.workspace as any;
+      workspace.textDocuments = [
+        { uri: { scheme: "file", fsPath: "other.yml" }, isDirty: true },
+        { uri: { scheme: "file", fsPath: file }, isDirty: true },
+      ];
+      try {
+        await addPropertyKey("b", file);
+        expect(fs.readFileSync(file, "utf8")).toBe("a: A");
+        expect(vscode.window.showWarningMessage).toHaveBeenCalled();
+      } finally {
+        delete workspace.textDocuments;
+      }
     });
   });
 });

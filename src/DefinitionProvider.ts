@@ -1,9 +1,11 @@
 import * as vscode from "vscode";
+import { messageKeyAt } from "./inference";
 import { outputChannel } from "./outputChannel";
+import { prepareKotlin } from "./source";
 import {
+  findPropertyLocation,
   getCustomPatterns,
   loadPropertyDefinitions,
-  findPropertyLocation,
 } from "./utils";
 
 /**
@@ -11,14 +13,15 @@ import {
  */
 export class PropertiesDefinitionProvider implements vscode.DefinitionProvider {
   /**
-   * Returns the definition location for the message key under the cursor.
+   * Refreshes the property cache and returns the first definition of the key
+   * under the cursor, or `null` if no definition is found.
    *
-   * @param document Document containing the message-key reference.
-   * @param position Cursor position used to resolve the key token.
+   * @param document Source document containing the key reference.
+   * @param position Cursor position where definition lookup was requested.
    */
   public async provideDefinition(
     document: vscode.TextDocument,
-    position: vscode.Position
+    position: vscode.Position,
   ): Promise<vscode.Location | null> {
     outputChannel.appendLine("🔍 Executing DefinitionProvider...");
 
@@ -28,37 +31,29 @@ export class PropertiesDefinitionProvider implements vscode.DefinitionProvider {
       .get<string[]>("propertyFileGlobs", []);
     await loadPropertyDefinitions(customProps);
 
-    const text = document.getText();
-    const offset = document.offsetAt(position);
-    const patterns = getCustomPatterns(text);
-
-    for (const regex of patterns) {
-      regex.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = regex.exec(text)) !== null) {
-        const key = match[1]?.trim();
-        if (!key) {continue;}
-
-        const start = match.index + match[0].indexOf(key);
-        const end = start + key.length;
-        if (offset < start || offset > end) {continue;}
-
-        outputChannel.appendLine(`✅ Jump target key: ${key}`);
-
-        // Resolve the definition target before constructing the VS Code location.
-        const loc = await findPropertyLocation(key);
-        if (loc) {
-          outputChannel.appendLine(
-            `🚀 Jump destination: ${loc.filePath}:${loc.range.start.line + 1}`
-          );
-          return new vscode.Location(vscode.Uri.file(loc.filePath), loc.range);
-        } else {
-          outputChannel.appendLine(`❌ Definition not found: ${key}`);
-          return null;
-        }
-      }
+    const path = document.uri?.fsPath;
+    if (path?.endsWith(".kt")) {
+      await prepareKotlin();
     }
-
-    return null;
+    const text = document.getText();
+    const key = messageKeyAt(
+      text,
+      getCustomPatterns(text, path),
+      document.offsetAt(position),
+      path,
+    );
+    if (!key) {
+      return null;
+    }
+    outputChannel.appendLine(`✅ Jump target key: ${key}`);
+    const loc = await findPropertyLocation(key, true);
+    if (!loc) {
+      outputChannel.appendLine(`❌ Definition not found: ${key}`);
+      return null;
+    }
+    outputChannel.appendLine(
+      `🚀 Jump destination: ${loc.filePath}:${loc.range.start.line + 1}`,
+    );
+    return new vscode.Location(vscode.Uri.file(loc.filePath), loc.range);
   }
 }

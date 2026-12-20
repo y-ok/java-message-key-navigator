@@ -1,707 +1,378 @@
-/**
- * Parsed representation of a method-call expression.
- */
-interface ParsedMethodCall {
-  methodPath: string;
-  args: string[];
-}
+import { type KeyLiteral } from "./javaAst";
+import { projectFlow } from "./projectFlow";
 
 /**
- * Parsed representation of an annotation attribute assignment.
+ * Matches standard Java console calls excluded from message key inference.
  */
-interface ParsedAnnotationAttr {
-  annotationName: string;
-  attrName: string;
-  value: string;
-}
+const consoleMethod = /^(?:java\.lang\.)?System\.(?:out|err)\./;
 
 /**
- * Returns whether a character is a valid first identifier character.
+ * Identifies the constant and variable parts of a series of message keys.
+ * For numbered codes the prefix identifies the series and the digit count
+ * fixes its width. Dotted, dashed and underscored keys share a parent name.
  *
- * @param ch Character to test.
+ * @param value Decoded Java string literal.
  */
-function isIdentifierStart(ch: string): boolean {
-  return /[A-Za-z_$]/.test(ch);
-}
-
-/**
- * Returns whether a character is valid inside an identifier.
- *
- * @param ch Character to test.
- */
-function isIdentifierPart(ch: string): boolean {
-  return /[A-Za-z0-9_$]/.test(ch);
-}
-
-/**
- * Returns whether a character is whitespace.
- *
- * @param ch Character to test.
- */
-function isWhitespace(ch: string): boolean {
-  return /\s/.test(ch);
-}
-
-/**
- * Unescapes basic Java-like escape sequences used in string literals.
- *
- * @param raw Raw string-literal body without quote characters.
- */
-function unescapeSimpleString(raw: string): string {
-  let out = "";
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i];
-    if (ch === "\\" && i + 1 < raw.length) {
-      i++;
-      const next = raw[i];
-      if (next === "n") {out += "\n";}
-      else if (next === "r") {out += "\r";}
-      else if (next === "t") {out += "\t";}
-      else {out += next;}
-      continue;
-    }
-    out += ch;
+function keySeries(value: string) {
+  const code = /^([A-Za-z][A-Za-z_.-]*)(\d+)$/.exec(value);
+  if (code) {
+    const [, prefix, digits] = code;
+    const width = "#".repeat(digits.length);
+    return {
+      family: /^[A-Z]+$/.test(prefix) ? width : prefix + width,
+      variant: prefix,
+    };
   }
-  return out;
+  const path = /^([\w.-]+[._-])[a-zA-Z0-9]+$/.exec(value);
+  return path && { family: path[1], variant: value };
 }
 
 /**
- * Parses a quoted string literal token and returns its unescaped content.
+ * Learns key formats per method path, annotation attribute and individual
+ * annotation. Only defined keys supply evidence. A matching numbered series
+ * or two different examples in one family can identify a missing key.
+ * Any other nonempty literal rules out the target as ambiguous.
  *
- * @param token Candidate quoted token.
+ * @param entries Method calls or named annotation attributes to inspect.
+ * @param definedKeys Keys loaded from the configured properties files.
  */
-function parseStringLiteral(token: string): string | null {
-  const trimmed = token.trim();
-  if (trimmed.length < 2) {
-    return null;
+function supportedTargets(
+  entries: { target: string; key?: KeyLiteral; owner?: number }[],
+  definedKeys: Set<string>,
+): Set<string> {
+  const targets = new Set<string>();
+  let hasUnknown = false;
+  for (const { target, key } of entries) {
+    if (key?.value) {
+      targets.add(target);
+      hasUnknown ||= !definedKeys.has(key.value);
+    }
   }
-  const quote = trimmed[0];
-  if ((quote !== '"' && quote !== "'") || trimmed[trimmed.length - 1] !== quote) {
-    return null;
-  }
-  return unescapeSimpleString(trimmed.slice(1, -1));
-}
-
-/**
- * Replaces line/block comments with whitespace while preserving offsets.
- *
- * @param source Source text to normalize.
- */
-function stripComments(source: string): string {
-  let out = "";
-  let i = 0;
-  let inLineComment = false;
-  let inBlockComment = false;
-  let inSingle = false;
-  let inDouble = false;
-
-  while (i < source.length) {
-    const ch = source[i];
-    const next = i + 1 < source.length ? source[i + 1] : "";
-
-    if (inLineComment) {
-      if (ch === "\n") {
-        inLineComment = false;
-        out += "\n";
-      } else {
-        out += " ";
-      }
-      i++;
-      continue;
-    }
-    if (inBlockComment) {
-      if (ch === "*" && next === "/") {
-        inBlockComment = false;
-        out += "  ";
-        i += 2;
-      } else {
-        out += ch === "\n" ? "\n" : " ";
-        i++;
-      }
-      continue;
-    }
-    if (inSingle) {
-      out += ch;
-      if (ch === "'" && source[i - 1] !== "\\") {
-        inSingle = false;
-      }
-      i++;
-      continue;
-    }
-    if (inDouble) {
-      out += ch;
-      if (ch === '"' && source[i - 1] !== "\\") {
-        inDouble = false;
-      }
-      i++;
-      continue;
-    }
-
-    if (ch === "/" && next === "/") {
-      inLineComment = true;
-      out += "  ";
-      i += 2;
-      continue;
-    }
-    if (ch === "/" && next === "*") {
-      inBlockComment = true;
-      out += "  ";
-      i += 2;
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      out += ch;
-      i++;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      out += ch;
-      i++;
-      continue;
-    }
-
-    out += ch;
-    i++;
+  // Only unresolved strings need comparison with other key formats.
+  if (!hasUnknown) {
+    return targets;
   }
 
-  return out;
-}
-
-/**
- * Finds the index of the closing parenthesis that matches `openIndex`.
- *
- * @param source Source text containing parentheses.
- * @param openIndex Index of the opening parenthesis.
- */
-function findMatchingParen(source: string, openIndex: number): number {
-  let depth = 0;
-  let inSingle = false;
-  let inDouble = false;
-  for (let i = openIndex; i < source.length; i++) {
-    const ch = source[i];
-    if (inSingle) {
-      if (ch === "'" && source[i - 1] !== "\\") {
-        inSingle = false;
+  const examples = new Map<string, Set<string>>();
+  const unknown = [];
+  for (const { target, key, owner } of entries) {
+    if (!key?.value) {
+      continue;
+    }
+    const series = keySeries(key.value);
+    const groups = [];
+    if (series) {
+      groups.push(target + ":" + series.family);
+      if (owner !== undefined) {
+        groups.push(owner + ":" + series.family);
       }
-      continue;
     }
-    if (inDouble) {
-      if (ch === '"' && source[i - 1] !== "\\") {
-        inDouble = false;
-      }
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === "(") {
-      depth++;
-      continue;
-    }
-    if (ch === ")") {
-      depth--;
-      if (depth === 0) {
-        return i;
+    if (!definedKeys.has(key.value)) {
+      unknown.push({ target, groups, series });
+    } else if (series) {
+      for (const group of groups) {
+        const variants = examples.get(group) ?? new Set<string>();
+        variants.add(series.variant);
+        examples.set(group, variants);
       }
     }
   }
-  return -1;
-}
 
-/**
- * Splits a comma-separated argument list at top level only.
- *
- * @param argsSource Raw argument-list text.
- */
-function splitTopLevelArgs(argsSource: string): string[] {
-  const args: string[] = [];
-  let current = "";
-  let parenDepth = 0;
-  let braceDepth = 0;
-  let bracketDepth = 0;
-  let inSingle = false;
-  let inDouble = false;
-
-  for (let i = 0; i < argsSource.length; i++) {
-    const ch = argsSource[i];
-    if (inSingle) {
-      current += ch;
-      if (ch === "'" && argsSource[i - 1] !== "\\") {
-        inSingle = false;
-      }
-      continue;
-    }
-    if (inDouble) {
-      current += ch;
-      if (ch === '"' && argsSource[i - 1] !== "\\") {
-        inDouble = false;
-      }
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      current += ch;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      current += ch;
-      continue;
-    }
-    if (ch === "(") {
-      parenDepth++;
-      current += ch;
-      continue;
-    }
-    if (ch === ")") {
-      parenDepth--;
-      current += ch;
-      continue;
-    }
-    if (ch === "{") {
-      braceDepth++;
-      current += ch;
-      continue;
-    }
-    if (ch === "}") {
-      braceDepth--;
-      current += ch;
-      continue;
-    }
-    if (ch === "[") {
-      bracketDepth++;
-      current += ch;
-      continue;
-    }
-    if (ch === "]") {
-      bracketDepth--;
-      current += ch;
-      continue;
-    }
-    if (
-      ch === "," &&
-      parenDepth === 0 &&
-      braceDepth === 0 &&
-      bracketDepth === 0
-    ) {
-      const token = current.trim();
-      if (token.length > 0) {
-        args.push(token);
-      }
-      current = "";
-      continue;
-    }
-    current += ch;
-  }
-
-  const tail = current.trim();
-  if (tail.length > 0) {
-    args.push(tail);
-  }
-  return args;
-}
-
-/**
- * Reads a dotted method path by scanning backward from the given index.
- *
- * @param source Source text that contains a call-like expression.
- * @param fromIndex Starting index for backward scanning.
- */
-function readMethodPathBackward(source: string, fromIndex: number): string | null {
-  let i = fromIndex;
-  while (i >= 0 && isWhitespace(source[i])) {
-    i--;
-  }
-  if (i < 0 || !isIdentifierPart(source[i])) {
-    return null;
-  }
-  const end = i;
-  while (i >= 0 && (isIdentifierPart(source[i]) || source[i] === ".")) {
-    i--;
-  }
-  const path = source.slice(i + 1, end + 1);
-  if (path.length === 0 || path.startsWith(".") || path.endsWith(".")) {
-    return null;
-  }
-  return path;
-}
-
-/**
- * Returns the simple name from a dotted symbol path.
- *
- * @param name Possibly qualified symbol name.
- */
-function simpleName(name: string): string {
-  const idx = name.lastIndexOf(".");
-  return idx >= 0 ? name.slice(idx + 1) : name;
-}
-
-/**
- * Parses call-like expressions from source and collects their argument tokens.
- *
- * @param source Source text to parse.
- */
-function parseMethodCalls(source: string): ParsedMethodCall[] {
-  const clean = stripComments(source);
-  const calls: ParsedMethodCall[] = [];
-  for (let i = 0; i < clean.length; i++) {
-    if (clean[i] !== "(") {
-      continue;
-    }
-    const methodPath = readMethodPathBackward(clean, i - 1);
-    if (!methodPath) {
-      continue;
-    }
-    const close = findMatchingParen(clean, i);
-    if (close < 0) {
-      continue;
-    }
-    calls.push({
-      methodPath,
-      args: splitTopLevelArgs(clean.slice(i + 1, close)),
-    });
-  }
-  return calls;
-}
-
-/**
- * Parses a named assignment token such as `value = "foo"` from annotation args.
- *
- * @param arg Single annotation argument token.
- */
-function parseNamedAssignment(arg: string): { name: string; valueToken: string } | null {
-  let inSingle = false;
-  let inDouble = false;
-  let parenDepth = 0;
-  let braceDepth = 0;
-  let bracketDepth = 0;
-
-  for (let i = 0; i < arg.length; i++) {
-    const ch = arg[i];
-    if (inSingle) {
-      if (ch === "'" && arg[i - 1] !== "\\") {
-        inSingle = false;
-      }
-      continue;
-    }
-    if (inDouble) {
-      if (ch === '"' && arg[i - 1] !== "\\") {
-        inDouble = false;
-      }
-      continue;
-    }
-    if (ch === "'") {
-      inSingle = true;
-      continue;
-    }
-    if (ch === '"') {
-      inDouble = true;
-      continue;
-    }
-    if (ch === "(") {parenDepth++; continue;}
-    if (ch === ")") {parenDepth--; continue;}
-    if (ch === "{") {braceDepth++; continue;}
-    if (ch === "}") {braceDepth--; continue;}
-    if (ch === "[") {bracketDepth++; continue;}
-    if (ch === "]") {bracketDepth--; continue;}
-
-    if (
-      ch === "=" &&
-      parenDepth === 0 &&
-      braceDepth === 0 &&
-      bracketDepth === 0
-    ) {
-      const name = arg.slice(0, i).trim();
-      const valueToken = arg.slice(i + 1).trim();
-      if (!name || !valueToken || !isIdentifierStart(name[0])) {
-        return null;
-      }
-      for (let j = 1; j < name.length; j++) {
-        if (!isIdentifierPart(name[j])) {
-          return null;
-        }
-      }
-      return { name, valueToken };
-    }
-  }
-
-  return null;
-}
-
-/**
- * Parses annotation attributes with string-literal values from source.
- *
- * @param source Source text to parse.
- */
-function parseAnnotations(source: string): ParsedAnnotationAttr[] {
-  const clean = stripComments(source);
-  const parsed: ParsedAnnotationAttr[] = [];
-
-  for (let i = 0; i < clean.length; i++) {
-    if (clean[i] !== "@") {
-      continue;
-    }
-    let p = i + 1;
-    if (p >= clean.length || !isIdentifierStart(clean[p])) {
-      continue;
-    }
-    while (p < clean.length && (isIdentifierPart(clean[p]) || clean[p] === ".")) {
-      p++;
-    }
-    const annotationName = simpleName(clean.slice(i + 1, p));
-    while (p < clean.length && isWhitespace(clean[p])) {
-      p++;
-    }
-    if (p >= clean.length || clean[p] !== "(") {
-      continue;
-    }
-    const close = findMatchingParen(clean, p);
-    if (close < 0) {
-      continue;
-    }
-    const args = splitTopLevelArgs(clean.slice(p + 1, close));
-    for (const arg of args) {
-      const assignment = parseNamedAssignment(arg);
-      if (!assignment) {
-        continue;
-      }
-      const value = parseStringLiteral(assignment.valueToken);
-      if (value === null) {
-        continue;
-      }
-      parsed.push({
-        annotationName,
-        attrName: assignment.name,
-        value,
+  // Check after collecting examples so a later definition works equally well.
+  for (const { target, groups, series } of unknown) {
+    const matches =
+      series &&
+      groups.some((group) => {
+        const variants = examples.get(group);
+        return variants && (variants.has(series.variant) || variants.size > 1);
       });
+    if (!matches) {
+      targets.delete(target);
     }
   }
-
-  return parsed;
+  return targets;
 }
 
 /**
- * Escapes regular-expression metacharacters in a plain text token.
- *
- * @param value Plain text to escape for regex usage.
- */
-function escapeRegExp(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
-
-/**
- * Infers method call patterns whose first argument consistently matches
- * defined message keys.
+ * Infers method paths from consistent literal keys and excludes console output.
+ * Callers check Spring calls individually when a path is ambiguous across scopes.
  *
  * @param source Java source text to inspect.
- * @param definedKeys Set of known property keys.
+ * @param definedKeys Keys loaded from the configured properties files.
+ * @param path Source file path.
  */
 export function inferMethodPatterns(
   source: string,
-  definedKeys: Set<string>
+  definedKeys: Set<string>,
+  path?: string,
 ): string[] {
-  const stats = new Map<string, { positive: number; negative: number }>();
-  for (const call of parseMethodCalls(source)) {
-    if (call.args.length === 0) {
-      continue;
-    }
-    const key = parseStringLiteral(call.args[0]);
-    if (key === null) {
-      continue;
-    }
-    const entry = stats.get(call.methodPath) ?? { positive: 0, negative: 0 };
-    if (definedKeys.has(key)) {
-      entry.positive++;
-    } else {
-      entry.negative++;
-    }
-    stats.set(call.methodPath, entry);
+  const { calls } = projectFlow.syntax(source, path);
+  const ordinary = calls.filter(
+    (call) => !call.spring && !consoleMethod.test(call.target),
+  );
+  const methods = supportedTargets(ordinary, definedKeys);
+  if (ordinary.length === calls.length) {
+    return [...methods];
   }
-
-  const result: string[] = [];
-  for (const [method, stat] of stats.entries()) {
-    if (stat.positive > 0 && stat.negative === 0) {
-      result.push(method);
+  const ordinaryPaths = new Set(ordinary.map((call) => call.target));
+  for (const call of calls) {
+    if (call.spring && !ordinaryPaths.has(call.target)) {
+      methods.add(call.target);
     }
   }
-  return result;
+  return [...methods];
 }
 
 /**
- * Collects positive/negative evidence per annotation attribute key.
+ * Infers message attributes by name and uses sibling keys only within the
+ * same annotation occurrence.
  *
  * @param source Java source text to inspect.
- * @param definedKeys Set of known property keys.
- */
-function collectAnnotationStats(
-  source: string,
-  definedKeys: Set<string>
-): Map<string, { positive: number; negative: number }> {
-  const stats = new Map<string, { positive: number; negative: number }>();
-  for (const entry of parseAnnotations(source)) {
-    const key = `${entry.annotationName}#${entry.attrName}`;
-    const stat = stats.get(key) ?? { positive: 0, negative: 0 };
-    if (definedKeys.has(entry.value)) {
-      stat.positive++;
-    } else {
-      stat.negative++;
-    }
-    stats.set(key, stat);
-  }
-  return stats;
-}
-
-/**
- * Infers annotation-name/attribute targets that consistently point to
- * defined message keys.
- *
- * @param source Java source text to inspect.
- * @param definedKeys Set of known property keys.
+ * @param definedKeys Keys loaded from the configured properties files.
+ * @param path Source file path.
  */
 export function inferAnnotationTargets(
   source: string,
-  definedKeys: Set<string>
+  definedKeys: Set<string>,
+  path?: string,
 ): Set<string> {
-  const result = new Set<string>();
-  for (const [key, stat] of collectAnnotationStats(source, definedKeys).entries()) {
-    if (stat.positive > 0 && stat.negative === 0) {
-      result.add(key);
-    }
-  }
-  return result;
+  return supportedTargets(
+    projectFlow.syntax(source, path).attributes,
+    definedKeys,
+  );
 }
 
 /**
- * Builds annotation extraction regex sources from inferred targets.
+ * Escapes regular-expression metacharacters in a Java name.
  *
- * @param source Java source text to inspect.
- * @param definedKeys Set of known property keys.
+ * @param text Literal name to match.
  */
-export function inferAnnotationRegexSources(
-  source: string,
-  definedKeys: Set<string>
-): string[] {
-  const result: string[] = [];
-  for (const key of inferAnnotationTargets(source, definedKeys)) {
-    const parts = key.split("#");
-    const annEsc = escapeRegExp(parts[0]);
-    const attrEsc = escapeRegExp(parts[1]);
-    if (parts[1] === "start") {
-      result.push(`@${annEsc}\\(\\s*${attrEsc}\\s*=\\s*\"([^\\\"]+)\"`);
-    } else {
-      result.push(`@${annEsc}\\(.*?${attrEsc}\\s*=\\s*\"([^\\\"]+)\"`);
-    }
-  }
-  return result;
+function escapePattern(text: string): string {
+  return text.replace(/[.*+?^$}{()|[\]\\]/g, "\\$&");
 }
 
 /**
- * Parses a call-like argument expression and returns callee name and arg count.
+ * Builds a regular-expression source that captures the quoted value of a named
+ * annotation attribute in the first group.
  *
- * @param argText Argument expression text.
+ * @param target Annotation name and attribute in `Log#start` format.
  */
-export function parseCallLikeArg(
-  argText: string
-): { methodName: string; argCount: number } | null {
-  const trimmed = argText.trim();
-  const open = trimmed.indexOf("(");
-  if (open <= 0 || trimmed[trimmed.length - 1] !== ")") {
-    return null;
-  }
-  const methodPath = readMethodPathBackward(trimmed, open - 1);
-  if (!methodPath) {
-    return null;
-  }
-  const close = findMatchingParen(trimmed, open);
-  if (close !== trimmed.length - 1) {
-    return null;
-  }
-  const inner = trimmed.slice(open + 1, close).trim();
-  const args = inner.length === 0 ? [] : splitTopLevelArgs(inner);
-  return { methodName: simpleName(methodPath), argCount: args.length };
+function annotationPattern(target: string): string {
+  const [name, attribute] = target.split("#").map(escapePattern);
+  const assignment = "[^)]*?\\b" + attribute + "\\s*=\\s*";
+  const prefix = attribute === "value" ? "(?:" + assignment + ")?" : assignment;
+  return "@(?:[\\w$]+\\.)*" + name + "\\s*\\(\\s*" + prefix + '"([^"]+)"';
 }
 
 /**
- * Reads an identifier by scanning backward from the given index.
+ * Checks whether the caret is inside a supported key by temporarily closing the
+ * unfinished literal and argument list for parsing.
  *
- * @param source Source text containing the identifier.
- * @param fromIndex Starting index for backward scanning.
- */
-function readIdentifierBackward(source: string, fromIndex: number): string | null {
-  let i = fromIndex;
-  while (i >= 0 && isWhitespace(source[i])) {
-    i--;
-  }
-  if (i < 0 || !isIdentifierPart(source[i])) {
-    return null;
-  }
-  const end = i;
-  while (i >= 0 && isIdentifierPart(source[i])) {
-    i--;
-  }
-  const id = source.slice(i + 1, end + 1);
-  return id.length > 0 && isIdentifierStart(id[0]) ? id : null;
-}
-
-/**
- * Returns whether completion is currently invoked inside an inferred message
- * key context (method call or annotation attribute assignment).
- *
- * @param lineUntilPosition Current line content from start to caret position.
- * @param methodPatterns Inferred method patterns for message keys.
- * @param annotationTargets Inferred annotation attribute targets.
+ * @param lineUntilPosition Java source text up to the caret.
+ * @param methodPatterns Method paths recognized in the document.
+ * @param annotationTargets Recognized annotation and attribute pairs.
+ * @param context Full document with the edited key cleared, including later declarations.
+ * @param path Source file path.
+ * @param definedKeys Loaded keys for matching the typed prefix or a sibling attribute.
  */
 export function matchesInferredCompletionContext(
   lineUntilPosition: string,
   methodPatterns: string[],
-  annotationTargets: Set<string>
+  annotationTargets: Set<string>,
+  context?: string,
+  definedKeys: ReadonlySet<string> = new Set(),
+  path?: string,
 ): boolean {
-  const quotePos = Math.max(
+  const quote = Math.max(
     lineUntilPosition.lastIndexOf('"'),
-    lineUntilPosition.lastIndexOf("'")
+    lineUntilPosition.lastIndexOf("'"),
   );
-  if (quotePos < 0) {
+  if (quote < 0) {
     return false;
   }
-
-  const beforeQuote = lineUntilPosition.slice(0, quotePos).trimRight();
-  if (beforeQuote.endsWith("(")) {
-    const method = readMethodPathBackward(beforeQuote, beforeQuote.length - 2);
-    if (!method) {
+  const delimiter =
+    lineUntilPosition.slice(0, quote + 1).endsWith('"""') &&
+    path?.endsWith(".kt")
+      ? '"""'
+      : '"';
+  const closed = lineUntilPosition.slice(0, quote) + '"' + delimiter + ")";
+  const source = context ?? closed;
+  const document = projectFlow.syntax(source, path);
+  if (
+    projectFlow.forSource(source, path)?.starts.has(quote + 1) ||
+    (source.length === quote + 1 &&
+      projectFlow.forSource(closed, path)?.starts.has(quote + 1))
+  ) {
+    return true;
+  }
+  const input = lineUntilPosition.slice(quote + 1).toLowerCase();
+  const matchesPrefix = () => {
+    if (!input) {
       return false;
     }
-    const methodSimple = simpleName(method);
-    return methodPatterns.some((p) => p === method || simpleName(p) === methodSimple);
+    for (const key of definedKeys) {
+      if (key.toLowerCase().startsWith(input)) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const call =
+    document.calls.find((c) => c.key?.start === quote + 1) ??
+    projectFlow
+      .syntax(closed, path)
+      .calls.find((c) => c.key?.start === quote + 1);
+  if (call) {
+    if (consoleMethod.test(call.target)) {
+      return false;
+    }
+    if (call.spring || methodPatterns.includes(call.target)) {
+      return true;
+    }
+    // An existing literal for this path ruled it out during inference.
+    if (document.calls.some((c) => c.target === call.target && c.key?.value)) {
+      return false;
+    }
+    const name = call.target.split(".").pop();
+    return (
+      name !== "getMessage" &&
+      (methodPatterns.some((pattern) => pattern.split(".").pop() === name) ||
+        matchesPrefix())
+    );
   }
-
-  if (!beforeQuote.endsWith("=")) {
+  // The full document may contain evidence after the cursor. Fall back to
+  // the closed fragment only for an unfinished annotation.
+  let attributes = document.attributes;
+  let current = attributes.find((a) => a.key.start === quote + 1);
+  if (!current) {
+    attributes = projectFlow.syntax(closed, path).attributes;
+    current = attributes.find((a) => a.key.start === quote + 1);
+  }
+  if (!current) {
     return false;
   }
-  const attr = readIdentifierBackward(beforeQuote, beforeQuote.length - 2);
-  if (!attr) {
-    return false;
+  if (annotationTargets.has(current.target)) {
+    return true;
   }
-  const at = beforeQuote.lastIndexOf("@");
-  if (at < 0) {
-    return false;
-  }
-  let i = at + 1;
-  if (i >= beforeQuote.length || !isIdentifierStart(beforeQuote[i])) {
-    return false;
-  }
-  while (
-    i < beforeQuote.length &&
-    (isIdentifierPart(beforeQuote[i]) || beforeQuote[i] === ".")
+  if (
+    document.attributes.some((a) => a.target === current.target && a.key.value)
   ) {
-    i++;
+    return false;
   }
-  const annName = simpleName(beforeQuote.slice(at + 1, i));
-  return annotationTargets.has(`${annName}#${attr}`);
+  if (input) {
+    return matchesPrefix();
+  }
+  return attributes.some(
+    (a) => a.owner === current.owner && definedKeys.has(a.key.value),
+  );
+}
+
+/**
+ * Associates a message pattern with its method path or annotation attribute.
+ */
+export type MessagePattern = RegExp & { readonly target: string };
+
+/**
+ * Builds global regular expressions for inferred targets and the default
+ * `messageSource.getMessage` method. Each expression carries its target for
+ * lookup in the syntax tree.
+ *
+ * @param source Java source text to inspect.
+ * @param definedKeys Keys loaded from the configured properties files.
+ * @param path Source file path.
+ */
+export function messagePatterns(
+  source: string,
+  definedKeys: Set<string>,
+  path?: string,
+): MessagePattern[] {
+  const methods = new Set(inferMethodPatterns(source, definedKeys, path));
+  const fallback = "messageSource.getMessage";
+  if (
+    !projectFlow
+      .syntax(source, path)
+      .calls.some((call) => call.target === fallback)
+  ) {
+    methods.add(fallback);
+  }
+  const targets = [
+    ...methods,
+    ...inferAnnotationTargets(source, definedKeys, path),
+  ];
+  return targets.map((target) => {
+    const expression = target.includes("#")
+      ? annotationPattern(target)
+      : "(?:[\\w$]+\\.)?" +
+        escapePattern(target) +
+        "\\s*\\(\\s*['\"]([^'\"]+)['\"]";
+    return Object.assign(new RegExp(expression, "g"), { target });
+  });
+}
+
+/**
+ * Yields literal keys from method calls and annotations. For unused-key
+ * searches, include possible references even when another call to the same
+ * method contains ordinary text. Console output never counts as a reference.
+ *
+ * @param source Java source text to inspect.
+ * @param path Source file path.
+ * @param patterns Inferred targets for validation and navigation. Omit for a reference search.
+ */
+export function* messageKeys(
+  source: string,
+  patterns?: MessagePattern[],
+  path?: string,
+): Generator<KeyLiteral> {
+  const targets =
+    patterns && new Set(patterns.map((pattern) => pattern.target));
+  const { calls, attributes } = projectFlow.syntax(source, path);
+  const flow = projectFlow.forSource(source, path);
+  for (const call of calls) {
+    const match = flow?.calls.get(call);
+    if (match) {
+      for (const ref of match) {
+        if (ref.key.value) {
+          yield ref.key;
+        }
+      }
+      continue;
+    }
+    const recognized = targets
+      ? call.spring || targets.has(call.target)
+      : !consoleMethod.test(call.target);
+    if (call.key?.value && recognized) {
+      yield call.key;
+    }
+  }
+  for (const { target, key } of attributes) {
+    if (
+      key.value &&
+      (!targets || targets.has(target) || flow?.starts.has(key.start))
+    ) {
+      yield key;
+    }
+  }
+}
+
+/**
+ * Returns the first key at the cursor, including the position just after its
+ * last character, or `undefined` when no key matches.
+ *
+ * @param source Java source text containing the cursor.
+ * @param patterns Method and annotation patterns used to identify keys.
+ * @param path Source file path.
+ * @param offset UTF-16 cursor offset in the Java source.
+ */
+export function messageKeyAt(
+  source: string,
+  patterns: MessagePattern[],
+  offset: number,
+  path?: string,
+): string | undefined {
+  for (const key of messageKeys(source, patterns, path)) {
+    if (offset >= key.start && offset <= key.end) {
+      return key.value;
+    }
+  }
+  return undefined;
 }

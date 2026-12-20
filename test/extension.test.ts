@@ -4,15 +4,8 @@ import { strict as assert } from "assert";
 const showWarningMessage = jest.fn();
 const showInformationMessage = jest.fn();
 const showQuickPick = jest.fn();
-const showTextDocument = jest.fn();
-const applyEdit = jest.fn();
 const openTextDocument = jest.fn();
-const asRelativePath = jest.fn((uri) => uri.fsPath);
-const createDiagnosticCollection = jest.fn(() => ({
-  clear: jest.fn(),
-  set: jest.fn(),
-  dispose: jest.fn(),
-}));
+const createDiagnosticCollection = jest.fn();
 const registerHoverProvider = jest.fn();
 const registerDefinitionProvider = jest.fn();
 const registerCodeActionsProvider = jest.fn();
@@ -24,19 +17,20 @@ const mockWindow: any = {
   showWarningMessage,
   showInformationMessage,
   showQuickPick,
-  showTextDocument,
   activeTextEditor: undefined,
-  onDidChangeActiveTextEditor: jest.fn((fn) => ({ dispose: jest.fn() })),
+  onDidChangeActiveTextEditor: jest.fn(() => ({ dispose: jest.fn() })),
 };
 const mockWorkspace: any = {
   getConfiguration: jest.fn(),
   findFiles,
-  asRelativePath,
+  asRelativePath: (uri: { fsPath: string }) => uri.fsPath,
   openTextDocument,
-  onDidOpenTextDocument: jest.fn((fn) => ({ dispose: jest.fn() })),
-  onDidChangeTextDocument: jest.fn((fn) => ({ dispose: jest.fn() })),
-  onDidSaveTextDocument: jest.fn((fn) => ({ dispose: jest.fn() })),
-  applyEdit,
+  onDidOpenTextDocument: jest.fn(() => ({ dispose: jest.fn() })),
+  onDidChangeTextDocument: jest.fn(() => ({ dispose: jest.fn() })),
+  onDidSaveTextDocument: jest.fn(() => ({ dispose: jest.fn() })),
+  onDidCloseTextDocument: jest.fn(),
+  onDidChangeConfiguration: jest.fn(),
+  createFileSystemWatcher: jest.fn(),
 };
 const mockLanguages: any = {
   registerHoverProvider,
@@ -48,10 +42,6 @@ const mockLanguages: any = {
 const mockCommands: any = {
   registerCommand,
 };
-const WorkspaceEdit = jest.fn().mockImplementation(() => ({
-  insert: jest.fn(),
-}));
-
 jest.mock("vscode", () => ({
   __esModule: true,
   window: mockWindow,
@@ -59,7 +49,6 @@ jest.mock("vscode", () => ({
   languages: mockLanguages,
   commands: mockCommands,
   Uri: { file: (p: string) => ({ fsPath: p }) },
-  WorkspaceEdit,
   CodeActionKind: {
     QuickFix: "quickfix",
   },
@@ -88,76 +77,79 @@ jest.mock("../src/PropertiesQuickFixProvider");
 jest.mock("../src/HoverProvider");
 jest.mock("../src/DefinitionProvider");
 
-// ===== 依存モジュールimport（jest.mockより後）=====
-import * as utils from "../src/utils";
 import * as PropertyValidator from "../src/PropertyValidator";
 import * as diagnostic from "../src/diagnostic";
 import { activate } from "../src/extension";
+import * as utils from "../src/utils";
 
 describe("activate", () => {
   let context: any;
   beforeEach(() => {
-    jest.clearAllMocks();
+    jest.resetAllMocks();
     context = { subscriptions: [] };
+    mockWindow.activeTextEditor = undefined;
     showQuickPick.mockResolvedValue(undefined);
-    mockWorkspace.getConfiguration.mockReset();
+    createDiagnosticCollection.mockImplementation(() => ({
+      clear: jest.fn(),
+      set: jest.fn(),
+      delete: jest.fn(),
+      dispose: jest.fn(),
+    }));
+    mockWorkspace.createFileSystemWatcher.mockImplementation(() => ({
+      onDidCreate: jest.fn(),
+      onDidChange: jest.fn(),
+      onDidDelete: jest.fn(),
+      dispose: jest.fn(),
+    }));
     mockWorkspace.getConfiguration.mockReturnValue({
-      get: jest.fn().mockReturnValue([]),
+      get: jest.fn().mockReturnValue(["messages.properties"]),
     });
-    (utils.loadPropertyDefinitions as jest.Mock).mockResolvedValue(undefined);
+    (utils.loadPropertyDefinitions as jest.Mock).mockResolvedValue(new Map());
     (utils.isExcludedFile as jest.Mock).mockReturnValue(false);
     (PropertyValidator.validateProperties as jest.Mock).mockResolvedValue(
-      undefined
+      undefined,
     );
     (diagnostic.validatePlaceholders as jest.Mock).mockResolvedValue(undefined);
   });
 
-  it("プロパティファイル追加: editorはあるが '=' の行が見つからないとき selection/revealRange は呼ばれない", async () => {
-    // 1) 設定とファイル選択のモック
-    mockWorkspace.getConfiguration
-      .mockReturnValueOnce({
-        get: jest.fn().mockReturnValue(["src/bar.properties"]),
-      })
-      .mockReturnValueOnce({
-        get: jest.fn().mockReturnValue(["src/bar.properties"]),
-      });
-    findFiles.mockResolvedValueOnce([{ fsPath: "/dir/bar.properties" }]);
-    showQuickPick.mockResolvedValueOnce({
-      label: "bar.properties",
-      uri: { fsPath: "/dir/bar.properties" },
+  it("複数のパターンに一致したファイルを選択肢に一度だけ表示する", async () => {
+    const uri = { fsPath: "/dir/bar.properties" };
+    mockWorkspace.getConfiguration.mockReturnValue({
+      get: () => ["**/*.properties", "dir/bar.properties"],
     });
+    findFiles.mockResolvedValue([uri]);
 
-    // 2) ドキュメントのモック：行はあるが "NEWKEY=" はない
-    const lines = ["foo=1", "bar=2", "baz=3"];
-    const mockDoc: any = {
-      uri: {
-        fsPath: "/dir/bar.properties",
-        toString: () => "/dir/bar.properties",
-      },
-      getText: jest.fn().mockReturnValue(lines.join("\n")),
-      save: jest.fn().mockResolvedValue(true),
-      lineAt: jest
-        .fn()
-        .mockReturnValue({ range: { end: { line: 1, character: 5 } } }),
-      lineCount: 3,
-    };
-    openTextDocument.mockResolvedValueOnce(mockDoc);
-
-    // 3) エディタのモック
-    const mockEditor: any = {
-      selection: undefined,
-      revealRange: jest.fn(),
-    };
-    showTextDocument.mockResolvedValueOnce(mockEditor);
-
-    // 4) 実行
     await activate(context);
-    const handler = registerCommand.mock.calls[0][1];
+    const handler = registerCommand.mock.calls.find(([name]) =>
+      name.endsWith(".addPropertyKey"),
+    )[1];
     await handler("NEWKEY");
 
-    // 5) アサーション：selection は変わらず、revealRange も呼ばれていない
-    assert.strictEqual(mockEditor.selection, undefined);
-    assert.strictEqual(mockEditor.revealRange.mock.calls.length, 0);
+    expect(showQuickPick).toHaveBeenCalledWith(
+      [{ label: uri.fsPath, uri }],
+      expect.anything(),
+    );
+    expect(utils.addPropertyKey).not.toHaveBeenCalled();
+  });
+
+  it("手動 glob に一致した JSON をキー追加の候補に含めない", async () => {
+    mockWorkspace.getConfiguration.mockReturnValue({
+      get: () => ["src/main/resources/messages.*"],
+    });
+    const allowed = { fsPath: "/project/src/main/resources/messages.yml" };
+    findFiles.mockResolvedValue([
+      { fsPath: "/project/src/main/resources/messages.json" },
+      allowed,
+    ]);
+    await activate(context);
+    const handler = registerCommand.mock.calls.find(([name]) =>
+      name.endsWith(".addPropertyKey"),
+    )[1];
+    await handler("NEW");
+    expect(showQuickPick).toHaveBeenCalledWith(
+      [{ label: allowed.fsPath, uri: allowed }],
+      expect.anything(),
+    );
   });
 
   it("プロバイダとコマンドがすべて登録される", async () => {
@@ -167,72 +159,69 @@ describe("activate", () => {
     assert.strictEqual(registerCodeActionsProvider.mock.calls.length > 0, true);
     assert.strictEqual(
       registerCompletionItemProvider.mock.calls.length > 0,
-      true
+      true,
     );
-    assert.strictEqual(registerCommand.mock.calls.length > 0, true);
-    assert.strictEqual(createDiagnosticCollection.mock.calls.length, 2);
+    expect(registerCommand).not.toHaveBeenCalledWith(
+      "java-message-key-navigator.findUnusedMessageKeys",
+      expect.any(Function),
+    );
+    expect(createDiagnosticCollection.mock.calls).toEqual([
+      ["messages"],
+      ["placeholders"],
+      ["duplicatePropertyKeys"],
+      ["unusedMessageKeys"],
+    ]);
+    for (const { value } of createDiagnosticCollection.mock.results) {
+      expect(context.subscriptions).toContain(value);
+    }
   });
 
   it("プロパティファイル追加: globsが未設定なら警告", async () => {
-    mockWorkspace.getConfiguration.mockReturnValueOnce({
-      get: jest.fn().mockReturnValue(undefined),
+    mockWorkspace.getConfiguration.mockReturnValue({
+      get: (_key: string, defaultValue: string[]) => defaultValue,
     });
     await activate(context);
     const handler = registerCommand.mock.calls[0][1];
     await handler("KEY_XYZ");
     assert.deepStrictEqual(
       showWarningMessage.mock.calls[0][0],
-      "No propertyFileGlobs defined in settings."
+      "No propertyFileGlobs defined in settings.",
     );
   });
 
   it("プロパティファイル追加: マッチなしで警告", async () => {
-    // activate内で2回getConfigurationされるため両方セットする
-    mockWorkspace.getConfiguration
-      .mockReturnValueOnce({
-        get: jest.fn().mockReturnValue(["src/**/foo.properties"]),
-      })
-      .mockReturnValueOnce({
-        get: jest.fn().mockReturnValue(["src/**/foo.properties"]),
-      });
+    mockWorkspace.getConfiguration.mockReturnValue({
+      get: () => ["src/**/foo.properties"],
+    });
     findFiles.mockResolvedValueOnce([]);
     await activate(context);
     const handler = registerCommand.mock.calls[0][1];
     await handler("KEY_ABC");
     assert.deepStrictEqual(
       showWarningMessage.mock.calls[0][0],
-      "No properties files found matching propertyFileGlobs."
+      "No properties files found matching propertyFileGlobs.",
     );
   });
 
   it("プロパティファイル追加: 選択キャンセルで情報", async () => {
-    mockWorkspace.getConfiguration
-      .mockReturnValueOnce({
-        get: jest.fn().mockReturnValue(["src/foo.properties"]),
-      })
-      .mockReturnValueOnce({
-        get: jest.fn().mockReturnValue(["src/foo.properties"]),
-      });
+    mockWorkspace.getConfiguration.mockReturnValue({
+      get: () => ["src/foo.properties"],
+    });
     findFiles.mockResolvedValueOnce([{ fsPath: "/hoge/foo.properties" }]);
     showQuickPick.mockResolvedValueOnce(undefined);
     await activate(context);
     const handler = registerCommand.mock.calls[0][1];
     await handler("CANCEL_KEY");
-    // 1回目はactivate時の情報メッセージ、2回目が本命
     assert.deepStrictEqual(
-      showInformationMessage.mock.calls[1][0],
-      "Key addition canceled."
+      showInformationMessage.mock.calls[0][0],
+      "Key addition canceled.",
     );
   });
 
   it("プロパティファイル追加: 正常系でkey追加", async () => {
-    mockWorkspace.getConfiguration
-      .mockReturnValueOnce({
-        get: jest.fn().mockReturnValue(["src/bar.yaml"]),
-      })
-      .mockReturnValueOnce({
-        get: jest.fn().mockReturnValue(["src/bar.yaml"]),
-      });
+    mockWorkspace.getConfiguration.mockReturnValue({
+      get: () => ["src/bar.yaml"],
+    });
     findFiles.mockResolvedValueOnce([{ fsPath: "/dir/bar.yaml" }]);
     showQuickPick.mockResolvedValueOnce({
       label: "bar.yaml",
@@ -244,9 +233,40 @@ describe("activate", () => {
     await handler("NEWKEY");
     assert.strictEqual(
       (utils.addPropertyKey as jest.Mock).mock.calls.length > 0,
-      true
+      true,
     );
-    expect(utils.addPropertyKey).toHaveBeenCalledWith("NEWKEY", "/dir/bar.yaml");
+    expect(utils.addPropertyKey).toHaveBeenCalledWith(
+      "NEWKEY",
+      "/dir/bar.yaml",
+    );
+  });
+
+  it("未設定で Java を開いても未定義キーや引数の警告を出さない", async () => {
+    mockWorkspace.getConfiguration.mockReturnValue({ get: () => [] });
+    await activate(context);
+    jest.useFakeTimers();
+    try {
+      mockWorkspace.onDidOpenTextDocument.mock.calls[0][0]({
+        languageId: "java",
+        uri: { fsPath: "/src/User.java" },
+        getText: () => "class User {}",
+      });
+      await jest.advanceTimersByTimeAsync(500);
+      expect(PropertyValidator.validateProperties).not.toHaveBeenCalled();
+      expect(diagnostic.validatePlaceholders).not.toHaveBeenCalled();
+    } finally {
+      jest.useRealTimers();
+    }
+  });
+
+  it("一括検証では除外対象の Java ファイルを開かない", async () => {
+    await activate(context);
+    findFiles.mockResolvedValueOnce([{ fsPath: "/target/Gen.java" }]);
+    (utils.isExcludedFile as jest.Mock).mockReturnValue(true);
+    await registerCommand.mock.calls.find(([name]) =>
+      name.endsWith(".validateAll"),
+    )[1]();
+    expect(openTextDocument).not.toHaveBeenCalled();
   });
 
   it("バリデーション: Java以外や除外パスは実行されない", async () => {
@@ -257,11 +277,11 @@ describe("activate", () => {
     cb(doc);
     assert.strictEqual(
       (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
-      0
+      0,
     );
     assert.strictEqual(
       (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
-      0
+      0,
     );
   });
 
@@ -286,26 +306,24 @@ describe("activate", () => {
     // まだタイマー前なのでバリデータは呼ばれていない
     assert.strictEqual(
       (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
-      0
+      0,
     );
     assert.strictEqual(
       (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
-      0
+      0,
     );
 
     // 4) 500ms 経過させてコールバックを即時実行
-    jest.advanceTimersByTime(500);
-    // Promise キューを解放して async 内も回す
-    await Promise.resolve();
+    await jest.advanceTimersByTimeAsync(500);
 
     // 5) scheduleAll 経由でバリデータが呼ばれているはず
     assert.strictEqual(
       (PropertyValidator.validateProperties as jest.Mock).mock.calls.length > 0,
-      true
+      true,
     );
     assert.strictEqual(
       (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length > 0,
-      true
+      true,
     );
 
     // 後片付け
@@ -321,22 +339,23 @@ describe("activate", () => {
     jest.useFakeTimers();
 
     const cb = mockWorkspace.onDidOpenTextDocument.mock.calls[0][0];
-    const doc = { languageId: "java", uri: { fsPath: "foo" } };
+    const doc = {
+      languageId: "java",
+      uri: { fsPath: "/src/Foo.java" },
+      getText: () => "class Foo {}",
+    };
     cb(doc);
 
     // 500ms進めて、全setTimeoutコールバックを即座に実行
-    jest.advanceTimersByTime(501);
-
-    // タイマーのキューが片付くまで待つ
-    await Promise.resolve();
+    await jest.advanceTimersByTimeAsync(501);
 
     assert.strictEqual(
       (PropertyValidator.validateProperties as jest.Mock).mock.calls.length > 0,
-      true
+      true,
     );
     assert.strictEqual(
       (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length > 0,
-      true
+      true,
     );
 
     // テスト終了後にタイマーをリセット
@@ -365,16 +384,15 @@ describe("activate", () => {
         getText: jest.fn().mockReturnValue(""),
       } as any;
       changeCb({ document: doc });
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.ok(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length >
           0,
-        "validateProperties が呼ばれる"
+        "validateProperties が呼ばれる",
       );
       assert.ok(
         (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length > 0,
-        "validatePlaceholders が呼ばれる"
+        "validatePlaceholders が呼ばれる",
       );
     });
 
@@ -384,15 +402,14 @@ describe("activate", () => {
       const changeCb = mockWorkspace.onDidChangeTextDocument.mock.calls[0][0];
       const doc = { languageId: "xml", uri: { fsPath: "foo" } } as any;
       changeCb({ document: doc });
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.strictEqual(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
-        0
+        0,
       );
       assert.strictEqual(
         (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
-        0
+        0,
       );
     });
 
@@ -405,16 +422,15 @@ describe("activate", () => {
         getText: jest.fn().mockReturnValue(""),
       } as any;
       saveCb(doc);
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.ok(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length >
           0,
-        "validateProperties が呼ばれる"
+        "validateProperties が呼ばれる",
       );
       assert.ok(
         (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length > 0,
-        "validatePlaceholders が呼ばれる"
+        "validatePlaceholders が呼ばれる",
       );
     });
 
@@ -424,15 +440,14 @@ describe("activate", () => {
       const saveCb = mockWorkspace.onDidSaveTextDocument.mock.calls[0][0];
       const doc = { languageId: "xml", uri: { fsPath: "foo" } } as any;
       saveCb(doc);
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.strictEqual(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
-        0
+        0,
       );
       assert.strictEqual(
         (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
-        0
+        0,
       );
     });
 
@@ -445,16 +460,15 @@ describe("activate", () => {
         getText: jest.fn().mockReturnValue(""),
       } as any;
       activeCb({ document: doc });
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.ok(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length >
           0,
-        "validateProperties が呼ばれる"
+        "validateProperties が呼ばれる",
       );
       assert.ok(
         (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length > 0,
-        "validatePlaceholders が呼ばれる"
+        "validatePlaceholders が呼ばれる",
       );
     });
 
@@ -462,20 +476,26 @@ describe("activate", () => {
       await activate(context);
       const activeCb = mockWindow.onDidChangeActiveTextEditor.mock.calls[0][0];
       activeCb(undefined);
-      jest.advanceTimersByTime(500);
-      await Promise.resolve();
+      await jest.advanceTimersByTimeAsync(500);
       assert.strictEqual(
         (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
-        0
+        0,
       );
       assert.strictEqual(
         (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
-        0
+        0,
       );
     });
   });
 
   it("全Javaファイル検証コマンド: validateAll が全ファイルを走査してバリデータが呼ばれる", async () => {
+    const globs = ["i18n/*.properties"];
+    mockWorkspace.getConfiguration.mockImplementation((section: string) => ({
+      get: (key: string, defaultValue: string[]) =>
+        section === "java-message-key-navigator" && key === "propertyFileGlobs"
+          ? globs
+          : defaultValue,
+    }));
     (utils.isExcludedFile as jest.Mock).mockReturnValue(false);
     findFiles.mockResolvedValueOnce([
       { fsPath: "/project/src/Foo.java" },
@@ -492,49 +512,43 @@ describe("activate", () => {
       languageId: "java",
       getText: () => "class Bar {}",
     };
-    openTextDocument.mockImplementation((uri: any) => {
-      const fsPath = uri?.fsPath ?? uri;
-      if (fsPath === "/project/src/Foo.java") {return Promise.resolve(fakeDoc1);}
-      if (fsPath === "/project/src/Bar.java") {return Promise.resolve(fakeDoc2);}
-      return Promise.resolve({ uri: { fsPath }, languageId: "unknown" });
-    });
-
     await activate(context);
 
     const validateAllHandler = registerCommand.mock.calls.find(
-      (c: any) => c[0] === "java-message-key-navigator.validateAll"
+      (c: any) => c[0] === "java-message-key-navigator.validateAll",
     )[1];
 
-    (utils.isExcludedFile as jest.Mock).mockReset().mockReturnValue(false);
-    (PropertyValidator.validateProperties as jest.Mock).mockReset().mockResolvedValue(undefined);
-    (diagnostic.validatePlaceholders as jest.Mock).mockReset().mockResolvedValue(undefined);
-    openTextDocument.mockReset().mockImplementation((uri: any) => {
+    openTextDocument.mockImplementation((uri: any) => {
       const fsPath = uri?.fsPath ?? uri;
-      if (fsPath === "/project/src/Foo.java") {return Promise.resolve(fakeDoc1);}
-      if (fsPath === "/project/src/Bar.java") {return Promise.resolve(fakeDoc2);}
+      if (fsPath === "/project/src/Foo.java") {
+        return Promise.resolve(fakeDoc1);
+      }
+      if (fsPath === "/project/src/Bar.java") {
+        return Promise.resolve(fakeDoc2);
+      }
       return Promise.resolve({ uri: { fsPath }, languageId: "unknown" });
     });
-    findFiles.mockReset().mockResolvedValueOnce([
-      { fsPath: "/project/src/Foo.java" },
-      { fsPath: "/project/src/Bar.java" },
-    ]);
 
     await validateAllHandler();
 
+    expect(utils.loadPropertyDefinitions).toHaveBeenCalledWith(
+      globs,
+      createDiagnosticCollection.mock.results[2].value,
+    );
     assert.strictEqual(openTextDocument.mock.calls.length, 2);
     assert.strictEqual(
       (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
-      2
+      2,
     );
     assert.strictEqual(
       (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
-      2
+      2,
     );
     assert.ok(
       showInformationMessage.mock.calls.some(([msg]) =>
-        msg.includes("Validation completed")
+        msg.includes("Validation completed"),
       ),
-      "Validation completion message should be shown"
+      "Validation completion message should be shown",
     );
   });
 
@@ -547,22 +561,26 @@ describe("activate", () => {
       .mockReturnValueOnce(true)
       .mockReturnValueOnce(false);
 
-    const fakeDoc = { uri: { fsPath: "/src/Target.java" }, languageId: "java", getText: () => "class Target {}" };
+    const fakeDoc = {
+      uri: { fsPath: "/src/Target.java" },
+      languageId: "java",
+      getText: () => "class Target {}",
+    };
     openTextDocument.mockResolvedValueOnce(fakeDoc);
 
     await activate(context);
     const validateAllHandler = registerCommand.mock.calls.find(
-      (c) => c[0] === "java-message-key-navigator.validateAll"
+      (c) => c[0] === "java-message-key-navigator.validateAll",
     )[1];
     await validateAllHandler();
 
     assert.strictEqual(
       (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
-      1
+      1,
     );
     assert.strictEqual(
       (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
-      1
+      1,
     );
   });
 
@@ -582,21 +600,21 @@ describe("activate", () => {
 
     await activate(context);
     const validateAllHandler = registerCommand.mock.calls.find(
-      (c) => c[0] === "java-message-key-navigator.validateAll"
+      (c) => c[0] === "java-message-key-navigator.validateAll",
     )[1];
     await validateAllHandler();
 
     assert.strictEqual(openTextDocument.mock.calls.length, 2);
     assert.strictEqual(
       (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
-      1
+      1,
     );
     assert.ok(
       (
         require("../src/outputChannel").outputChannel.appendLine as jest.Mock
       ).mock.calls.some(([msg]: [string]) =>
-        msg.includes("[Error] Failed to validate")
-      )
+        msg.includes("[Error] Failed to validate"),
+      ),
     );
   });
 
@@ -606,9 +624,6 @@ describe("activate", () => {
     const token = {} as any;
 
     beforeEach(async () => {
-      // clearAllMocks は outer beforeEach ですでに呼ばれているので、
-      // 実装のモックだけ確認できればOK
-      // 設定は空配列、loadPropertyDefinitionsは解決、activateで登録
       mockWorkspace.getConfiguration.mockReturnValue({
         get: jest.fn().mockReturnValue([]),
       });
@@ -659,7 +674,7 @@ describe("activate", () => {
         fakeDoc,
         {} as any,
         {} as any,
-        token
+        token,
       );
       assert.deepStrictEqual(result, []);
     });
@@ -675,7 +690,7 @@ describe("activate", () => {
         fakeDoc,
         {} as any,
         {} as any,
-        token
+        token,
       );
       assert.deepStrictEqual(result, ["ACTION"]);
       assert.ok(baseMock.provideCodeActions.mock.calls.length > 0);
@@ -688,7 +703,7 @@ describe("activate", () => {
         fakeDoc,
         pos,
         token,
-        {} as any
+        {} as any,
       );
       assert.strictEqual(result, undefined);
     });
@@ -704,45 +719,26 @@ describe("activate", () => {
         fakeDoc,
         pos,
         token,
-        {} as any
+        {} as any,
       );
       assert.strictEqual(result, "COMP");
       assert.ok(baseMock.provideCompletionItems.mock.calls.length > 0);
     });
+  });
 
-    it("全Javaファイル検証コマンド: propertyFileGlobs が undefined の場合もデフォルト配列が使われる", async () => {
-      (utils.isExcludedFile as jest.Mock).mockReturnValue(false);
-
-      // 1ファイルのみ用意
-      findFiles.mockResolvedValueOnce([{ fsPath: "/src/Foo.java" }]);
-      const fakeDoc = { uri: { fsPath: "/src/Foo.java" }, languageId: "java" };
-      openTextDocument.mockResolvedValueOnce(fakeDoc);
-
-      // .get() が undefined を返すようにモック（fallback発動させる）
-      mockWorkspace.getConfiguration.mockReturnValue({
-        get: jest.fn().mockReturnValue(undefined),
-      });
-
-      await activate(context);
-
-      const validateAllHandler = registerCommand.mock.calls.find(
-        (c) => c[0] === "java-message-key-navigator.validateAll"
-      )[1];
-
-      await validateAllHandler();
-
-      // 呼び出しを確認
-      expect(mockWorkspace.getConfiguration).toHaveBeenCalledWith(
-        "java-message-key-navigator"
-      );
-
-      // propertyFileGlobsLatest が [] 扱いになっても正常に validate が動くことを確認
-      expect(
-        (PropertyValidator.validateProperties as jest.Mock).mock.calls.length
-      ).toBe(1);
-      expect(
-        (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length
-      ).toBe(1);
+  it("全Javaファイル検証コマンド: 未設定なら全件検索も診断も行わない", async () => {
+    mockWorkspace.getConfiguration.mockReturnValue({
+      get: (_key: string, defaultValue: string[]) => defaultValue,
     });
+
+    await activate(context);
+    const validateAllHandler = registerCommand.mock.calls.find(([name]) =>
+      name.endsWith(".validateAll"),
+    )[1];
+    await validateAllHandler();
+
+    expect(findFiles).not.toHaveBeenCalled();
+    expect(PropertyValidator.validateProperties).not.toHaveBeenCalled();
+    expect(diagnostic.validatePlaceholders).not.toHaveBeenCalled();
   });
 });
