@@ -1,3 +1,4 @@
+import { projectFlow } from "../src/projectFlow";
 import { strict as assert } from "assert";
 import type { CompletionItem, Position, TextDocument } from "vscode";
 import { MessageKeyCompletionProvider } from "../src/CompletionProvider";
@@ -196,4 +197,38 @@ describe("MessageKeyCompletionProvider inference mode", () => {
     const result = await provider.provideCompletionItems(doc, pos);
     assert.strictEqual(result, undefined);
   });
+
+  it.each([
+    '@Trace(code="|") class A {}',
+    '@Trace(code="|',
+    'class A { void run(Helper h){ h.log(1,"|',
+    'class A { void run(Helper h){ h.log(1,"|"); } }',
+  ])(
+    "使用例がなくてもメッセージ取得に渡す箇所で引用符の直後から補完する（%s）",
+    async (source) => {
+      projectFlow.update(
+        "Helper.java",
+        "class Helper { void log(int level, String k){messageSource.getMessage(k,null,null);} void trace(Trace a){ log(1,a.code()); } }",
+      );
+      try {
+        await projectFlow.resolve(async () => []);
+        const text = source.replace("|", "");
+        const document = {
+          getText: () => text,
+          lineAt: () => ({ text }),
+          offsetAt: (p: Position) => p.character,
+        } as unknown as TextDocument;
+        const result = await provider.provideCompletionItems(document, {
+          line: 0,
+          character: source.indexOf("|"),
+        } as Position);
+        expect(result?.map((item) => item.insertText)).toEqual([
+          "MSG_START",
+          "MSG_END",
+        ]);
+      } finally {
+        projectFlow.reset();
+      }
+    },
+  );
 });

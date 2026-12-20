@@ -1,3 +1,6 @@
+import { LibraryIndex } from "../src/javaLibraries";
+import { zipSync } from "fflate";
+import { projectFlow } from "../src/projectFlow";
 /**
  * test/PropertyValidator.test.ts
  */
@@ -334,5 +337,362 @@ describe("Java ソースからのメッセージ診断", () => {
     ],
   ])("%sに診断を出さない", async (_, snippet) => {
     expect(await diagnose(snippet)).toEqual([]);
+  });
+
+  describe("メッセージ取得処理からの引数・属性の追跡", () => {
+    beforeEach(() => {
+      projectFlow.reset();
+      projectFlow.setDefinitions(
+        new Map([
+          [
+            "messages.properties",
+            new Map(utils.getAllPropertyKeys().map((k) => [k, true])),
+          ],
+        ]),
+      );
+    });
+    afterEach(() => projectFlow.reset());
+
+    const usage =
+      'package app; import audit.LogStartEnd; @LogStartEnd(start="START999",end="END999",exception="EXC999",note="not a message") class App {}';
+    const aspect = `package audit;
+      class Logger {
+        MessageSource source;
+        void log(String id) { this.source.getMessage(id, null, null); }
+        void log(int level, String key) { String local = key; log(local); }
+      }
+      class Aspect {
+        private Logger logger;
+        void advice(java.lang.reflect.Method method) throws Exception {
+          LogStartEnd a = method.getAnnotation(LogStartEnd.class);
+          logger.log(a.start());
+          final String code = a.end();
+          logger.log(1, (code));
+          java.lang.reflect.Method accessor = LogStartEnd.class.getMethod("exception");
+          logger.log((String) accessor.invoke(a));
+        }
+      }`;
+
+    it("初回でも未定義の3属性を検出し、通常の属性と同名の別パッケージは除外する", async () => {
+      projectFlow.update("App.java", usage);
+      projectFlow.update("Aspect.java", aspect);
+      expect(await projectFlow.resolve(async () => [])).toEqual(["App.java"]);
+      const errors = await diagnose(usage);
+      expect(errors.map((e) => e.message)).toEqual(
+        ["START999", "END999", "EXC999"].map((k) => expect.stringContaining(k)),
+      );
+      expect(
+        await diagnose(usage.replace("audit.LogStartEnd", "other.LogStartEnd")),
+      ).toEqual([]);
+      projectFlow.update("Aspect.java");
+      expect(await projectFlow.resolve(async () => [])).toEqual(["App.java"]);
+      expect(await diagnose(usage)).toEqual([]);
+    });
+
+    it("引数の順番と型を区別し、同名メソッドや既定文言を診断しない", async () => {
+      const wrapper =
+        "package audit; class Logger { void log(String text, String code) { messageSource.getMessage(code, null, text, locale); } }";
+      projectFlow.update("Logger.java", wrapper);
+      await projectFlow.resolve(async () => []);
+      const source =
+        'package audit; class App { void f(Logger logger, Another other) { logger.log("fallback", "MISSING"); other.log("fallback", "MISSING"); logger.log("default", "greeting"); logger.log("ONE"); } }';
+      const errors = await diagnose(source);
+      expect(errors).toMatchObject([
+        {
+          code: "undefinedMessageKey",
+          message: expect.stringContaining("MISSING"),
+          range: { start: { character: source.indexOf("MISSING") } },
+        },
+        { message: expect.stringContaining("Placeholder count (1)") },
+      ]);
+    });
+
+    it("別ファイルの定義済みキーで連番と共通の接頭辞を判定し、用例変更後に再判定する", async () => {
+      const examples =
+        'class A { void f(Audit audit, Labels labels){audit.write("AUDIT001"); labels.get("order.created"); labels.get("order.cancelled");} }';
+      const other =
+        'class B { void f(Audit log, Labels labels){log.write("AUDIT999"); labels.get("order.missing");} }';
+      projectFlow.update("A.java", examples);
+      projectFlow.update("B.java", other);
+      expect(await projectFlow.resolve(async () => [])).toEqual(["B.java"]);
+      expect((await diagnose(other)).map((d) => d.message)).toEqual([
+        expect.stringContaining("AUDIT999"),
+        expect.stringContaining("order.missing"),
+      ]);
+      projectFlow.update(
+        "A.java",
+        examples
+          .replace("order.cancelled", "order.created")
+          .replace("AUDIT001", "other"),
+      );
+      await projectFlow.resolve(async () => []);
+      expect(await diagnose(other)).toEqual([]);
+      projectFlow.update("A.java", "class A {}");
+      expect(await projectFlow.resolve(async () => [])).toEqual([]);
+      expect(await projectFlow.resolve(async () => [])).toEqual([]);
+    });
+
+    it("実行時に決まる属性名、通常のテキスト、循環呼び出しに警告しない", async () => {
+      projectFlow.update(
+        "Dynamic.java",
+        `class Dynamic {
+        void show(String name, Log a){
+          messageSource.getMessage((String) Log.class.getMethod(name).invoke(a), null, null);
+          messageSource.getMessage(format(a.end()),null,null);
+          messageSource.getMessage(getCode(),null,null);
+          messageSource.getMessage("error." + name,null,null);
+          first(name);
+        }
+        void first(String v){second(v);}
+        void second(String v){first(v);}
+      }`,
+      );
+      await projectFlow.resolve(async () => []);
+      expect(
+        await diagnose(
+          '@Log(start="UNKNOWN", end="UNKNOWN") class Test{void run(Dynamic d){d.first("hello");}}',
+        ),
+      ).toEqual([]);
+    });
+  });
+
+  describe("外部ライブラリのメッセージ呼び出し", () => {
+    let dir: string;
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), "jmk-libs-"));
+    });
+    afterEach(() => {
+      projectFlow.reset();
+      fs.rmSync(dir, { recursive: true, force: true });
+    });
+    // javac -g:none でコンパイルした demo.Audit。テスト実行時の JDK は不要。
+    // write(code) → relay(100,code) → messages.getMessage(k,null,null)
+    // process(log) → write(log.start())、display(code) → label(messages,0L,code)
+    // text(id) は null 判定と文字列連結だけを行う。
+    const auditClass = Buffer.from(
+      `
+yv66vgAAAEEAQwoAAgADBwAEDAAFAAYBABBqYXZhL2xhbmcvT2JqZWN0AQAGPGluaXQ+AQADKClW
+CgAIAAkHAAoMAAsADAEACmRlbW8vQXVkaXQBAAVyZWxheQEAJyhJTGphdmEvbGFuZy9TdHJpbmc7
+KUxqYXZhL2xhbmcvU3RyaW5nOwkACAAODAAPABABAAhtZXNzYWdlcwEAK0xvcmcvc3ByaW5nZnJh
+bWV3b3JrL2NvbnRleHQvTWVzc2FnZVNvdXJjZTsLABIAEwcAFAwAFQAWAQApb3JnL3NwcmluZ2Zy
+YW1ld29yay9jb250ZXh0L01lc3NhZ2VTb3VyY2UBAApnZXRNZXNzYWdlAQBLKExqYXZhL2xhbmcv
+U3RyaW5nO1tMamF2YS9sYW5nL09iamVjdDtMamF2YS91dGlsL0xvY2FsZTspTGphdmEvbGFuZy9T
+dHJpbmc7CwAYABkHABoMABsAHAEAEGRlbW8vTG9nU3RhcnRFbmQBAAVzdGFydAEAFCgpTGphdmEv
+bGFuZy9TdHJpbmc7CgAIAB4MAB8AIAEABXdyaXRlAQAmKExqYXZhL2xhbmcvU3RyaW5nOylMamF2
+YS9sYW5nL1N0cmluZzsKAAgAIgwAIwAkAQAFbGFiZWwBAFIoTG9yZy9zcHJpbmdmcmFtZXdvcmsv
+Y29udGV4dC9NZXNzYWdlU291cmNlO0pMamF2YS9sYW5nL1N0cmluZzspTGphdmEvbGFuZy9TdHJp
+bmc7CQAIACYMACcAEAEABmdsb2JhbAgAKQEABG5vbmUSAAAAKwwALAAgAQAXbWFrZUNvbmNhdFdp
+dGhDb25zdGFudHMBAARDb2RlAQAHcHJvY2VzcwEAFShMZGVtby9Mb2dTdGFydEVuZDspVgEAB2Rp
+c3BsYXkBAAVwbGFpbgEABHRleHQBAA1TdGFja01hcFRhYmxlAQAQQm9vdHN0cmFwTWV0aG9kcwgA
+NgEABlVzZXIgAQ8GADgKADkAOgcAOwwALAA8AQAkamF2YS9sYW5nL2ludm9rZS9TdHJpbmdDb25j
+YXRGYWN0b3J5AQCYKExqYXZhL2xhbmcvaW52b2tlL01ldGhvZEhhbmRsZXMkTG9va3VwO0xqYXZh
+L2xhbmcvU3RyaW5nO0xqYXZhL2xhbmcvaW52b2tlL01ldGhvZFR5cGU7TGphdmEvbGFuZy9TdHJp
+bmc7W0xqYXZhL2xhbmcvT2JqZWN0OylMamF2YS9sYW5nL2ludm9rZS9DYWxsU2l0ZTsBAAxJbm5l
+ckNsYXNzZXMHAD8BACVqYXZhL2xhbmcvaW52b2tlL01ldGhvZEhhbmRsZXMkTG9va3VwBwBBAQAe
+amF2YS9sYW5nL2ludm9rZS9NZXRob2RIYW5kbGVzAQAGTG9va3VwACEACAACAAAAAgAAAA8AEAAA
+AAkAJwAQAAAACAABAAUABgABAC0AAAARAAEAAQAAAAUqtwABsQAAAAAAAQAfACAAAQAtAAAAFAAD
+AAIAAAAIKhBkK7YAB7AAAAAAAAEACwAMAAEALQAAABsABAAEAAAADyxOKrQADS0BAbkAEQQAsAAA
+AAAAAQAuAC8AAQAtAAAAGAACAAIAAAAMKiu5ABcBALYAHVexAAAAAAAJACMAJAABAC0AAAAWAAQA
+BAAAAAoqLQEBuQARBACwAAAAAAABADAAIAABAC0AAAAWAAQAAgAAAAoqtAANCSu4ACGwAAAAAAAB
+ADEAIAABAC0AAAAYAAQAAgAAAAyyACUrAQG5ABEEALAAAAAAAAEAMgAgAAEALQAAACMAAQACAAAA
+DivHAAYSKLArugAqAACwAAAAAQAzAAAAAwABBwACADQAAAAIAAEANwABADUAPQAAAAoAAQA+AEAA
+QgAZ
+`,
+      "base64",
+    );
+
+    it("実際の class から中継、ローカル変数、静的メソッドと属性を追跡する", async () => {
+      const jar = path.join(dir, "audit.jar");
+      fs.writeFileSync(
+        jar,
+        zipSync({
+          "demo/Audit.class": auditClass,
+          "demo/Unused.class": new Uint8Array([0]),
+        }),
+      );
+      const libraries = new LibraryIndex();
+      const use =
+        'import demo.Audit; import demo.LogStartEnd; @LogStartEnd(start="START_X") class Use { void run(Audit a){a.write("NEW"); a.display("UNKNOWN"); a.plain("GLOBAL"); a.text("plain");} }';
+      projectFlow.update("Use.java", use);
+      await projectFlow.resolve((types) => libraries.read([jar], types));
+      expect((await diagnose(use)).map((d) => d.message)).toEqual(
+        ["NEW", "UNKNOWN", "GLOBAL", "START_X"].map((k) =>
+          expect.stringContaining(k),
+        ),
+      );
+      const again = await libraries.read(
+        [jar],
+        new Set(["demo.Audit", "demo.LogStartEnd"]),
+      );
+      expect(again).toContainEqual([
+        "MessageSource.getMessage",
+        "demo.Audit#label/3:2",
+      ]);
+    });
+
+    it("ソース JAR を優先し、更新されたソースの解析結果でキャッシュを置き換える", async () => {
+      const jar = path.join(dir, "audit.jar");
+      const source = path.join(dir, "audit-sources.jar");
+      fs.writeFileSync(jar, zipSync({ "demo/Audit.class": auditClass }));
+      const write = (method: string) =>
+        fs.writeFileSync(
+          source,
+          zipSync({
+            "demo/Audit.java": Buffer.from(
+              `package demo; class Audit { void ${method}(String key){messageSource.getMessage(key,null,null);} }`,
+            ),
+          }),
+        );
+      const libraries = new LibraryIndex();
+      const types = new Set(["demo.Audit"]);
+      write("translate");
+      expect(await libraries.read([jar], types)).toEqual([
+        ["MessageSource.getMessage", "demo.Audit#translate/1:0"],
+      ]);
+      write("changedName");
+      expect(await libraries.read([jar], types)).toEqual([
+        ["MessageSource.getMessage", "demo.Audit#changedName/1:0"],
+      ]);
+    });
+
+    it("破損したライブラリや大きいエントリがあっても別のソースから属性を検出する", async () => {
+      const files = ["bad.jar", "huge.jar", "aspect-sources.jar"].map((name) =>
+        path.join(dir, name),
+      );
+      fs.writeFileSync(files[0], "not a zip file");
+      fs.writeFileSync(files[1], "");
+      fs.truncateSync(files[1], 17 * 1024 * 1024);
+      fs.writeFileSync(
+        files[2],
+        zipSync({
+          "demo/TraceAspect.java": Buffer.from(
+            "package demo; class TraceAspect {void run(Trace t){messageSource.getMessage(t.code(),null,null);} }",
+          ),
+          "demo/Trace.java": new Uint8Array(5 * 1024 * 1024),
+        }),
+      );
+      expect(
+        await new LibraryIndex().read(files, new Set(["demo.Trace"])),
+      ).toEqual([["MessageSource.getMessage", "demo.Trace#code"]]);
+    });
+  });
+
+  describe("独自メソッドの宣言と変数の追跡範囲", () => {
+    afterEach(() => projectFlow.reset());
+
+    it("引数の数が同じオーバーロード、引数の上書き、別のローカル変数を取り違えない", async () => {
+      const source = `class Labels {
+        Labels(String value) { messageSource.getMessage(value,null,null); }
+        void print(String code, int n){messageSource.getMessage(code,null,null);}
+        void print(String note, long n){}
+        void set(String k){ k = "ready"; messageSource.getMessage(k,null,null); }
+        void copy(String input){ String a=input,b="ready"; messageSource.getMessage(b,null,null); }
+        void edit(String input){ String alias=input; alias="ready"; messageSource.getMessage(alias,null,null); }
+        void show(String input){ String alias; alias=input; messageSource.getMessage(alias,null,null); }
+      }`;
+      projectFlow.update("Labels.java", source);
+      await projectFlow.resolve(async () => []);
+      const use =
+        'class Test { void run(Labels l) {l.print("plain",0L);l.set("anything");l.copy("text");l.edit("note");l.show("text");}}';
+      expect(await diagnose(use)).toEqual([]);
+      expect(projectFlow.forSource(use)).toBeUndefined();
+    });
+
+    it("var で取得した注釈の値を可変長メソッドで解決し、取得元不明の対象は推測しない", async () => {
+      const code = `import java.lang.reflect.Method;
+        import java.util.*;
+        import java.util.Locale;
+        class Messages {
+          void send(String key,Object... args){messageSource.getMessage(key,args,null);}
+          void apply(Method method, Object unknown, List<String> list) {
+            var log=method.getDeclaredAnnotation(Log.class);
+            this.send(log.start(),1,2);
+            var dynamic=factory.create();
+            dynamic.send("not a key");
+            unknown.run("plain");
+            list.add("a");
+            Locale.forLanguageTag("en");
+            messageSource.getMessage(unknown.toString(),null,null);
+            messageSource.getMessage("ready",null,null);
+          }
+        }`;
+      projectFlow.update("Messages.java", code);
+      const libraries = jest.fn().mockResolvedValue([]);
+      await projectFlow.resolve(libraries);
+      expect(libraries).not.toHaveBeenCalled();
+      const use =
+        '@Log(start="START_NEW") class Test{void run(){new Messages().send("NEW"); new Messages().send("ANOTHER", 1, 2);}}';
+      expect((await diagnose(use)).map((d) => d.message)).toEqual(
+        ["NEW", "ANOTHER", "START_NEW"].map((k) => expect.stringContaining(k)),
+      );
+    });
+
+    it("複数の引数を別々のキーとして使う場合は両方を検証し、空白の入力途中は警告しない", async () => {
+      projectFlow.update(
+        "Labels.java",
+        `class Labels {
+        void pair(String a,String b){
+          messageSource.getMessage(a, null, null);
+          messageSource.getMessage(b, null, null);
+        }
+      }`,
+      );
+      await projectFlow.resolve(async () => []);
+      expect(
+        (
+          await diagnose('class T{void show(Labels l){l.pair("BAD1","BAD2");}}')
+        ).map((d) => d.message),
+      ).toEqual([
+        expect.stringContaining("BAD1"),
+        expect.stringContaining("BAD2"),
+      ]);
+      expect(
+        await diagnose(
+          'class T{void show(Labels l){l.pair("greeting","ready");l.pair("","ready");}}',
+        ),
+      ).toEqual([]);
+    });
+
+    it("入力途中の空文字を用例にせず、参照していたクラスを除去したら JAR の判定を取り消す", async () => {
+      const use =
+        'import demo.External; class Use { void run(External api){api.message("");} }';
+      const lookup = jest
+        .fn()
+        .mockResolvedValue([
+          ["MessageSource.getMessage", "demo.External#message/1:0"],
+        ]);
+      projectFlow.update("Use.java", use);
+      await projectFlow.resolve(lookup);
+      expect(projectFlow.forSource(use)?.starts.size).toBe(1);
+      projectFlow.update("Use.java", use + " // comments");
+      await projectFlow.resolve(lookup);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      projectFlow.update(
+        "Use.java",
+        'class Use{ void run(){System.out.println("text");}}',
+      );
+      await projectFlow.resolve(lookup);
+      expect(projectFlow.forSource(use)).toBeUndefined();
+    });
+  });
+
+  it("次のメソッド名を入力する途中も宣言済みラッパーの警告を維持する", async () => {
+    const text =
+      "class Service {void run(String code){String k=code;messageSource.getMessage(k,null,null);}void ";
+    try {
+      projectFlow.update("Service.java", text);
+      await projectFlow.resolve(async () => []);
+      const issues = await diagnose(
+        'class App{void execute(Service s){s.run("FIRST");}}',
+      );
+      expect(issues).toMatchObject([
+        {
+          code: "undefinedMessageKey",
+          message: expect.stringContaining("FIRST"),
+        },
+      ]);
+    } finally {
+      projectFlow.reset();
+    }
   });
 });

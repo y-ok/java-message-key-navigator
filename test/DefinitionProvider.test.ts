@@ -1,3 +1,4 @@
+import { projectFlow } from "../src/projectFlow";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -149,4 +150,22 @@ describe("PropertiesDefinitionProvider", () => {
       expect(lookup).not.toHaveBeenCalled();
     },
   );
+
+  it("ラッパーの第2引数だけをメッセージキーとして定義へ移動する", async () => {
+    projectFlow.update(
+      "Log.java",
+      "class Log { void show(String text,String key){messageSource.getMessage(key,null,text,locale);} }",
+    );
+    try {
+      await projectFlow.resolve(async () => []);
+      const source =
+        'class App { void run(Log log){log.show("MSG_KEY","MSG_KEY");} }';
+      expect(await definition(source, source.indexOf("MSG_KEY"))).toBeNull();
+      expect(
+        await definition(source, source.lastIndexOf("MSG_KEY")),
+      ).toMatchObject({ uri: { fsPath: file }, range: { start: { line: 1 } } });
+    } finally {
+      projectFlow.reset();
+    }
+  });
 });

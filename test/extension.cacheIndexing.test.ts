@@ -1,3 +1,4 @@
+import { projectFlow } from "../src/projectFlow";
 import { strict as assert } from "assert";
 import * as fs from "fs";
 import * as os from "os";
@@ -220,6 +221,7 @@ jest.mock("../src/PropertiesQuickFixProvider", () => {
 
 import * as PropertyValidator from "../src/PropertyValidator";
 import * as diagnostic from "../src/diagnostic";
+import { libraryPaths } from "../src/javaLibraries";
 import { activate } from "../src/extension";
 import * as utils from "../src/utils";
 
@@ -2796,5 +2798,101 @@ describe("activate cache/index behavior (additional cases)", () => {
       hasNewWatcher,
       `propertyFileGlobs 変更後に新 glob の watcher が作成されていない。新規パターン: ${JSON.stringify(newPatterns)}`,
     );
+  });
+
+  it("呼び出し元を先に検証してもハンドラを反映し、削除・再作成時も関係するファイルだけ更新する", async () => {
+    const caller = "/src/App.java",
+      handler = "/src/Aspect.java",
+      other = "/src/Unrelated.java";
+    const source = 'import demo.Trace; @Trace(code="UNKNOWN") class App {}';
+    const body =
+      "package demo; class Aspect {void trace(Trace a){messageSource.getMessage(a.code(),null,null);}}";
+    const docs = new Map([
+      [caller, source],
+      [handler, body],
+      [other, "class Unrelated {}"],
+    ]);
+    const sourceFiles = [...docs.keys()].map((fsPath) => ({ fsPath }));
+    findFiles.mockImplementation(async (pattern: string) =>
+      pattern === JAVA_INCLUDE_PATTERN ? sourceFiles : [],
+    );
+    openTextDocument.mockImplementation(async ({ fsPath }) =>
+      makeJavaDoc(fsPath, () => docs.get(fsPath)!),
+    );
+    await activate(context);
+    await getCommandHandler("java-message-key-navigator.validateAll")();
+    const hasKey = () =>
+      projectFlow.forSource(source)?.starts.has(source.indexOf("UNKNOWN")) ??
+      false;
+    expect(hasKey()).toBe(true);
+    expect(openTextDocument).toHaveBeenCalledTimes(3);
+    expect(
+      findFiles.mock.calls.filter(([glob]) => glob === "**/*.jar"),
+    ).toHaveLength(1);
+    openTextDocument.mockClear();
+    watcherDeleteCb!({ fsPath: handler });
+    await flushMicrotasks(40);
+    expect(hasKey()).toBe(false);
+    expect(openTextDocument.mock.calls.map(([uri]) => uri.fsPath)).toEqual([
+      caller,
+    ]);
+    watcherCreateCb!({ fsPath: handler });
+    await flushMicrotasks(40);
+    expect(hasKey()).toBe(true);
+    docs.set(handler, "class Aspect {}");
+    watcherChangeCb!({ fsPath: handler });
+    await flushMicrotasks(40);
+    expect(hasKey()).toBe(false);
+    expect(
+      openTextDocument.mock.calls.some(([uri]) => uri.fsPath === other),
+    ).toBe(false);
+    onSaveDocCb!({
+      languageId: "properties",
+      uri: { fsPath: "/src/messages.properties" },
+    });
+    await flushMicrotasks(60);
+    expect(hasKey()).toBe(false);
+  });
+
+  it("変更ファイル自身がメッセージ取得処理を追加した場合に二重検証しない", async () => {
+    const file = "/src/App.java";
+    const text =
+      'import demo.Trace; @Trace(code="FIRST") class App { void run(Trace a){messageSource.getMessage(a.code(),null,null);} }';
+    openTextDocument.mockResolvedValue(makeJavaDoc(file, () => text));
+    findFiles.mockResolvedValue([]);
+    await activate(context);
+    watcherChangeCb!({ fsPath: file });
+    await flushMicrotasks(40);
+    expect(projectFlow.forSource(text)?.starts.has(text.indexOf("FIRST"))).toBe(
+      true,
+    );
+    expect(PropertyValidator.validateProperties).toHaveBeenCalledTimes(1);
+  });
+
+  it("起動済みの Java 拡張から依存 JAR を取得し、取得に失敗してもローカル JAR を利用できる", async () => {
+    const api = jest.requireMock("vscode");
+    api.extensions = { getExtension: () => ({ isActive: true }) };
+    try {
+      findFiles.mockResolvedValue([{ fsPath: "/project/lib/local.jar" }]);
+      executeCommand.mockResolvedValueOnce({
+        classpaths: [
+          "/workspace/bin",
+          "/repo/demo.jar",
+          "/project/lib/local.jar",
+        ],
+      });
+      const uri = api.Uri.file("/project/Use.java");
+      expect(await libraryPaths(uri)).toEqual([
+        "/project/lib/local.jar",
+        "/repo/demo.jar",
+      ]);
+      executeCommand.mockRejectedValueOnce(new Error("Java server starting"));
+      expect(await libraryPaths(uri)).toEqual(["/project/lib/local.jar"]);
+      findFiles.mockRejectedValueOnce(new Error("search unavailable"));
+      executeCommand.mockResolvedValueOnce({ classpaths: ["/repo/demo.jar"] });
+      expect(await libraryPaths(uri)).toEqual(["/repo/demo.jar"]);
+    } finally {
+      delete api.extensions;
+    }
   });
 });

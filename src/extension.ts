@@ -10,6 +10,8 @@ import {
   isPropertiesFile,
   registerMessageFiles,
 } from "./messageFiles";
+import { LibraryIndex, libraryPaths } from "./javaLibraries";
+import { projectFlow } from "./projectFlow";
 import { initializeOutputChannel, outputChannel } from "./outputChannel";
 import { UnusedMessageKeys } from "./unusedMessageKeys";
 import { affectsUnusedKeys, manageIgnoredKeys } from "./unusedKeySettings";
@@ -191,6 +193,10 @@ export async function activate(
   const unused = new UnusedMessageKeys();
   context.subscriptions.push(unused.diagnostics);
   unused.setDefinitions(definitions);
+  projectFlow.reset();
+  projectFlow.setDefinitions(definitions);
+  const libraries = new LibraryIndex();
+  let jars: string[] | undefined;
   outputChannel.appendLine("✅ Java Message Key Navigator is now active");
 
   const javaValidationCache = new Map<string, string>();
@@ -244,9 +250,12 @@ export async function activate(
     const propertyFileGlobs = getPropertyFileGlobs();
     const nextSignature = toGlobSignature(propertyFileGlobs);
     if (propertyCacheDirty || propertyGlobSignature !== nextSignature) {
-      unused.setDefinitions(
-        await loadPropertyDefinitions(propertyFileGlobs, duplicateDiagnostics),
+      const refreshed = await loadPropertyDefinitions(
+        propertyFileGlobs,
+        duplicateDiagnostics,
       );
+      unused.setDefinitions(refreshed);
+      projectFlow.setDefinitions(refreshed);
       propertyGlobSignature = nextSignature;
       propertyCacheDirty = false;
     }
@@ -279,6 +288,10 @@ export async function activate(
 
     if (!propertyFileGlobs.length) {
       return false;
+    }
+    projectFlow.update(cacheKey, text);
+    if (!force && projectFlow.pending) {
+      await refreshFlows(cacheKey);
     }
     if (force || unused.tracksJava(document.uri)) {
       unused.updateJava(cacheKey, text);
@@ -313,6 +326,34 @@ export async function activate(
   };
 
   /**
+   * Updates the shared message targets after a scan or Java edit. Recheck
+   * only their callers, excluding the document already being validated.
+   *
+   * @param current Path currently being validated, if any.
+   * @param opened Java documents already available during a batch scan.
+   */
+  const refreshFlows = async (
+    current?: string,
+    opened?: Map<string, vscode.TextDocument>,
+  ): Promise<void> => {
+    const affected = await projectFlow.resolve(async (types) => {
+      const path = current ?? javaValidationCache.keys().next().value!;
+      jars ??= await libraryPaths(vscode.Uri.file(path));
+      return libraries.read(jars, types);
+    });
+    for (const path of affected) {
+      if (path !== current) {
+        const document = opened?.get(path);
+        if (document) {
+          await validateJavaDocument(document, true);
+        } else {
+          await validateJavaUri(vscode.Uri.file(path), true);
+        }
+      }
+    }
+  };
+
+  /**
    * Rebuilds diagnostics for eligible Java files and returns the counts of
    * checked, skipped, and discovered files.
    */
@@ -326,6 +367,8 @@ export async function activate(
     propDiagnostics.clear();
     phDiagnostics.clear();
     unused.begin();
+    projectFlow.reset();
+    jars = undefined;
 
     const propertyFileGlobs = await refreshProperties();
 
@@ -339,6 +382,7 @@ export async function activate(
     );
 
     const found = new Set<string>();
+    const opened = new Map<string, vscode.TextDocument>();
     let checked = 0;
     let skipped = 0;
 
@@ -351,6 +395,9 @@ export async function activate(
         const document = await vscode.workspace.openTextDocument(file);
         const updated = await validateJavaDocument(document, true);
         if (updated) {
+          if (projectFlow.hasReferences(file.fsPath)) {
+            opened.set(file.fsPath, document);
+          }
           checked++;
         } else {
           skipped++;
@@ -372,6 +419,9 @@ export async function activate(
       clearValidationTimer(staleUri);
     }
 
+    if (projectFlow.pending) {
+      await refreshFlows(undefined, opened);
+    }
     await unused.finish();
     outputChannel.appendLine(
       `✅ Validation completed: ${checked} updated, ${skipped} unchanged (${found.size} Java files).`,
@@ -388,6 +438,9 @@ export async function activate(
       await refreshProperties();
       for (const fsPath of javaValidationCache.keys()) {
         await validateJavaUri(vscode.Uri.file(fsPath), true);
+      }
+      if (projectFlow.pending) {
+        await refreshFlows();
       }
       await unused.finish();
     });
@@ -643,6 +696,9 @@ export async function activate(
       }
       void queueValidation(async () => {
         await validateJavaUri(uri, true);
+        if (projectFlow.pending) {
+          await refreshFlows();
+        }
       });
     }),
     javaWatcher.onDidChange((uri) => {
@@ -658,6 +714,10 @@ export async function activate(
       javaValidationCache.delete(cacheKey);
       clearValidationTimer(uri);
       clearDiagnosticsForUri(uri);
+      projectFlow.update(cacheKey);
+      if (projectFlow.pending) {
+        void queueValidation(() => refreshFlows());
+      }
     }),
   );
 

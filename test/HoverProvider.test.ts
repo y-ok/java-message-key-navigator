@@ -1,3 +1,4 @@
+import { projectFlow } from "../src/projectFlow";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -177,4 +178,22 @@ describe("PropertiesHoverProvider", () => {
       );
     },
   );
+
+  it("ラッパーの第2引数だけをメッセージキーとして表示する", async () => {
+    projectFlow.update(
+      "Log.java",
+      "class Log { void show(String text,String key){messageSource.getMessage(key,null,text,locale);} }",
+    );
+    try {
+      await projectFlow.resolve(async () => []);
+      const source =
+        'class App { void run(Log log){log.show("MSG_KEY","MSG_KEY");} }';
+      expect(hover(source, source.indexOf("MSG_KEY"))).toBeUndefined();
+      expect(hover(source, source.lastIndexOf("MSG_KEY"))).toMatchObject({
+        contents: [{ value: "Hello, World!" }],
+      });
+    } finally {
+      projectFlow.reset();
+    }
+  });
 });

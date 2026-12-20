@@ -13,3 +13,9 @@
 !LICENSE*
 !images/**
 !icon.png
+!node_modules/@xmcl/asm/package.json
+!node_modules/@xmcl/asm/dist/index.js
+!node_modules/@xmcl/asm/LICENSE
+!node_modules/fflate/package.json
+!node_modules/fflate/lib/node.cjs
+!node_modules/fflate/LICENSE

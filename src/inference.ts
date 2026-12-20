@@ -1,3 +1,4 @@
+import { projectFlow } from "./projectFlow";
 import { parseJava, type KeyLiteral } from "./javaAst";
 
 /**
@@ -40,13 +41,24 @@ function supportedTargets(
   definedKeys: Set<string>,
 ): Set<string> {
   const targets = new Set<string>();
+  let hasUnknown = false;
+  for (const { target, key } of entries) {
+    if (key?.value) {
+      targets.add(target);
+      hasUnknown ||= !definedKeys.has(key.value);
+    }
+  }
+  // Only unresolved strings need comparison with other key formats.
+  if (!hasUnknown) {
+    return targets;
+  }
+
   const examples = new Map<string, Set<string>>();
   const unknown = [];
   for (const { target, key, owner } of entries) {
     if (!key?.value) {
       continue;
     }
-    targets.add(target);
     const series = keySeries(key.value);
     const groups = [];
     if (series) {
@@ -97,6 +109,9 @@ export function inferMethodPatterns(
     (call) => !call.spring && !consoleMethod.test(call.target),
   );
   const methods = supportedTargets(ordinary, definedKeys);
+  if (ordinary.length === calls.length) {
+    return [...methods];
+  }
   const ordinaryPaths = new Set(ordinary.map((call) => call.target));
   for (const call of calls) {
     if (call.spring && !ordinaryPaths.has(call.target)) {
@@ -167,7 +182,15 @@ export function matchesInferredCompletionContext(
     return false;
   }
   const closed = lineUntilPosition.slice(0, quote) + '"")';
-  const document = parseJava(context ?? closed);
+  const source = context ?? closed;
+  const document = parseJava(source);
+  if (
+    projectFlow.forSource(source)?.starts.has(quote + 1) ||
+    (source.length === quote + 1 &&
+      projectFlow.forSource(closed)?.starts.has(quote + 1))
+  ) {
+    return true;
+  }
   const input = lineUntilPosition.slice(quote + 1).toLowerCase();
   const matchesPrefix = () => {
     if (!input) {
@@ -276,7 +299,17 @@ export function* messageKeys(
   const targets =
     patterns && new Set(patterns.map((pattern) => pattern.target));
   const { calls, attributes } = parseJava(source);
+  const flow = projectFlow.forSource(source);
   for (const call of calls) {
+    const match = flow?.calls.get(call);
+    if (match) {
+      for (const ref of match) {
+        if (ref.key.value) {
+          yield ref.key;
+        }
+      }
+      continue;
+    }
     const recognized = targets
       ? call.spring || targets.has(call.target)
       : !consoleMethod.test(call.target);
@@ -285,7 +318,10 @@ export function* messageKeys(
     }
   }
   for (const { target, key } of attributes) {
-    if (key.value && (!targets || targets.has(target))) {
+    if (
+      key.value &&
+      (!targets || targets.has(target) || flow?.starts.has(key.start))
+    ) {
       yield key;
     }
   }

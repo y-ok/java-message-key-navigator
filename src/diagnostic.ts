@@ -1,3 +1,4 @@
+import { projectFlow } from "./projectFlow";
 import type { SyntaxNode } from "@lezer/common";
 import * as vscode from "vscode";
 import { inferMethodPatterns } from "./inference";
@@ -25,9 +26,12 @@ export async function validatePlaceholders(
   const methods = new Set(inferMethodPatterns(text, keys));
   const ast = parseJava(text);
 
+  const flow = projectFlow.forSource(text);
   for (const call of ast.calls) {
-    const key = call.key;
-    if (!key?.value || (!call.spring && !methods.has(call.target))) {
+    const matches = flow?.calls.get(call);
+    const match = matches?.[0];
+    const key = match?.key ?? call.key;
+    if (!key?.value || (!match && !call.spring && !methods.has(call.target))) {
       continue;
     }
     if (keys.size && !keys.has(key.value)) {
@@ -57,10 +61,14 @@ export async function validatePlaceholders(
     }
 
     const expected = sorted.length ? sorted[sorted.length - 1] + 1 : 0;
+    // Separate keys in one wrapper do not share a predictable argument list.
+    if (matches && matches.length > 1) {
+      continue;
+    }
     const actual = await countArguments(
       document,
       text,
-      call,
+      match ? { ...call, args: call.args.slice(match.index) } : call,
       ast.arrayReturns,
       expected,
     );

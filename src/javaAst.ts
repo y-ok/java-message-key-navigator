@@ -25,6 +25,10 @@ export interface KeyLiteral {
  */
 export interface JavaCall {
   /**
+   * Invocation node used to resolve the receiver in its lexical scope.
+   */
+  node: SyntaxNode;
+  /**
    * Case-sensitive method path, such as `this.messages.getMessage`.
    */
   target: string;
@@ -47,6 +51,14 @@ export interface JavaCall {
  */
 interface JavaAst {
   /**
+   * Compilation unit containing imports and package declarations.
+   */
+  root: SyntaxNode;
+  /**
+   * Assignments that can invalidate a parameter or local alias.
+   */
+  assignments: SyntaxNode[];
+  /**
    * Invocations with a closing parenthesis, including nested helper calls.
    */
   calls: JavaCall[];
@@ -55,7 +67,12 @@ interface JavaAst {
    * offset of the owning annotation, so siblings can be distinguished from
    * attributes on a different occurrence of the same annotation.
    */
-  attributes: { target: string; key: KeyLiteral; owner: number }[];
+  attributes: {
+    target: string;
+    key: KeyLiteral;
+    owner: number;
+    name: string;
+  }[];
   /**
    * Array lengths indexed by helper name and parameter count, such as
    * `buildArgs/2`.
@@ -89,7 +106,10 @@ export function elements(list: SyntaxNode): SyntaxNode[] {
  * @param source Java source text containing the expression.
  * @param node Argument or annotation value to inspect.
  */
-function literal(source: string, node: SyntaxNode): KeyLiteral | undefined {
+export function literal(
+  source: string,
+  node: SyntaxNode,
+): KeyLiteral | undefined {
   if (node.name !== "StringLiteral" && node.name !== "CharacterLiteral") {
     return undefined;
   }
@@ -121,19 +141,18 @@ function literal(source: string, node: SyntaxNode): KeyLiteral | undefined {
 }
 
 /**
- * Checks the nearest matching declaration for the Spring `MessageSource` type.
- * An explicit `this.` limits the search to fields. If no declaration is found,
- * the receiver name `messageSource` is accepted.
+ * Finds the nearest variable declaration. An explicit this qualifier limits
+ * the search to fields.
  *
- * @param source Java source text containing the call.
- * @param call Method invocation whose enclosing scopes are searched.
- * @param receiver Receiver path without the trailing `.getMessage`.
+ * @param source Java source text containing the reference.
+ * @param call Node whose enclosing scopes are searched.
+ * @param receiver Name of the reference, optionally qualified by this.
  */
-function isMessageSource(
+export function declarationOf(
   source: string,
   call: SyntaxNode,
   receiver: string,
-): boolean {
+): SyntaxNode | undefined {
   const name = receiver.replace(/^this\./, "");
   for (let scope = call.parent; scope; scope = scope.parent) {
     const fields = scope.name === "ClassBody";
@@ -165,18 +184,32 @@ function isMessageSource(
       ) {
         continue;
       }
-      const type =
-        declaration.getChild("TypeName") ??
-        declaration.getChild("ScopedTypeName");
-      return (
-        !!type &&
-        /^(?:org\.springframework\.context\.)?MessageSource$/.test(
-          source.slice(type.from, type.to),
-        )
-      );
+      return declaration;
     }
   }
-  return name === "messageSource";
+}
+
+/**
+ * Checks for a Spring MessageSource, falling back to the conventional name
+ * only when the receiver has no local declaration.
+ *
+ * @param source Source containing the invocation.
+ * @param call Invocation to inspect.
+ * @param receiver Receiver before getMessage.
+ */
+function isMessageSource(source: string, call: SyntaxNode, receiver: string) {
+  const declaration = declarationOf(source, call, receiver);
+  if (!declaration) {
+    return receiver.replace(/^this\./, "") === "messageSource";
+  }
+  const type =
+    declaration.getChild("TypeName") ?? declaration.getChild("ScopedTypeName");
+  return (
+    !!type &&
+    /^(?:org\.springframework\.context\.)?MessageSource$/.test(
+      source.slice(type.from, type.to),
+    )
+  );
 }
 
 /**
@@ -231,7 +264,7 @@ function readCall(source: string, node: SyntaxNode): JavaCall | undefined {
   const spring =
     target.endsWith(".getMessage") &&
     isMessageSource(source, node, target.slice(0, -".getMessage".length));
-  return { target, args, key, spring };
+  return { node, target, args, key, spring };
 }
 
 /**
@@ -248,11 +281,13 @@ function readAnnotation(source: string, node: SyntaxNode, ast: JavaAst): void {
   if (!name || name.type.isError || !list?.getChild(")")) {
     return;
   }
-  const annotation = source.slice(name.from, name.to).split(".").pop();
+  const fullName = source.slice(name.from, name.to);
+  const annotation = fullName.split(".").pop();
   const shorthand = list.getChild("StringLiteral");
   if (shorthand && !list.getChild("⚠")) {
     ast.attributes.push({
       owner: node.from,
+      name: fullName,
       target: annotation + "#value",
       key: literal(source, shorthand)!,
     });
@@ -263,6 +298,7 @@ function readAnnotation(source: string, node: SyntaxNode, ast: JavaAst): void {
     if (attribute && key) {
       ast.attributes.push({
         owner: node.from,
+        name: fullName,
         target: annotation + "#" + source.slice(attribute.from, attribute.to),
         key,
       });
@@ -325,11 +361,20 @@ export function parseJava(source: string): JavaAst {
   if (previous?.source === source) {
     return previous.ast;
   }
-  const ast: JavaAst = { calls: [], attributes: [], arrayReturns: new Map() };
   const tree = parser.parse(source);
+  const ast: JavaAst = {
+    root: tree.topNode,
+    assignments: [],
+    calls: [],
+    attributes: [],
+    arrayReturns: new Map(),
+  };
   tree.iterate({
     enter(ref) {
       switch (ref.name) {
+        case "AssignmentExpression":
+          ast.assignments.push(ref.node.firstChild!);
+          break;
         case "MethodInvocation": {
           const call = readCall(source, ref.node);
           if (call) {
