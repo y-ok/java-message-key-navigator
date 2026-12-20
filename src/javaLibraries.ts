@@ -23,14 +23,16 @@ function classEdges(bytes: Uint8Array): Edge[] {
   const edges: Edge[] = [];
   const visitor = new (class extends ClassVisitor {
     visitMethod(access: number, name: string, signature: string) {
-      const locals = new Map<number, string | undefined>();
+      // Keep an explicit null distinct from a value of unknown provenance.
+      type Value = string | null | undefined;
+      const locals = new Map<number, Value>();
       let local = access & Opcodes.ACC_STATIC ? 0 : 1;
       const types = Type.getArgumentTypes(signature);
       for (const [index, type] of types.entries()) {
         locals.set(local, parameter(owner, name, types.length, index));
         local += type.sort === Type.LONG || type.sort === Type.DOUBLE ? 2 : 1;
       }
-      const stack: (string | undefined)[] = [];
+      const stack: Value[] = [];
       return new (class extends MethodVisitor {
         visitVarInsn(op: number, slot: number) {
           if (op === Opcodes.ASTORE) {
@@ -47,7 +49,7 @@ function classEdges(bytes: Uint8Array): Edge[] {
         }
         visitInsn(op: number) {
           if (op <= Opcodes.DCONST_1) {
-            stack.push(undefined);
+            stack.push(op === Opcodes.ACONST_NULL ? null : undefined);
           } else {
             stack.length = 0;
           }
@@ -68,17 +70,26 @@ function classEdges(bytes: Uint8Array): Edge[] {
         visitMethodInsn(op: number, raw: string, method: string, desc: string) {
           const type = raw.replaceAll("/", ".");
           const count = Type.getArgumentTypes(desc).length;
+          let nullArray = false;
           for (let i = count - 1; i >= 0; i--) {
             const origin = stack.pop();
+            if (i === 1) {
+              nullArray = origin === null;
+            }
             if (origin) {
               const sink =
                 type === "org.springframework.context.MessageSource" &&
                 method === "getMessage" &&
                 i === 0;
-              edges.push([
-                sink ? lookup : parameter(type, method, count, i),
-                origin,
-              ]);
+              if (sink) {
+                edges.push(
+                  nullArray && count >= 3
+                    ? [lookup, origin]
+                    : [lookup, origin, "unknown"],
+                );
+              } else {
+                edges.push([parameter(type, method, count, i), origin]);
+              }
             }
           }
           if (op !== Opcodes.INVOKESTATIC) {

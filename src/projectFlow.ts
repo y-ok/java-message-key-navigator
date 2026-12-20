@@ -1,5 +1,12 @@
 import { isDeepStrictEqual } from "node:util";
-import { javaFacts, lookup, type Edge, type Reference } from "./javaFlow";
+import {
+  javaFacts,
+  lookup,
+  textOutput,
+  type ArgumentCount,
+  type Edge,
+  type Reference,
+} from "./javaFlow";
 import type { JavaCall } from "./javaAst";
 
 type Summary = {
@@ -8,7 +15,17 @@ type Summary = {
   imports: Set<string>;
 };
 
-type Matches = { calls: Map<JavaCall, Reference[]>; starts: Set<number> };
+type Rule =
+  | { count: ArgumentCount; pattern?: never }
+  | { pattern: string; count?: never };
+
+export type PlaceholderUse = number | "unknown" | "unexpanded";
+
+type Matches = {
+  calls: Map<JavaCall, Reference[]>;
+  starts: Set<number>;
+  counts: Map<number, PlaceholderUse>;
+};
 
 /**
  * Groups numbered codes by prefix and width, and dotted names by parent.
@@ -33,32 +50,78 @@ function varargs(slot: string) {
 }
 
 /**
- * Resolves forwarding transitively, including cycles. Only a path to a real
- * lookup can establish a previously unseen argument or annotation attribute.
+ * Substitutes actual arguments for a forwarded array or varargs parameter.
+ * A single vararg can itself be an array. Multiple arguments are scalars.
+ *
+ * @param count Formatting count inferred from the callee.
+ * @param args Argument bindings at this particular call site.
+ */
+function bind(count: ArgumentCount, args: ArgumentCount[]): ArgumentCount {
+  if (typeof count === "number" || count === "unknown") {
+    return count;
+  }
+  // A compiled forwarding method may expose the key alone.
+  if (!args.length) {
+    return "unknown";
+  }
+  if (count === "varargs") {
+    return args.length === 2 ? args[1] : args.length - 1;
+  }
+  return args[Number(count.split(":")[1])];
+}
+
+/**
+ * Propagates formatting counts backwards from actual message lookups. A slot
+ * can change from a single binding to unknown only once, even in a cycle.
  *
  * @param edges Connections between formal parameters and message lookups.
  */
 function trace(edges: Edge[]) {
-  const sources = new Map<string, string[]>();
-  for (const [to, from] of edges) {
+  const sources = new Map<string, Edge[]>();
+  for (const edge of edges) {
+    const to = edge[0];
     const inputs = sources.get(to) ?? [];
-    inputs.push(from);
+    inputs.push(edge);
     sources.set(to, inputs);
     const rest = varargs(to);
     if (rest !== to) {
       const forwarded = sources.get(rest) ?? [];
-      forwarded.push(from);
+      forwarded.push(edge);
       sources.set(rest, forwarded);
     }
   }
-  const reached = new Set([lookup]);
-  for (const slot of reached) {
-    for (const input of sources.get(slot) ?? []) {
-      reached.add(input);
+  const reached = new Map<string, ArgumentCount>();
+  const pending = [lookup];
+  for (const slot of pending) {
+    for (const [, input, ...args] of sources.get(slot) ?? []) {
+      const count =
+        slot === lookup ? (args[0] ?? 0) : bind(reached.get(slot)!, args);
+      const previous = reached.get(input);
+      if (previous !== count && previous !== "unknown") {
+        reached.set(input, previous === undefined ? count : "unknown");
+        pending.push(input);
+      }
     }
   }
-  reached.delete(lookup);
-  return reached;
+  // Printing an identifier is weaker evidence than a real message lookup.
+  // Keep it out of key recognition and stop at any known lookup path.
+  const outputs = new Set([textOutput]);
+  for (const slot of outputs) {
+    for (const [, input] of sources.get(slot) ?? []) {
+      if (!reached.has(input)) {
+        outputs.add(input);
+      }
+    }
+  }
+  outputs.delete(textOutput);
+  // Parameters carry the value between methods, but only annotation
+  // attributes can receive an unexpanded-key warning.
+  for (const slot of outputs) {
+    if (slot.includes("/")) {
+      outputs.delete(slot);
+    }
+  }
+  return { reached, outputs };
 }
 
 /**
@@ -68,7 +131,8 @@ function trace(edges: Edge[]) {
  */
 export class ProjectFlow {
   private files = new Map<string, Summary>();
-  private rules = new Map<string, string>();
+  private rules = new Map<string, Rule>();
+  private outputs = new Set<string>();
   private definitions = new Set<string>();
   private matches = new WeakMap<object, Matches>();
   private dirty = false;
@@ -86,6 +150,7 @@ export class ProjectFlow {
     this.libraryTypes.clear();
     this.libraryEdges = [];
     this.rules.clear();
+    this.outputs.clear();
     this.matches = new WeakMap();
     this.dirty = false;
   }
@@ -175,9 +240,10 @@ export class ProjectFlow {
       this.libraryTypes = types;
     }
     edges.push(...this.libraryEdges);
-    const next = new Map<string, string>();
-    for (const slot of trace(edges)) {
-      next.set(slot, "*");
+    const next = new Map<string, Rule>();
+    const { reached, outputs } = trace(edges);
+    for (const [slot, count] of reached) {
+      next.set(slot, { count });
     }
     for (const [slot, values] of examples) {
       if (next.has(slot)) {
@@ -193,7 +259,7 @@ export class ProjectFlow {
         (pattern.endsWith("#") || known.length > 1) &&
         [...values].every((value) => family(value) === pattern)
       ) {
-        next.set(slot, pattern);
+        next.set(slot, { pattern });
       }
     }
     const changed: string[] = [];
@@ -203,8 +269,9 @@ export class ProjectFlow {
           const before = this.rules.get(varargs(slot)) ?? this.rules.get(slot);
           const after = next.get(varargs(slot)) ?? next.get(slot);
           return (
-            before !== after &&
-            (before === "*" || after === "*" || !this.definitions.has(key))
+            before?.count !== after?.count ||
+            this.outputs.has(slot) !== outputs.has(slot) ||
+            (before?.pattern !== after?.pattern && !this.definitions.has(key))
           );
         })
       ) {
@@ -212,6 +279,7 @@ export class ProjectFlow {
       }
     }
     this.rules = next;
+    this.outputs = outputs;
     this.matches = new WeakMap();
     return changed;
   }
@@ -223,7 +291,11 @@ export class ProjectFlow {
    * @param source Java text currently displayed or validated.
    */
   forSource(source: string): Matches | undefined {
-    if (!this.rules.size) {
+    if (
+      !this.rules.size &&
+      !this.outputs.size &&
+      !source.includes("getString")
+    ) {
       return;
     }
     const facts = javaFacts(source);
@@ -231,14 +303,35 @@ export class ProjectFlow {
     if (cached) {
       return cached;
     }
-    const result: Matches = { calls: new Map(), starts: new Set() };
+    const result: Matches = {
+      calls: new Map(),
+      starts: new Set(),
+      counts: new Map(),
+    };
     for (const ref of facts.references) {
+      if (!ref.call && this.outputs.has(ref.slot)) {
+        result.counts.set(ref.key.start, "unexpanded");
+      }
       const rule =
-        this.rules.get(varargs(ref.slot)) ?? this.rules.get(ref.slot);
+        ref.localCount !== undefined
+          ? { count: ref.localCount }
+          : (this.rules.get(varargs(ref.slot)) ?? this.rules.get(ref.slot));
       if (
         rule &&
-        (rule === "*" || !ref.key.value || family(ref.key.value) === rule)
+        (rule.count !== undefined ||
+          !ref.key.value ||
+          family(ref.key.value) === rule.pattern)
       ) {
+        if (rule.count !== undefined) {
+          let count = rule.count;
+          if (ref.call && typeof count !== "number" && count !== "unknown") {
+            count = bind(count, facts.argumentsOf(ref.call));
+          }
+          result.counts.set(
+            ref.key.start,
+            typeof count === "number" ? count : "unknown",
+          );
+        }
         if (ref.call) {
           const found = result.calls.get(ref.call) ?? [];
           found.push(ref);

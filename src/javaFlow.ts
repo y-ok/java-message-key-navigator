@@ -1,4 +1,5 @@
 import type { SyntaxNode } from "@lezer/common";
+import { bundleFormats, outputValues } from "./javaMessageApis";
 import {
   declarationOf,
   elements,
@@ -9,21 +10,34 @@ import {
 } from "./javaAst";
 
 /**
- * Edges run backwards from a message lookup to the parameter or attribute
- * supplying its key. Source and bytecode use the same qualified identifiers.
+ * A lookup may use a fixed number of values, a forwarded array parameter or
+ * a varargs tail. Dynamic arrays have no reliable count.
  */
-export type Edge = [destination: string, origin: string];
+export type ArgumentCount = number | `param:${number}` | "varargs" | "unknown";
+
+/**
+ * A lookup records its formatting count (omitted for zero). Other calls
+ * record argument bindings in source order for resolving forwarded arrays.
+ * Only these compact facts survive a workspace scan.
+ */
+export type Edge = [
+  destination: string,
+  origin: string,
+  ...args: ArgumentCount[],
+];
 export const lookup = "MessageSource.getMessage";
+export const textOutput = "textOutput";
 export type Reference = {
   slot: string;
   key: KeyLiteral;
   call?: JavaCall;
-  index: number;
+  localCount?: number | "unknown";
 };
 export type JavaFacts = {
   edges: Edge[];
   references: Reference[];
   imports: Set<string>;
+  argumentsOf: (call: JavaCall) => ArgumentCount[];
 };
 
 /**
@@ -76,8 +90,6 @@ export function javaFacts(source: string): JavaFacts {
   if (cached) {
     return cached;
   }
-  const facts: JavaFacts = { edges: [], references: [], imports: new Set() };
-  factsByTree.set(ast, facts);
   const text = (node: SyntaxNode | null) =>
     node ? source.slice(node.from, node.to) : "";
   const pkg = ast.root.getChild("PackageDeclaration");
@@ -177,6 +189,87 @@ export function javaFacts(source: string): JavaFacts {
     }
     return node;
   };
+  // Resolve only stable array lengths. A reference to a formal parameter
+  // stays symbolic until its caller supplies an actual array or varargs.
+  const argumentCount = (expression: SyntaxNode): ArgumentCount => {
+    let node = resolveAlias(expression);
+    if (node.name === "MethodInvocation") {
+      // A name/arity match elsewhere in the file is insufficient evidence.
+      // Only a single unconditional array return in this class is stable.
+      if (!["MethodName", "this"].includes(node.firstChild!.name)) {
+        return "unknown";
+      }
+      const body = enclosing(node, "ClassBody");
+      const name = text(node.getChild("MethodName"));
+      const arity = elements(node.getChild("ArgumentList")!).length;
+      const methods = body
+        ?.getChildren("MethodDeclaration")
+        .filter(
+          (method) =>
+            text(method.getChild("Definition")) === name &&
+            elements(method.getChild("FormalParameters")!).length === arity,
+        );
+      const block = methods?.length === 1 && methods[0].getChild("Block");
+      const result =
+        block &&
+        elements(block).length === 1 &&
+        block.getChild("ReturnStatement")?.getChild("ArrayCreationExpression");
+      if (!result) {
+        return "unknown";
+      }
+      node = result;
+    }
+    if (node.name === "null") {
+      return 0;
+    }
+    const initializer =
+      node.name === "ArrayInitializer"
+        ? node
+        : node.getChild("ArrayInitializer");
+    if (initializer) {
+      return elements(initializer).length;
+    }
+    if (node.name === "ArrayCreationExpression") {
+      const length = /^\[\s*(0|[1-9]\d*)\s*\]$/.exec(
+        text(node.getChild("Dimension")),
+      );
+      return length ? Number(length[1]) : "unknown";
+    }
+    if (node.name === "Identifier") {
+      const declaration = declarationOf(source, node, text(node));
+      if (declaration && reassigned(node, declaration)) {
+        return "unknown";
+      }
+      if (declaration?.name === "FormalParameter") {
+        if (!declaration.getChild("ArrayType")) {
+          return 1;
+        }
+        const index = elements(declaration.parent!).findIndex(
+          (p) => p.from === declaration.from,
+        );
+        return `param:${index}`;
+      }
+      const rest = enclosing(node, "MethodDeclaration")
+        ?.getChild("FormalParameters")
+        ?.getChild("SpreadParameter");
+      if (
+        rest &&
+        text(rest.getChild("VariableDeclarator")) === text(node) &&
+        !reassigned(node, rest)
+      ) {
+        return "varargs";
+      }
+    }
+    // A single scalar literal passed to a varargs method supplies one value.
+    return node.name.endsWith("Literal") ? 1 : "unknown";
+  };
+  const facts: JavaFacts = {
+    edges: [],
+    references: [],
+    imports: new Set(),
+    argumentsOf: (call) => call.args.map(argumentCount),
+  };
+  factsByTree.set(ast, facts);
   const fromExpression = (expression: SyntaxNode) => {
     const node = resolveAlias(expression);
     if (node.name === "Identifier") {
@@ -240,11 +333,12 @@ export function javaFacts(source: string): JavaFacts {
       return type + "#" + method;
     }
   };
+  const formats =
+    source.includes("getString") && source.includes("MessageFormat")
+      ? bundleFormats(ast.calls, text, qualify, resolveAlias, argumentCount)
+      : undefined;
   for (const call of ast.calls) {
-    if (
-      !call.args.length ||
-      /^(?:java\.lang\.)?System\.(out|err)\./.test(call.target)
-    ) {
+    if (!call.args.length) {
       continue;
     }
     const split = call.target.lastIndexOf(".");
@@ -252,9 +346,45 @@ export function javaFacts(source: string): JavaFacts {
     const owner = call.spring
       ? ""
       : receiverType(call.node, call.target.substring(0, split));
+    if (name === "getString" && call.args.length === 1) {
+      const factory = /^([\w$.]+)\.getBundle\(/.exec(
+        text(resolveAlias(call.node.firstChild!)),
+      );
+      if (
+        owner === "java.util.ResourceBundle" ||
+        (factory && qualify(factory[1]) === "java.util.ResourceBundle")
+      ) {
+        const count = formats?.get(call.node.to) ?? "unknown";
+        if (call.key) {
+          facts.references.push({
+            slot: lookup,
+            key: call.key,
+            call,
+            localCount: typeof count === "number" ? count : "unknown",
+          });
+        } else {
+          const origin = fromExpression(call.args[0]);
+          if (origin) {
+            facts.edges.push([lookup, origin, count]);
+          }
+        }
+        continue;
+      }
+    }
     if (!call.spring && !owner) {
       continue;
     }
+    const output = outputValues(source, call, owner, name);
+    if (output) {
+      for (const value of output) {
+        const origin = fromExpression(value);
+        if (origin) {
+          facts.edges.push([textOutput, origin]);
+        }
+      }
+      continue;
+    }
+    let bindings: ArgumentCount[] | undefined;
     for (const [index, arg] of call.args.entries()) {
       if (call.spring && index > 0) {
         break;
@@ -265,21 +395,32 @@ export function javaFacts(source: string): JavaFacts {
       const key = index === 0 ? call.key : literal(source, arg);
       if (key) {
         if (!call.spring) {
-          facts.references.push({ slot, key, index, call });
+          facts.references.push({ slot, key, call });
         }
-      } else {
-        const origin = fromExpression(arg);
-        if (origin) {
-          facts.edges.push([slot, origin]);
-        }
+        continue;
       }
+      const origin = fromExpression(arg);
+      if (!origin) {
+        continue;
+      }
+      if (!call.spring) {
+        bindings ??= facts.argumentsOf(call);
+        facts.edges.push([slot, origin, ...bindings]);
+        continue;
+      }
+      let count: ArgumentCount = "unknown";
+      if (call.args.length === 1) {
+        count = 0;
+      } else if (call.args.length === 3 || call.args.length === 4) {
+        count = argumentCount(call.args[1]);
+      }
+      facts.edges.push(count === 0 ? [slot, origin] : [slot, origin, count]);
     }
   }
   for (const { target, key, name } of ast.attributes) {
     facts.references.push({
       slot: qualify(name) + target.slice(target.indexOf("#")),
       key,
-      index: 0,
     });
   }
   return facts;

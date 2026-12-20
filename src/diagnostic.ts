@@ -1,17 +1,18 @@
-import { projectFlow } from "./projectFlow";
+import { projectFlow, type PlaceholderUse } from "./projectFlow";
 import type { SyntaxNode } from "@lezer/common";
 import * as vscode from "vscode";
 import { inferMethodPatterns } from "./inference";
-import { elements, parseJava, type JavaCall } from "./javaAst";
+import { elements, parseJava, type JavaCall, type KeyLiteral } from "./javaAst";
 import { propertyKeyIndex } from "./propertyKeyIndex";
 import { getAllPropertyKeys, getMessageValueForKey } from "./utils";
 
 /**
- * Checks placeholder indices and argument counts for recognized Java calls.
- * Skips the count check when the number of arguments cannot be inferred.
+ * Checks placeholder indices and counts at individual Java key literals.
+ * For annotation attributes, distinguish a proven argument count from a key
+ * printed as text. Unresolved calls retain the existing call-site checks.
  *
  * @param document Java source document to validate.
- * @param collection Diagnostic collection receiving placeholder errors.
+ * @param collection Diagnostic collection receiving placeholder diagnostics.
  */
 export async function validatePlaceholders(
   document: vscode.TextDocument,
@@ -27,6 +28,63 @@ export async function validatePlaceholders(
   const ast = parseJava(text);
 
   const flow = projectFlow.forSource(text);
+  const check = async (
+    key: KeyLiteral,
+    supplied: JavaCall | PlaceholderUse,
+    severity = vscode.DiagnosticSeverity.Error,
+  ) => {
+    if (keys.size && !keys.has(key.value)) {
+      return;
+    }
+    const value = await getMessageValueForKey(key.value);
+    // Plain messages without arguments need neither parsing nor range lookups.
+    if (!value || (supplied === 0 && !value.includes("{"))) {
+      return;
+    }
+
+    const report = (message: string) => {
+      const range = new vscode.Range(
+        document.positionAt(key.start),
+        document.positionAt(key.end),
+      );
+      diagnostics.push(new vscode.Diagnostic(range, message, severity));
+    };
+    const indices = Array.from(value.matchAll(/(?<!\\)\{(\d+)\}/g), (match) =>
+      Number(match[1]),
+    );
+    const sorted = [...new Set(indices)].sort((a, b) => a - b);
+    if (supplied === "unexpanded") {
+      if (sorted.length) {
+        const label = sorted.length === 1 ? "placeholder" : "placeholders";
+        report(
+          `⚠️ Message key '${key.value}' is output directly, leaving ${sorted.length} ${label} unexpanded.`,
+        );
+      }
+      return;
+    }
+    if (sorted.some((index, i) => index !== i)) {
+      report(
+        `⚠️ Placeholders must start at {0} and be contiguous, but found invalid ordering: {${sorted.join("}, {")}}`,
+      );
+    }
+
+    const expected = sorted.length ? sorted[sorted.length - 1] + 1 : 0;
+    const actual =
+      typeof supplied === "object"
+        ? await countArguments(
+            document,
+            text,
+            supplied,
+            ast.arrayReturns,
+            expected,
+          )
+        : supplied;
+    if (typeof actual === "number" && actual !== expected) {
+      report(
+        `⚠️ Placeholder count (${expected}) doesn’t match provided argument count (${actual}).`,
+      );
+    }
+  };
   for (const call of ast.calls) {
     const matches = flow?.calls.get(call);
     const match = matches?.[0];
@@ -34,52 +92,21 @@ export async function validatePlaceholders(
     if (!key?.value || (!match && !call.spring && !methods.has(call.target))) {
       continue;
     }
-    if (keys.size && !keys.has(key.value)) {
-      continue;
-    }
-    const value = await getMessageValueForKey(key.value);
-    if (!value) {
-      continue;
-    }
-
-    const range = new vscode.Range(
-      document.positionAt(key.start),
-      document.positionAt(key.end),
-    );
-    const indices = Array.from(value.matchAll(/(?<!\\)\{(\d+)\}/g), (match) =>
-      Number(match[1]),
-    );
-    const sorted = [...new Set(indices)].sort((a, b) => a - b);
-    if (sorted.some((index, i) => index !== i)) {
-      diagnostics.push(
-        new vscode.Diagnostic(
-          range,
-          `⚠️ Placeholders must start at {0} and be contiguous, but found invalid ordering: {${sorted.join("}, {")}}`,
-          vscode.DiagnosticSeverity.Error,
-        ),
-      );
-    }
-
-    const expected = sorted.length ? sorted[sorted.length - 1] + 1 : 0;
     // Separate keys in one wrapper do not share a predictable argument list.
-    if (matches && matches.length > 1) {
-      continue;
-    }
-    const actual = await countArguments(
-      document,
-      text,
-      match ? { ...call, args: call.args.slice(match.index) } : call,
-      ast.arrayReturns,
-      expected,
-    );
-    if (actual !== undefined && actual !== expected) {
-      diagnostics.push(
-        new vscode.Diagnostic(
-          range,
-          `⚠️ Placeholder count (${expected}) doesn’t match provided argument count (${actual}).`,
-          vscode.DiagnosticSeverity.Error,
-        ),
-      );
+    const supplied =
+      matches && matches.length > 1 ? "unknown" : flow?.counts.get(key.start);
+    await check(key, supplied ?? (call.args.length === 1 ? 0 : call));
+  }
+  if (flow?.counts.size) {
+    for (const { key } of ast.attributes) {
+      const count = flow.counts.get(key.start);
+      if (
+        key.value &&
+        (typeof count === "number" ||
+          (count === "unexpanded" && keys.has(key.value)))
+      ) {
+        await check(key, count, vscode.DiagnosticSeverity.Warning);
+      }
     }
   }
   collection.set(document.uri, diagnostics);
