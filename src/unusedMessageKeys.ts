@@ -1,0 +1,526 @@
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import * as vscode from "vscode";
+import { messageKeys } from "./inference";
+import { outputChannel } from "./outputChannel";
+import { ignoreUnusedKey, unusedKeySettings } from "./unusedKeySettings";
+import {
+  isExcludedFile,
+  propertyKeyRanges,
+  type PropertyRanges,
+} from "./utils";
+
+type MessageFile = { uri: vscode.Uri; keys: PropertyRanges };
+
+const excludedDirectories = [
+  ".git",
+  ".gradle",
+  "node_modules",
+  "build",
+  "target",
+  "out",
+  "dist",
+  "generated",
+  "generated-sources",
+  "generated-test-sources",
+];
+
+/**
+ * Returns open local files, ignoring virtual documents such as Git diffs.
+ */
+function openFiles() {
+  return (vscode.workspace.textDocuments ?? []).filter(
+    (doc) => doc.uri.scheme === "file",
+  );
+}
+
+/**
+ * Formats the warning used to identify the key when offering a fix.
+ *
+ * @param key Decoded message key.
+ */
+function unusedMessage(key: string) {
+  return `Potentially unused message key: '${key}'`;
+}
+
+/**
+ * Renders a decoded key as a single inline code span. A delimiter longer
+ * than any run of backticks keeps Markdown in the key literal.
+ *
+ * @param key Message key shown beside the hover actions.
+ */
+function inlineKey(key: string) {
+  const label = key.replace(/[\t\n\f\r]/g, (char) =>
+    JSON.stringify(char).slice(1, -1),
+  );
+  let width = 1;
+  for (const [run] of label.matchAll(/`+/g)) {
+    width = Math.max(width, run.length + 1);
+  }
+  const delimiter = "`".repeat(width);
+  const padding = /^`|`$/.test(label) ? " " : "";
+  return `${delimiter}${padding}${label}${padding}${delimiter}`;
+}
+
+/**
+ * Tracks references by Java file. A key is used across all selected message
+ * files while at least one Java file references it.
+ */
+export class UnusedMessageKeys
+  implements vscode.CodeActionProvider, vscode.HoverProvider
+{
+  static readonly deleteCommand =
+    "java-message-key-navigator.deleteUnusedMessageKey";
+  static readonly ignoreCommand =
+    "java-message-key-navigator.ignoreUnusedMessageKey";
+  private readonly hoverLinks = new WeakMap<
+    vscode.TextDocument,
+    {
+      delete: string;
+      ignore: string;
+      key: string;
+      version: number;
+      warning: vscode.Diagnostic;
+    }
+  >();
+  private settings = unusedKeySettings();
+  private scanVersion = 0;
+  readonly diagnostics =
+    vscode.languages.createDiagnosticCollection("unusedMessageKeys");
+  private readonly definitions = new Map<string, MessageFile>();
+  private readonly sources = new Map<string, Set<string>>();
+  private readonly counts = new Map<string, number>();
+  private readonly failed = new Set<string>();
+  private ready = false;
+  private canHideHover?: boolean;
+
+  /**
+   * Replaces the selected definitions, preserving unsaved editor content.
+   *
+   * @param files Effective definitions from the properties loader.
+   */
+  setDefinitions(files: Map<vscode.Uri, PropertyRanges>) {
+    this.definitions.clear();
+    for (const [uri, keys] of files) {
+      this.definitions.set(uri.fsPath, { uri, keys });
+    }
+    this.refreshOpenProperties();
+  }
+
+  /**
+   * Refreshes individual exclusions without scanning Java again. Disabling
+   * cancels the current scan and removes only the unused-key diagnostics.
+   *
+   * @returns Whether detection was resumed and needs a fresh source scan.
+   */
+  reloadSettings() {
+    const wasEnabled = this.settings.enabled;
+    this.settings = unusedKeySettings();
+    if (!this.settings.enabled) {
+      this.begin();
+      return false;
+    }
+    if (!wasEnabled) {
+      this.refreshOpenProperties();
+      return true;
+    }
+    this.publish();
+    return false;
+  }
+
+  /**
+   * Overlays unsaved properties when files load or detection resumes.
+   */
+  private refreshOpenProperties() {
+    if (!this.settings.enabled) {
+      return;
+    }
+    for (const doc of openFiles()) {
+      const file = this.definitions.get(doc.uri.fsPath);
+      if (file) {
+        file.keys = propertyKeyRanges(doc.getText().split(/\r?\n/));
+      }
+    }
+    this.publish();
+  }
+
+  /**
+   * Refreshes the selected file from its editor, including unsaved edits.
+   *
+   * @param document Properties document opened, focused or changed.
+   * @returns Whether this file participates in unused-key detection.
+   */
+  updateProperties(document: vscode.TextDocument) {
+    const file = this.definitions.get(document.uri.fsPath);
+    if (!file || !this.settings.enabled) {
+      return false;
+    }
+    file.keys = propertyKeyRanges(document.getText().split(/\r?\n/));
+    this.publish(file);
+    return true;
+  }
+
+  /**
+   * Suppresses warnings until the workspace has been completely indexed.
+   */
+  begin() {
+    this.scanVersion++;
+    this.ready = false;
+    this.diagnostics.clear();
+    this.sources.clear();
+    this.counts.clear();
+    this.failed.clear();
+  }
+
+  /**
+   * Checks whether edits belong to an indexed workspace source.
+   *
+   * @param uri Editor URI, excluding historical revisions.
+   */
+  tracksJava(uri: vscode.Uri) {
+    return uri.scheme === "file" && this.sources.has(uri.fsPath);
+  }
+
+  /**
+   * Replaces one file's references or removes them after deletion. Store even
+   * keys without definitions so adding a definition needs no new source scan.
+   *
+   * @param path Java file path.
+   * @param text Current source, or undefined for a deleted file.
+   */
+  updateJava(path: string, text?: string) {
+    if (!this.settings.enabled) {
+      return;
+    }
+    const wasEmpty = this.sources.size === 0;
+    const previous = this.sources.get(path);
+    const next = new Set<string>();
+    if (text !== undefined) {
+      for (const key of messageKeys(text)) {
+        next.add(key.value);
+      }
+      this.sources.set(path, next);
+    } else {
+      this.sources.delete(path);
+    }
+    let changed =
+      this.failed.delete(path) || wasEmpty !== (this.sources.size === 0);
+    for (const key of previous ?? []) {
+      if (!next.has(key)) {
+        const remaining = this.counts.get(key)! - 1;
+        if (remaining) {
+          this.counts.set(key, remaining);
+        } else {
+          this.counts.delete(key);
+          changed = true;
+        }
+      }
+    }
+    for (const key of next) {
+      if (!previous?.has(key)) {
+        const count = this.counts.get(key) ?? 0;
+        this.counts.set(key, count + 1);
+        changed ||= count === 0;
+      }
+    }
+    if (this.ready && changed) {
+      this.publish();
+    }
+  }
+
+  /**
+   * Indexes a Java file outside the regular validation pass. Suppress all
+   * unused warnings if a source could not be read.
+   *
+   * @param uri Source file to inspect.
+   * @param editor Current editor if the source is open.
+   */
+  private async readSource(uri: vscode.Uri, editor?: vscode.TextDocument) {
+    try {
+      const text = editor?.getText() ?? (await readFile(uri.fsPath, "utf8"));
+      this.updateJava(uri.fsPath, text);
+    } catch (error) {
+      this.failed.add(uri.fsPath);
+      this.diagnostics.clear();
+      outputChannel.appendLine(
+        `[Error] Could not index ${uri.fsPath}: ${error}`,
+      );
+    }
+  }
+
+  /**
+   * Completes a full scan with test sources and nonstandard Java layouts.
+   * Files already parsed by normal validation are never reopened here.
+   */
+  async finish() {
+    if (!this.settings.enabled || this.ready || !this.definitions.size) {
+      return;
+    }
+    const version = this.scanVersion;
+    const files = await vscode.workspace.findFiles(
+      "**/*.java",
+      `**/{${excludedDirectories.join(",")}}/**`,
+    );
+    if (version !== this.scanVersion) {
+      return;
+    }
+    const open = new Map(openFiles().map((doc) => [doc.uri.fsPath, doc]));
+    for (const uri of files) {
+      if (!this.sources.has(uri.fsPath)) {
+        await this.readSource(uri, open.get(uri.fsPath));
+        if (version !== this.scanVersion) {
+          return;
+        }
+      }
+    }
+    this.ready = true;
+    this.publish();
+  }
+
+  /**
+   * Refreshes a source outside the standard Java watcher without revalidating
+   * the rest of the workspace.
+   *
+   * @param uri Created or changed Java file.
+   */
+  async refreshSource(uri: vscode.Uri) {
+    const relative = vscode.workspace
+      .asRelativePath(uri, false)
+      .replace(/\\/g, "/");
+    if (
+      !this.ready ||
+      (/(^|\/)src\/main\/java\//.test(relative) &&
+        !isExcludedFile(uri.fsPath)) ||
+      relative.split("/").some((part) => excludedDirectories.includes(part))
+    ) {
+      return;
+    }
+    const editor = openFiles().find((doc) => doc.uri.fsPath === uri.fsPath);
+    await this.readSource(uri, editor);
+  }
+
+  /**
+   * Publishes warnings only for effective definitions with no references.
+   *
+   * @param file Refresh just this file when the Java reference index is unchanged.
+   */
+  private publish(file?: MessageFile) {
+    if (file) {
+      this.diagnostics.delete(file.uri);
+    } else {
+      this.diagnostics.clear();
+    }
+    if (!this.ready || !this.sources.size || this.failed.size) {
+      return;
+    }
+    for (const { uri, keys } of file ? [file] : this.definitions.values()) {
+      const warnings: vscode.Diagnostic[] = [];
+      for (const [key, { range }] of keys) {
+        if (this.counts.has(key) || this.settings.ignored.has(key)) {
+          continue;
+        }
+        const warning = new vscode.Diagnostic(
+          range,
+          unusedMessage(key),
+          vscode.DiagnosticSeverity.Warning,
+        );
+        warning.code = "unusedMessageKey";
+        warning.source = "Java Message Key Navigator";
+        warnings.push(warning);
+      }
+      if (warnings.length) {
+        this.diagnostics.set(uri, warnings);
+      }
+    }
+  }
+
+  /**
+   * Resolves a warning by location and message, including when VS Code
+   * supplies a copy of the diagnostic to a quick fix.
+   *
+   * @param uri Properties file containing the warning.
+   * @param range Source range of the key.
+   * @param message Expected diagnostic text.
+   */
+  private currentWarning(
+    uri: vscode.Uri,
+    range: vscode.Range,
+    message: string,
+  ) {
+    return this.diagnostics
+      .get(uri)
+      ?.find((item) => item.message === message && item.range.isEqual(range));
+  }
+
+  /**
+   * Checks the current warning and source spelling before removing the
+   * definition, including any continuation lines.
+   *
+   * @param document Properties editor containing the definition.
+   * @param warning Warning selected through the hover or quick fix.
+   */
+  private deletionFor(
+    document: vscode.TextDocument,
+    warning: vscode.Diagnostic,
+  ) {
+    if (!this.currentWarning(document.uri, warning.range, warning.message)) {
+      return;
+    }
+    const keys = propertyKeyRanges(document.getText().split(/\r?\n/));
+    for (const [key, entry] of keys) {
+      if (
+        entry.range.isEqual(warning.range) &&
+        warning.message === unusedMessage(key)
+      ) {
+        const edit = new vscode.WorkspaceEdit();
+        edit.delete(
+          document.uri,
+          new vscode.Range(
+            document.lineAt(entry.range.start.line).range.start,
+            document.lineAt(entry.lastLine).rangeIncludingLineBreak.end,
+          ),
+        );
+        return { key, edit };
+      }
+    }
+  }
+
+  /**
+   * Shows the key with separate one-time tokens for Delete and Ignore.
+   * Neither command accepts a key or file path from the Markdown.
+   *
+   * @param document Properties editor under the pointer.
+   * @param position Position where the hover was requested.
+   */
+  provideHover(document: vscode.TextDocument, position: vscode.Position) {
+    const file = this.definitions.get(document.uri.fsPath);
+    if (!file || !this.ready) {
+      return;
+    }
+    for (const [key, { range }] of file.keys) {
+      if (!range.contains(position)) {
+        continue;
+      }
+      const warning = this.currentWarning(
+        document.uri,
+        range,
+        unusedMessage(key),
+      );
+      if (!warning) {
+        return;
+      }
+      const actions = {
+        delete: randomUUID(),
+        ignore: randomUUID(),
+        key,
+        version: document.version,
+        warning,
+      };
+      this.hoverLinks.set(document, actions);
+      const { deleteCommand, ignoreCommand } = UnusedMessageKeys;
+      const link = new vscode.MarkdownString(
+        [
+          inlineKey(key),
+          `[Delete](command:${deleteCommand}?${encodeURIComponent(JSON.stringify([actions.delete]))})`,
+          `[Ignore](command:${ignoreCommand}?${encodeURIComponent(JSON.stringify([actions.ignore]))})`,
+        ].join("\u2003"),
+      );
+      // The bundled VS Code typings predate per-command Markdown trust.
+      Object.assign(link, {
+        isTrusted: { enabledCommands: [deleteCommand, ignoreCommand] },
+      });
+      return new vscode.Hover(link, range);
+    }
+  }
+
+  /**
+   * Resolves an action against the original open document. Account for Java
+   * edits still waiting for debounced validation before acting on the warning.
+   *
+   * @param action Hover link that was clicked.
+   * @param token Single-use identifier for this action.
+   * @param pendingJava Paths of Java documents scheduled for validation.
+   */
+  async handleHover(
+    action: "delete" | "ignore",
+    token: unknown,
+    pendingJava: ReadonlyMap<string, unknown>,
+  ) {
+    const files = openFiles();
+    for (const document of files) {
+      const link = this.hoverLinks.get(document);
+      if (!link || link[action] !== token) {
+        continue;
+      }
+      this.hoverLinks.delete(document);
+      if (document.version !== link.version) {
+        return;
+      }
+      for (const source of files) {
+        if (pendingJava.has(source.uri.fsPath) && this.tracksJava(source.uri)) {
+          this.updateJava(source.uri.fsPath, source.getText());
+        }
+      }
+      if (action === "ignore") {
+        const isCurrent = () =>
+          !document.isClosed &&
+          document.version === link.version &&
+          !!this.currentWarning(
+            document.uri,
+            link.warning.range,
+            link.warning.message,
+          );
+        if (!isCurrent() || !(await ignoreUnusedKey(link.key, isCurrent))) {
+          return;
+        }
+      } else {
+        const deletion = this.deletionFor(document, link.warning);
+        if (!deletion || !(await vscode.workspace.applyEdit(deletion.edit))) {
+          return;
+        }
+      }
+      // Older VS Code releases do not provide an action to hide the hover.
+      const hideHover = "editor.action.hideHover";
+      this.canHideHover ??= (await vscode.commands.getCommands(true)).includes(
+        hideHover,
+      );
+      if (this.canHideHover) {
+        await vscode.commands.executeCommand(hideHover);
+      }
+      return;
+    }
+  }
+
+  /**
+   * Offers a single, undoable editor change for a current unused-key warning.
+   *
+   * @param document Selected properties file.
+   * @param range Location where the quick fix was requested.
+   * @param context Diagnostics reported for that location.
+   */
+  provideCodeActions(
+    document: vscode.TextDocument,
+    range: vscode.Range,
+    context: vscode.CodeActionContext,
+  ) {
+    const warning = context.diagnostics.find(
+      (diagnostic) =>
+        diagnostic.code === "unusedMessageKey" &&
+        diagnostic.range.intersection(range),
+    );
+    if (!warning) {
+      return [];
+    }
+    const deletion = this.deletionFor(document, warning);
+    if (!deletion) {
+      return [];
+    }
+    const action = new vscode.CodeAction(
+      `Delete unused message key '${deletion.key}'`,
+      vscode.CodeActionKind.QuickFix,
+    );
+    action.diagnostics = [warning];
+    action.edit = deletion.edit;
+    return [action];
+  }
+}

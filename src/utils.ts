@@ -3,7 +3,10 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { messagePatterns, type MessagePattern } from "./inference";
 import { outputChannel } from "./outputChannel";
-import { invalidatePropertyKeyIndex, propertyKeyIndex } from "./propertyKeyIndex";
+import {
+  invalidatePropertyKeyIndex,
+  propertyKeyIndex,
+} from "./propertyKeyIndex";
 
 /**
  * In-memory cache of resolved message keys and property values.
@@ -43,9 +46,16 @@ type PropertyEntry = {
  * @param rawKey Key text before escape processing.
  */
 function decodePropertyKey(rawKey: string): string {
-  const escapes: Record<string, string> = { t: "\t", n: "\n", r: "\r", f: "\f" };
+  const escapes: Record<string, string> = {
+    t: "\t",
+    n: "\n",
+    r: "\r",
+    f: "\f",
+  };
   return rawKey.replace(/\\(?:u([\da-fA-F]{4})|(.))/gs, (_, unicode, char) =>
-    unicode ? String.fromCharCode(parseInt(unicode, 16)) : escapes[char] ?? char
+    unicode
+      ? String.fromCharCode(parseInt(unicode, 16))
+      : (escapes[char] ?? char),
   );
 }
 
@@ -61,7 +71,9 @@ function parseProperties(lines: string[]) {
   for (let i = 0; i < lines.length; i++) {
     const line = i;
     let text = lines[line].trimStart();
-    if (!text || /^[#!]/.test(text)) {continue;}
+    if (!text || /^[#!]/.test(text)) {
+      continue;
+    }
     const start = lines[line].length - text.length;
 
     // Only an odd number of trailing backslashes continues the logical line.
@@ -71,13 +83,25 @@ function parseProperties(lines: string[]) {
     // The first unescaped equals sign, colon or whitespace terminates a key.
     const [rawKey] = /^(?:\\.|[^\\=:\t\f ])*/s.exec(text)!;
     const key = decodePropertyKey(rawKey);
-    const value = text.slice(rawKey.length).trimStart().replace(/^[:=]/, "").trim();
+    const value = text
+      .slice(rawKey.length)
+      .trimStart()
+      .replace(/^[:=]/, "")
+      .trim();
     const firstLine = entries.get(key)?.firstLine ?? line;
     const entry = {
-      key, value, line, lastLine: i, start, firstLine, keyLength: rawKey.length,
+      key,
+      value,
+      line,
+      lastLine: i,
+      start,
+      firstLine,
+      keyLength: rawKey.length,
       hasSeparator: rawKey.length < text.length,
     };
-    if (firstLine !== line) {duplicates.push(entry);}
+    if (firstLine !== line) {
+      duplicates.push(entry);
+    }
     entries.set(key, entry);
   }
   return { entries, duplicates };
@@ -97,7 +121,42 @@ function propertyKeyRange(lines: string[], entry: PropertyEntry): vscode.Range {
     line++;
     end += lines[line].length - lines[line].trimStart().length;
   }
-  return new vscode.Range(new vscode.Position(entry.line, entry.start), new vscode.Position(line, end));
+  return new vscode.Range(
+    new vscode.Position(entry.line, entry.start),
+    new vscode.Position(line, end),
+  );
+}
+
+/**
+ * Key ranges highlight the spelling in the file. The final physical line
+ * includes any continuations of the property value.
+ */
+export type PropertyRanges = Map<
+  string,
+  { range: vscode.Range; lastLine: number }
+>;
+
+/**
+ * Maps decoded keys to their effective definitions, preserving the source
+ * spelling and line continuations when computing the highlighted ranges.
+ *
+ * @param lines Physical lines of one properties file.
+ * @param entries Parsed entries when the file is already being loaded.
+ */
+export function propertyKeyRanges(
+  lines: string[],
+  entries = parseProperties(lines).entries,
+): PropertyRanges {
+  const ranges: PropertyRanges = new Map();
+  for (const [key, entry] of entries) {
+    if (key) {
+      ranges.set(key, {
+        range: propertyKeyRange(lines, entry),
+        lastLine: entry.lastLine,
+      });
+    }
+  }
+  return ranges;
 }
 
 /**
@@ -112,9 +171,11 @@ async function resolvePropertyFiles(globs: string[]): Promise<vscode.Uri[]> {
     outputChannel.appendLine(`🔍 findFiles pattern: ${pattern}`);
     const uris = await vscode.workspace.findFiles(pattern);
     outputChannel.appendLine(
-      `  → found: ${uris.map((u) => u.fsPath).join(", ") || "none"}`
+      `  → found: ${uris.map((u) => u.fsPath).join(", ") || "none"}`,
     );
-    for (const uri of [...uris].sort((a, b) => a.fsPath.localeCompare(b.fsPath, "en"))) {
+    for (const uri of [...uris].sort((a, b) =>
+      a.fsPath.localeCompare(b.fsPath, "en"),
+    )) {
       files.set(uri.fsPath, uri);
     }
   }
@@ -123,15 +184,17 @@ async function resolvePropertyFiles(globs: string[]): Promise<vscode.Uri[]> {
 
 /**
  * Loads each file once and publishes the values and paths together. For each
- * key the first file defining it takes priority.
+ * key the first file defining it takes priority. Returns the definition
+ * ranges for workspace diagnostics alongside the duplicate check.
  *
  * @param customPropertyGlobs Optional patterns overriding workspace settings.
  * @param duplicateDiagnostics Collection to refresh when loading the workspace's message files.
  */
 export async function loadPropertyDefinitions(
   customPropertyGlobs: string[] = [],
-  duplicateDiagnostics?: vscode.DiagnosticCollection
-): Promise<void> {
+  duplicateDiagnostics?: vscode.DiagnosticCollection,
+): Promise<Map<vscode.Uri, PropertyRanges>> {
+  const definitions = new Map<vscode.Uri, PropertyRanges>();
   // Publish paths and values together after all globs have resolved.
   const files = new Set<string>();
   const values: Record<string, string> = Object.create(null);
@@ -139,7 +202,7 @@ export async function loadPropertyDefinitions(
 
   // Choose the glob list, falling back to workspace settings when needed.
   const config = vscode.workspace.getConfiguration(
-    "java-message-key-navigator"
+    "java-message-key-navigator",
   );
   const globs: string[] =
     customPropertyGlobs.length > 0
@@ -148,7 +211,9 @@ export async function loadPropertyDefinitions(
 
   for (const uri of await resolvePropertyFiles(globs)) {
     const { fsPath } = uri;
-    if (!fs.existsSync(fsPath)) {continue;}
+    if (!fs.existsSync(fsPath)) {
+      continue;
+    }
     files.add(fsPath);
     outputChannel.appendLine(`🔄 Loading properties: ${fsPath}`);
     const lines = fs.readFileSync(fsPath, "utf-8").split(/\r?\n/);
@@ -156,17 +221,23 @@ export async function loadPropertyDefinitions(
     for (const [key, entry] of entries) {
       values[key] ??= entry.value;
     }
+    if (duplicateDiagnostics && fsPath.endsWith(".properties")) {
+      definitions.set(uri, propertyKeyRanges(lines, entries));
+    }
     if (duplicateDiagnostics && duplicates.length) {
-      warnings.set(uri, duplicates.map(entry => {
-        const warning = new vscode.Diagnostic(
-          propertyKeyRange(lines, entry),
-          `Duplicate property key '${entry.key}'. First defined on line ${entry.firstLine + 1}.`,
-          vscode.DiagnosticSeverity.Warning
-        );
-        warning.code = "duplicatePropertyKey";
-        warning.source = "Java Message Key Navigator";
-        return warning;
-      }));
+      warnings.set(
+        uri,
+        duplicates.map((entry) => {
+          const warning = new vscode.Diagnostic(
+            propertyKeyRange(lines, entry),
+            `Duplicate property key '${entry.key}'. First defined on line ${entry.firstLine + 1}.`,
+            vscode.DiagnosticSeverity.Warning,
+          );
+          warning.code = "duplicatePropertyKey";
+          warning.source = "Java Message Key Navigator";
+          return warning;
+        }),
+      );
     }
   }
   propertyCache = values;
@@ -178,6 +249,7 @@ export async function loadPropertyDefinitions(
       duplicateDiagnostics.set(uri, diagnostics);
     }
   }
+  return definitions;
 }
 
 /**
@@ -222,13 +294,17 @@ export function getCustomPatterns(documentText = ""): MessagePattern[] {
  * @param key Property key to locate.
  */
 export async function findPropertyLocation(
-  key: string
+  key: string,
 ): Promise<{ filePath: string; range: vscode.Range } | null> {
   for (const { fsPath } of await findPropertiesFiles()) {
-    if (!fs.existsSync(fsPath)) {continue;}
+    if (!fs.existsSync(fsPath)) {
+      continue;
+    }
     const lines = fs.readFileSync(fsPath, "utf-8").split(/\r?\n/);
     const entry = parseProperties(lines).entries.get(key);
-    if (!entry) {continue;}
+    if (!entry) {
+      continue;
+    }
     return { filePath: fsPath, range: propertyKeyRange(lines, entry) };
   }
   return null;
@@ -248,7 +324,7 @@ export async function addPropertyKey(key: string, fileToUse: string) {
     const uris = await resolvePropertyFiles([fileToUse]);
     if (uris.length === 0) {
       vscode.window.showErrorMessage(
-        `❌ Property file not found: ${fileToUse}`
+        `❌ Property file not found: ${fileToUse}`,
       );
       return;
     }
@@ -278,11 +354,14 @@ export async function addPropertyKey(key: string, fileToUse: string) {
   const insertIdx = next?.hasSeparator ? next.line : allLines.length;
 
   // Insert the new line and save the file.
-  const escapedKey = key.replace(/[\\:= \t\f]|^[#!]/g, "\\$&").replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  const escapedKey = key
+    .replace(/[\\:= \t\f]|^[#!]/g, "\\$&")
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n");
   allLines.splice(insertIdx, 0, `${escapedKey}=`);
   fs.writeFileSync(targetPath, allLines.join(eol), "utf-8");
   vscode.window.showInformationMessage(
-    `✅ Added "${key}" to ${label}! (line ${insertIdx + 1})`
+    `✅ Added "${key}" to ${label}! (line ${insertIdx + 1})`,
   );
 
   // Update only the new key in cache without rebuilding other entries.
@@ -300,12 +379,15 @@ export async function addPropertyKey(key: string, fileToUse: string) {
   // Move the caret to the value position on the inserted line.
   const line = propDoc.lineAt(insertIdx);
   const eqIdx = line.text.indexOf("=", escapedKey.length);
-  const pos = new vscode.Position(insertIdx, eqIdx >= 0 ? eqIdx + 1 : line.text.length);
+  const pos = new vscode.Position(
+    insertIdx,
+    eqIdx >= 0 ? eqIdx + 1 : line.text.length,
+  );
   propEd.selection = new vscode.Selection(pos, pos);
   propEd.revealRange(new vscode.Range(pos, pos));
 
   outputChannel.appendLine(
-    `📍 Added ${key}= to ${label} at line ${insertIdx + 1}`
+    `📍 Added ${key}= to ${label} at line ${insertIdx + 1}`,
   );
 }
 
@@ -325,7 +407,7 @@ export async function findPropertiesFiles(): Promise<vscode.Uri[]> {
  * @param uri URI of the properties file to read.
  */
 export async function readPropertiesFile(
-  uri: vscode.Uri
+  uri: vscode.Uri,
 ): Promise<{ lines: string[] }> {
   const doc = await vscode.workspace.openTextDocument(uri);
   return { lines: doc.getText().split(/\r?\n/) };
@@ -338,7 +420,7 @@ export async function readPropertiesFile(
  * @param key Message key to look up.
  */
 export async function getMessageValueForKey(
-  key: string
+  key: string,
 ): Promise<string | undefined> {
   const cached = getPropertyValue(key);
   if (cached !== undefined) {
@@ -348,7 +430,9 @@ export async function getMessageValueForKey(
   for (const uri of await findPropertiesFiles()) {
     const { lines } = await readPropertiesFile(uri);
     const entry = parseProperties(lines).entries.get(key);
-    if (entry) {return entry.value;}
+    if (entry) {
+      return entry.value;
+    }
   }
   return undefined;
 }

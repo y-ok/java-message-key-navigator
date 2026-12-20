@@ -1,4 +1,10 @@
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+
+const mockCreateFile = jest.fn();
 const mockWorkspace = {
+  applyEdit: jest.fn(),
   workspaceFolders: [{ uri: { fsPath: "/project" } }],
   getConfiguration: jest.fn(),
   getWorkspaceFolder: jest.fn(),
@@ -8,7 +14,12 @@ const mockWorkspace = {
 };
 const mockWindow = {
   onDidChangeActiveTextEditor: jest.fn(),
-  activeTextEditor: { document: { languageId: "java" } },
+  activeTextEditor: {
+    document: {
+      languageId: "java",
+      uri: { scheme: "file", fsPath: "/project/App.java" },
+    },
+  },
   showInformationMessage: jest.fn(),
   showWarningMessage: jest.fn(),
   showErrorMessage: jest.fn(),
@@ -18,6 +29,10 @@ const mockWindow = {
 const mockRegister = jest.fn();
 jest.mock("vscode", () => ({
   __esModule: true,
+  Uri: { file: (fsPath: string) => ({ fsPath, scheme: "file" }) },
+  WorkspaceEdit: class {
+    createFile = mockCreateFile;
+  },
   workspace: mockWorkspace,
   window: mockWindow,
   commands: { registerCommand: mockRegister },
@@ -33,9 +48,9 @@ const state = { get: jest.fn(), update: jest.fn() };
 const file = { fsPath: "/project/custom/ABC.properties" };
 let patterns: string[];
 
-function register() {
-  registerMessageFiles(
-    { subscriptions: [], workspaceState: state } as any,
+function register(subscriptions: { dispose(): void }[] = []) {
+  return registerMessageFiles(
+    { subscriptions, workspaceState: state } as any,
     patterns.length > 0,
   );
 }
@@ -49,7 +64,19 @@ function command(id: string, uri?: { fsPath: string }) {
 describe("メッセージファイルの自動検索と登録", () => {
   beforeEach(() => {
     jest.resetAllMocks();
-    mockWindow.activeTextEditor.document.languageId = "java";
+    const saved = new Map<string, boolean>();
+    state.get.mockImplementation((key: string) => saved.get(key));
+    state.update.mockImplementation(async (key: string, value?: boolean) => {
+      if (value === undefined) {
+        saved.delete(key);
+      } else {
+        saved.set(key, value);
+      }
+    });
+    mockWindow.activeTextEditor.document = {
+      languageId: "java",
+      uri: { scheme: "file", fsPath: "/project/App.java" },
+    };
     patterns = [];
     mockWorkspace.workspaceFolders = [{ uri: { fsPath: "/project" } }];
     mockWorkspace.getConfiguration.mockReturnValue({
@@ -87,6 +114,117 @@ describe("メッセージファイルの自動検索と登録", () => {
     },
   );
 
+  it.each(["properties", "plaintext", "spring-boot-properties"])(
+    "パターン削除後に .properties を開くと一度だけ案内する（言語モード %s）",
+    async (languageId) => {
+      patterns = ["src/main/resources/message/message4*.properties"];
+      mockWindow.activeTextEditor.document = {
+        languageId: "jsonc",
+        uri: { scheme: "file", fsPath: "/project/.vscode/settings.json" },
+      };
+      const dispose = jest.fn();
+      mockWindow.onDidChangeActiveTextEditor.mockReturnValueOnce({ dispose });
+      mockWindow.showInformationMessage.mockResolvedValueOnce("Later");
+      const updateSetup = register();
+      patterns = [];
+      updateSetup(false);
+      const changed = mockWindow.onDidChangeActiveTextEditor.mock.calls[0][0];
+      const fsPath =
+        "/project/src/main/resources/message/message4010.properties";
+      changed({ document: { languageId, uri: { scheme: "git", fsPath } } });
+      changed({
+        document: {
+          languageId,
+          uri: { scheme: "file", fsPath: fsPath + ".bak" },
+        },
+      });
+      expect(mockWindow.showInformationMessage).not.toHaveBeenCalled();
+      expect(dispose).not.toHaveBeenCalled();
+      changed({ document: { languageId, uri: { scheme: "file", fsPath } } });
+      await Promise.resolve();
+      expect(mockWindow.showInformationMessage).toHaveBeenCalledTimes(1);
+      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(state.update).not.toHaveBeenCalled();
+      expect(mockWorkspace.findFiles).not.toHaveBeenCalled();
+    },
+  );
+
+  it("設定削除時に .properties がアクティブならその場で案内し、選択したファイルを保存する", async () => {
+    patterns = ["custom/*.properties"];
+    mockWindow.activeTextEditor.document = {
+      languageId: "plaintext",
+      uri: { scheme: "file", fsPath: file.fsPath },
+    };
+    mockWindow.showInformationMessage.mockResolvedValueOnce("Select Files");
+    mockWindow.showQuickPick.mockImplementationOnce(async (items) => items);
+    const updateSetup = register();
+    expect(mockWindow.showInformationMessage).not.toHaveBeenCalled();
+    patterns = [];
+    updateSetup(false);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mockWindow.showInformationMessage).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledWith(
+      "propertyFileGlobs",
+      ["custom/ABC.properties"],
+      2,
+    );
+  });
+
+  it("設定削除後に Java を開く前にパターンが戻れば案内を取り消す", () => {
+    patterns = ["src/main/resources/message/message4*.properties"];
+    mockWindow.activeTextEditor.document.languageId = "jsonc";
+    const dispose = jest.fn();
+    mockWindow.onDidChangeActiveTextEditor.mockReturnValueOnce({ dispose });
+    const updateSetup = register();
+    patterns = [];
+    updateSetup(false);
+    patterns = ["other.properties"];
+    updateSetup(true);
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(mockWindow.showInformationMessage).not.toHaveBeenCalled();
+  });
+
+  it("旧版で非表示にしていても設定済みで起動すれば解除し、削除後に再表示する", async () => {
+    await state.update("messageFiles.dismissed", true);
+    patterns = ["messages.properties"];
+    const updateSetup = register();
+    expect(state.update).toHaveBeenLastCalledWith(
+      "messageFiles.dismissed",
+      undefined,
+    );
+    expect(mockWindow.showInformationMessage).not.toHaveBeenCalled();
+    patterns = [];
+    updateSetup(false);
+    expect(mockWindow.showInformationMessage).toHaveBeenCalledTimes(1);
+    expect(mockWindow.onDidChangeActiveTextEditor).not.toHaveBeenCalled();
+  });
+
+  it("設定を追加して削除した後に古い案内の非表示を選択しても、新しい案内には影響しない", async () => {
+    mockWindow.showInformationMessage.mockResolvedValueOnce(
+      "Don't Ask Until Configured",
+    );
+    const updateSetup = register();
+    patterns = ["messages.properties"];
+    updateSetup(true);
+    patterns = [];
+    updateSetup(false);
+    await Promise.resolve();
+    expect(mockWindow.showInformationMessage).toHaveBeenCalledTimes(2);
+    expect(state.update).not.toHaveBeenCalled();
+  });
+
+  it("Java を待っている間に拡張機能を終了すると待機を解除する", () => {
+    mockWindow.activeTextEditor.document.languageId = "jsonc";
+    const dispose = jest.fn();
+    mockWindow.onDidChangeActiveTextEditor.mockReturnValueOnce({ dispose });
+    mockRegister.mockReturnValue({ dispose: jest.fn() });
+    const subscriptions: { dispose(): void }[] = [];
+    register(subscriptions);
+    subscriptions.forEach((item) => item.dispose());
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(mockWindow.showInformationMessage).not.toHaveBeenCalled();
+  });
+
   it("初回案内から任意のファイル名を複数選択し、相対パスを保存する", async () => {
     mockWorkspace.findFiles.mockResolvedValue([
       file,
@@ -115,15 +253,32 @@ describe("メッセージファイルの自動検索と登録", () => {
     );
   });
 
-  it("今後表示しない選択をワークスペースに記憶する", async () => {
-    mockWindow.showInformationMessage.mockResolvedValueOnce("Don't Show Again");
+  it("設定するまで非表示を選ぶと再起動や空配列の保存後も案内せず、管理コマンドは使える", async () => {
+    mockWindow.showInformationMessage.mockResolvedValueOnce(
+      "Don't Ask Until Configured",
+    );
     register();
     await Promise.resolve();
     expect(state.update).toHaveBeenCalledWith("messageFiles.dismissed", true);
-    state.get.mockReturnValueOnce(true);
-    register();
+    const updateSetup = register();
+    updateSetup(false);
     expect(mockWindow.showInformationMessage).toHaveBeenCalledTimes(1);
     expect(mockWorkspace.findFiles).not.toHaveBeenCalled();
+    await command("manageMessageFiles");
+    expect(mockWindow.showQuickPick).toHaveBeenCalledTimes(1);
+    expect(state.update).toHaveBeenCalledTimes(1);
+    expect(update).not.toHaveBeenCalled();
+  });
+
+  it("Later を選ぶと空配列を保存してもその回は再表示せず、次の起動で案内する", async () => {
+    mockWindow.showInformationMessage.mockResolvedValueOnce("Later");
+    const updateSetup = register();
+    await Promise.resolve();
+    updateSetup(false);
+    expect(mockWindow.showInformationMessage).toHaveBeenCalledTimes(1);
+    expect(state.update).not.toHaveBeenCalled();
+    register();
+    expect(mockWindow.showInformationMessage).toHaveBeenCalledTimes(2);
   });
 
   it("案内を閉じても自動登録せず、管理画面をキャンセルしても変更しない", async () => {
@@ -177,6 +332,43 @@ describe("メッセージファイルの自動検索と登録", () => {
     expect(mockWindow.showQuickPick).not.toHaveBeenCalled();
     expect(update).not.toHaveBeenCalled();
   });
+
+  it.each([true, false])(
+    "初回のファイル選択で上書きせず設定を新規作成する (作成成功=%s)",
+    async (success) => {
+      const folder = fs.mkdtempSync(path.join(os.tmpdir(), "jmk-settings-"));
+      const relative = jest.spyOn(mockWorkspace, "asRelativePath");
+      try {
+        const uri = { scheme: "file", fsPath: folder };
+        mockWorkspace.workspaceFolders = [{ uri }];
+        mockWorkspace.getWorkspaceFolder.mockReturnValue({ uri });
+        relative.mockImplementation((file) =>
+          path.relative(folder, file.fsPath),
+        );
+        mockWorkspace.applyEdit.mockResolvedValue(success);
+        register();
+        await command("toggleMessageFile", {
+          fsPath: path.join(folder, "custom.properties"),
+        });
+        const [target, options] = mockCreateFile.mock.calls[0];
+        expect(target.fsPath).toBe(
+          path.join(folder, ".vscode", "settings.json"),
+        );
+        expect(options.overwrite).toBe(false);
+        expect(JSON.parse(options.contents.toString())).toEqual({
+          "java-message-key-navigator.propertyFileGlobs": ["custom.properties"],
+        });
+        expect(mockWorkspace.applyEdit).toHaveBeenCalledTimes(1);
+        expect(mockWindow.showErrorMessage).toHaveBeenCalledTimes(
+          success ? 0 : 1,
+        );
+        expect(update).not.toHaveBeenCalled();
+      } finally {
+        relative.mockRestore();
+        fs.rmSync(folder, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("エクスプローラーからファイルを登録・解除する", async () => {
     register();

@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { isMessageFile } from "./utils";
+import { section, updateWorkspaceSetting } from "./workspaceSettings";
 
-const section = "java-message-key-navigator";
 const setting = "propertyFileGlobs";
 const dismissed = "messageFiles.dismissed";
 
@@ -139,9 +139,7 @@ async function manage(action: "pick" | "toggle" | "folder", uri?: vscode.Uri) {
       );
       return;
     }
-    await vscode.workspace
-      .getConfiguration(section)
-      .update(setting, next, vscode.ConfigurationTarget.Workspace);
+    await updateWorkspaceSetting(setting, next);
   } catch (error) {
     void vscode.window.showErrorMessage(
       `Could not configure message files: ${error}`,
@@ -150,11 +148,35 @@ async function manage(action: "pick" | "toggle" | "folder", uri?: vscode.Uri) {
 }
 
 /**
- * Registers message file commands and offers setup when a Java editor becomes
- * active in an unconfigured single-folder workspace.
+ * Recognizes properties files by path even when the editor uses another
+ * language mode.
+ *
+ * @param uri Document URI to check.
+ */
+export function isPropertiesFile(uri: vscode.Uri): boolean {
+  return uri.scheme === "file" && uri.fsPath.endsWith(".properties");
+}
+
+/**
+ * Checks whether the active editor can trigger message file setup.
+ *
+ * @param editor Active editor, if any.
+ */
+function isSetupEditor(editor: vscode.TextEditor | undefined): boolean {
+  const document = editor?.document;
+  return (
+    !!document &&
+    (document.languageId === "java" || isPropertiesFile(document.uri))
+  );
+}
+
+/**
+ * Registers message file commands and offers setup when a Java or .properties
+ * file becomes active in an unconfigured single-folder workspace.
  *
  * @param context Extension context used for subscriptions and workspace state.
  * @param configured Whether message file patterns are already configured.
+ * @returns A callback to update the setup prompt when the pattern list changes.
  */
 export function registerMessageFiles(
   context: vscode.ExtensionContext,
@@ -171,53 +193,69 @@ export function registerMessageFiles(
       manage("folder", uri),
     ),
   );
-  if (
-    configured ||
-    vscode.workspace.workspaceFolders?.length !== 1 ||
-    context.workspaceState.get(dismissed)
-  ) {
-    return;
-  }
+  const { workspaceState } = context;
+  let pending: vscode.Disposable | undefined;
+  let lastPrompt: Thenable<string | undefined> | undefined;
 
-  // Activation may precede the first visible Java editor.
-  if (vscode.window.activeTextEditor?.document.languageId === "java") {
-    offerSetup(context.workspaceState);
-    return;
-  }
-  const listener = vscode.window.onDidChangeActiveTextEditor((editor) => {
-    if (editor?.document.languageId !== "java") {
-      return;
-    }
-    listener.dispose();
-    if (!getPropertyFileGlobs().length) {
-      offerSetup(context.workspaceState);
-    }
-  });
-  context.subscriptions.push(listener);
-}
-
-/**
- * Offers message file selection and remembers a permanent dismissal for the
- * current workspace.
- *
- * @param state Workspace state used to store the dismissal preference.
- */
-function offerSetup(state: vscode.Memento) {
-  const select = "Select Files";
-  const never = "Don't Show Again";
-  void vscode.window
-    .showInformationMessage(
+  /**
+   * Offers setup once per session until a pattern is configured. Ignore
+   * responses to an earlier prompt if the user configured files manually.
+   */
+  const offerSetup = async () => {
+    const select = "Select Files";
+    const hide = "Don't Ask Until Configured";
+    const prompt = vscode.window.showInformationMessage(
       "Select message files to enable Java message previews and validation.",
       select,
       "Later",
-      never,
-    )
-    .then((choice) => {
-      if (choice === select) {
-        return manage("pick");
+      hide,
+    );
+    lastPrompt = prompt;
+    const choice = await prompt;
+    if (prompt !== lastPrompt) {
+      return;
+    }
+    if (choice === select) {
+      await manage("pick");
+    } else if (choice === hide) {
+      await workspaceState.update(dismissed, true);
+    }
+  };
+
+  const updateSetup = (hasPatterns: boolean) => {
+    pending?.dispose();
+    pending = undefined;
+    if (vscode.workspace.workspaceFolders?.length !== 1) {
+      return;
+    }
+    const hidden = workspaceState.get<boolean>(dismissed);
+    if (hasPatterns) {
+      lastPrompt = undefined;
+      if (hidden) {
+        void workspaceState.update(dismissed, undefined);
       }
-      if (choice === never) {
-        return state.update(dismissed, true);
+      return;
+    }
+    if (hidden || lastPrompt) {
+      return;
+    }
+    if (isSetupEditor(vscode.window.activeTextEditor)) {
+      void offerSetup();
+      return;
+    }
+    const listener = vscode.window.onDidChangeActiveTextEditor((editor) => {
+      if (!isSetupEditor(editor)) {
+        return;
+      }
+      listener.dispose();
+      pending = undefined;
+      if (!getPropertyFileGlobs().length) {
+        void offerSetup();
       }
     });
+    pending = listener;
+  };
+  context.subscriptions.push({ dispose: () => pending?.dispose() });
+  updateSetup(configured);
+  return updateSetup;
 }

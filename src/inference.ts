@@ -262,24 +262,30 @@ export function messagePatterns(
 }
 
 /**
- * Yields only literal keys whose call or annotation matches an inferred target.
+ * Yields literal keys from method calls and annotations. For unused-key
+ * searches, include possible references even when another call to the same
+ * method contains ordinary text. Console output never counts as a reference.
  *
  * @param source Java source text to inspect.
- * @param patterns Message patterns inferred for this document.
+ * @param patterns Inferred targets for validation and navigation. Omit for a reference search.
  */
 export function* messageKeys(
   source: string,
-  patterns: MessagePattern[],
+  patterns?: MessagePattern[],
 ): Generator<KeyLiteral> {
-  const targets = new Set(patterns.map((pattern) => pattern.target));
+  const targets =
+    patterns && new Set(patterns.map((pattern) => pattern.target));
   const { calls, attributes } = parseJava(source);
   for (const call of calls) {
-    if (call.key?.value && (call.spring || targets.has(call.target))) {
+    const recognized = targets
+      ? call.spring || targets.has(call.target)
+      : !consoleMethod.test(call.target);
+    if (call.key?.value && recognized) {
       yield call.key;
     }
   }
   for (const { target, key } of attributes) {
-    if (key.value && targets.has(target)) {
+    if (key.value && (!targets || targets.has(target))) {
       yield key;
     }
   }

@@ -18,16 +18,16 @@ const mockWindow: any = {
   showInformationMessage,
   showQuickPick,
   activeTextEditor: undefined,
-  onDidChangeActiveTextEditor: jest.fn((fn) => ({ dispose: jest.fn() })),
+  onDidChangeActiveTextEditor: jest.fn(() => ({ dispose: jest.fn() })),
 };
 const mockWorkspace: any = {
   getConfiguration: jest.fn(),
   findFiles,
   asRelativePath: (uri: { fsPath: string }) => uri.fsPath,
   openTextDocument,
-  onDidOpenTextDocument: jest.fn((fn) => ({ dispose: jest.fn() })),
-  onDidChangeTextDocument: jest.fn((fn) => ({ dispose: jest.fn() })),
-  onDidSaveTextDocument: jest.fn((fn) => ({ dispose: jest.fn() })),
+  onDidOpenTextDocument: jest.fn(() => ({ dispose: jest.fn() })),
+  onDidChangeTextDocument: jest.fn(() => ({ dispose: jest.fn() })),
+  onDidSaveTextDocument: jest.fn(() => ({ dispose: jest.fn() })),
   onDidCloseTextDocument: jest.fn(),
   onDidChangeConfiguration: jest.fn(),
   createFileSystemWatcher: jest.fn(),
@@ -105,7 +105,7 @@ describe("activate", () => {
     mockWorkspace.getConfiguration.mockReturnValue({
       get: jest.fn().mockReturnValue(["messages.properties"]),
     });
-    (utils.loadPropertyDefinitions as jest.Mock).mockResolvedValue(undefined);
+    (utils.loadPropertyDefinitions as jest.Mock).mockResolvedValue(new Map());
     (utils.isExcludedFile as jest.Mock).mockReturnValue(false);
     (PropertyValidator.validateProperties as jest.Mock).mockResolvedValue(
       undefined,
@@ -142,11 +142,15 @@ describe("activate", () => {
       registerCompletionItemProvider.mock.calls.length > 0,
       true,
     );
-    assert.strictEqual(registerCommand.mock.calls.length > 0, true);
+    expect(registerCommand).not.toHaveBeenCalledWith(
+      "java-message-key-navigator.findUnusedMessageKeys",
+      expect.any(Function),
+    );
     expect(createDiagnosticCollection.mock.calls).toEqual([
       ["messages"],
       ["placeholders"],
       ["duplicatePropertyKeys"],
+      ["unusedMessageKeys"],
     ]);
     for (const { value } of createDiagnosticCollection.mock.results) {
       expect(context.subscriptions).toContain(value);

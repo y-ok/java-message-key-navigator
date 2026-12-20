@@ -4,6 +4,9 @@
 !node_modules/@lezer/*/package.json
 !node_modules/@lezer/*/dist/index.cjs
 !node_modules/@lezer/*/LICENSE
+!node_modules/jsonc-parser/package.json
+!node_modules/jsonc-parser/lib/umd/**/*.js
+!node_modules/jsonc-parser/LICENSE.md
 !package.json
 !README.md
 !CHANGELOG.md

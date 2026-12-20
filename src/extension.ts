@@ -5,8 +5,14 @@ import { PropertiesHoverProvider } from "./HoverProvider";
 import { PropertiesQuickFixProvider } from "./PropertiesQuickFixProvider";
 import { validateProperties } from "./PropertyValidator";
 import { validatePlaceholders } from "./diagnostic";
-import { getPropertyFileGlobs, registerMessageFiles } from "./messageFiles";
+import {
+  getPropertyFileGlobs,
+  isPropertiesFile,
+  registerMessageFiles,
+} from "./messageFiles";
 import { initializeOutputChannel, outputChannel } from "./outputChannel";
+import { UnusedMessageKeys } from "./unusedMessageKeys";
+import { affectsUnusedKeys, manageIgnoredKeys } from "./unusedKeySettings";
 import {
   addPropertyKey,
   isExcludedFile,
@@ -160,6 +166,10 @@ export async function activate(
 
   const initialPropertyFileGlobs = getPropertyFileGlobs();
   const selector = { language: "java", scheme: "file" } as const;
+  const propertySelector = {
+    scheme: "file",
+    pattern: "**/*.properties",
+  } as const;
   const propDiagnostics =
     vscode.languages.createDiagnosticCollection("messages");
   const phDiagnostics =
@@ -173,7 +183,14 @@ export async function activate(
     duplicateDiagnostics,
   );
 
-  await loadPropertyDefinitions(initialPropertyFileGlobs, duplicateDiagnostics);
+  const definitions = await loadPropertyDefinitions(
+    initialPropertyFileGlobs,
+    duplicateDiagnostics,
+  );
+  // The user may change warning settings while the file search is running.
+  const unused = new UnusedMessageKeys();
+  context.subscriptions.push(unused.diagnostics);
+  unused.setDefinitions(definitions);
   outputChannel.appendLine("✅ Java Message Key Navigator is now active");
 
   const javaValidationCache = new Map<string, string>();
@@ -227,7 +244,9 @@ export async function activate(
     const propertyFileGlobs = getPropertyFileGlobs();
     const nextSignature = toGlobSignature(propertyFileGlobs);
     if (propertyCacheDirty || propertyGlobSignature !== nextSignature) {
-      await loadPropertyDefinitions(propertyFileGlobs, duplicateDiagnostics);
+      unused.setDefinitions(
+        await loadPropertyDefinitions(propertyFileGlobs, duplicateDiagnostics),
+      );
       propertyGlobSignature = nextSignature;
       propertyCacheDirty = false;
     }
@@ -250,7 +269,8 @@ export async function activate(
     }
 
     const cacheKey = document.uri.fsPath;
-    const fingerprint = computeTextFingerprint(document.getText());
+    const text = document.getText();
+    const fingerprint = computeTextFingerprint(text);
     if (!force && javaValidationCache.get(cacheKey) === fingerprint) {
       return false;
     }
@@ -259,6 +279,9 @@ export async function activate(
 
     if (!propertyFileGlobs.length) {
       return false;
+    }
+    if (force || unused.tracksJava(document.uri)) {
+      unused.updateJava(cacheKey, text);
     }
     await validateProperties(document, propDiagnostics, propertyFileGlobs, {
       reloadPropertyDefinitions: false,
@@ -302,6 +325,7 @@ export async function activate(
     // Rebuild diagnostics from scratch during full-workspace validation.
     propDiagnostics.clear();
     phDiagnostics.clear();
+    unused.begin();
 
     const propertyFileGlobs = await refreshProperties();
 
@@ -348,6 +372,7 @@ export async function activate(
       clearValidationTimer(staleUri);
     }
 
+    await unused.finish();
     outputChannel.appendLine(
       `✅ Validation completed: ${checked} updated, ${skipped} unchanged (${found.size} Java files).`,
     );
@@ -364,6 +389,7 @@ export async function activate(
       for (const fsPath of javaValidationCache.keys()) {
         await validateJavaUri(vscode.Uri.file(fsPath), true);
       }
+      await unused.finish();
     });
   };
 
@@ -373,12 +399,19 @@ export async function activate(
    * @param doc Java document that changed.
    */
   const scheduleAll = (doc: vscode.TextDocument) => {
-    if (doc.languageId !== "java" || isExcludedFile(doc.uri.fsPath)) {
+    if (
+      doc.languageId !== "java" ||
+      (isExcludedFile(doc.uri.fsPath) && !unused.tracksJava(doc.uri))
+    ) {
       return;
     }
     clearValidationTimer(doc.uri);
     const timer = setTimeout(() => {
       validationTimers.delete(doc.uri.fsPath);
+      if (isExcludedFile(doc.uri.fsPath)) {
+        unused.updateJava(doc.uri.fsPath, doc.getText());
+        return;
+      }
       outputChannel.appendLine("🔍 Re-validating properties and placeholders…");
       void validateJavaDocument(doc).catch((err) => {
         outputChannel.appendLine(
@@ -395,6 +428,7 @@ export async function activate(
       selector,
       new FilteredHoverProvider(new PropertiesHoverProvider()),
     ),
+    vscode.languages.registerHoverProvider(propertySelector, unused),
     // Definition provider
     vscode.languages.registerDefinitionProvider(
       selector,
@@ -409,6 +443,9 @@ export async function activate(
           PropertiesQuickFixProvider.providedCodeActionKinds,
       },
     ),
+    vscode.languages.registerCodeActionsProvider(propertySelector, unused, {
+      providedCodeActionKinds: [vscode.CodeActionKind.QuickFix],
+    }),
     // Completion item provider
     vscode.languages.registerCompletionItemProvider(
       selector,
@@ -460,6 +497,29 @@ export async function activate(
     ),
   );
 
+  // Wait for queued file changes before acting on a warning link.
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      UnusedMessageKeys.deleteCommand,
+      (token: unknown) =>
+        queueValidation(() =>
+          unused.handleHover("delete", token, validationTimers),
+        ),
+    ),
+    vscode.commands.registerCommand(
+      UnusedMessageKeys.ignoreCommand,
+      async (token: unknown) => {
+        // Let file events continue to run while the confirmation is open.
+        await validationQueue;
+        await unused.handleHover("ignore", token, validationTimers);
+      },
+    ),
+    vscode.commands.registerCommand(
+      "java-message-key-navigator.manageIgnoredKeys",
+      manageIgnoredKeys,
+    ),
+  );
+
   // Validate all Java files in the workspace.
   context.subscriptions.push(
     vscode.commands.registerCommand(
@@ -475,10 +535,32 @@ export async function activate(
     ),
   );
 
+  /**
+   * Checks selected message files by path, including editors using another
+   * language mode. Wait for any in-progress workspace scan before publishing.
+   *
+   * @param document Document opened or brought to the foreground.
+   */
+  const checkDocument = (document: vscode.TextDocument) => {
+    if (isPropertiesFile(document.uri)) {
+      return queueValidation(async () => {
+        if (!document.isClosed && unused.updateProperties(document)) {
+          await unused.finish();
+        }
+      });
+    }
+    scheduleAll(document);
+  };
+
   // Trigger validation on open, change, save, and active-editor switches.
   context.subscriptions.push(
-    vscode.workspace.onDidOpenTextDocument(scheduleAll),
-    vscode.workspace.onDidChangeTextDocument((e) => scheduleAll(e.document)),
+    vscode.workspace.onDidOpenTextDocument(checkDocument),
+    vscode.workspace.onDidChangeTextDocument((e) => {
+      if (e.contentChanges?.length && e.document.uri.scheme === "file") {
+        unused.updateProperties(e.document);
+      }
+      scheduleAll(e.document);
+    }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
       if (doc.languageId === "java") {
         scheduleAll(doc);
@@ -492,13 +574,17 @@ export async function activate(
       }
     }),
     vscode.window.onDidChangeActiveTextEditor(
-      (ed) => ed?.document && scheduleAll(ed.document),
+      (ed) => ed?.document && checkDocument(ed.document),
     ),
     vscode.workspace.onDidCloseTextDocument((doc) =>
       clearValidationTimer(doc.uri),
     ),
   );
 
+  const updateSetup = registerMessageFiles(
+    context,
+    initialPropertyFileGlobs.length > 0,
+  );
   let propWatcherDisposables: vscode.Disposable[] = [];
 
   /**
@@ -528,12 +614,19 @@ export async function activate(
       const affectsPropertyGlobs = e.affectsConfiguration(
         "java-message-key-navigator.propertyFileGlobs",
       );
+      const resume = affectsUnusedKeys(e) && unused.reloadSettings();
       if (!affectsPropertyGlobs) {
+        if (resume) {
+          void queueValidation(() => unused.finish());
+        }
         return;
       }
+      unused.begin();
       propertyCacheDirty = true;
       propertyGlobSignature = "";
-      createPropWatchers(getPropertyFileGlobs());
+      const globs = getPropertyFileGlobs();
+      createPropWatchers(globs);
+      updateSetup(globs.length > 0);
       void queueValidation(async () => {
         await validateWorkspaceJavaFiles();
       });
@@ -568,6 +661,22 @@ export async function activate(
     }),
   );
 
+  // Include test sources and nonstandard layouts in usage checks.
+  const sourceWatcher = vscode.workspace.createFileSystemWatcher("**/*.java");
+  const refreshSource = (uri: vscode.Uri) =>
+    queueValidation(() => unused.refreshSource(uri));
+  context.subscriptions.push(
+    sourceWatcher,
+    sourceWatcher.onDidCreate(refreshSource),
+    sourceWatcher.onDidChange(refreshSource),
+    sourceWatcher.onDidDelete((uri) =>
+      queueValidation(async () => {
+        clearValidationTimer(uri);
+        unused.updateJava(uri.fsPath);
+      }),
+    ),
+  );
+
   createPropWatchers(initialPropertyFileGlobs);
 
   // Warm the validation cache when a workspace is already open.
@@ -580,8 +689,6 @@ export async function activate(
 
   // Validate the active editor immediately when one is already open.
   if (vscode.window.activeTextEditor) {
-    scheduleAll(vscode.window.activeTextEditor.document);
+    void checkDocument(vscode.window.activeTextEditor.document);
   }
-
-  registerMessageFiles(context, initialPropertyFileGlobs.length > 0);
 }

@@ -13,7 +13,8 @@
   ],
   "activationEvents": [
     "onLanguage:java",
-    "onLanguage:properties"
+    "onLanguage:properties",
+    "workspaceContains:**/*.properties"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -27,6 +28,21 @@
             "type": "string"
           },
           "default": []
+        },
+        "java-message-key-navigator.enableUnusedKeyWarnings": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check for unused message keys. Turning this off stops the check and keeps individually ignored keys."
+        },
+        "java-message-key-navigator.ignoredUnusedKeys": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "default": [],
+          "description": "Exact, case-sensitive message keys to exclude from unused key warnings across all selected files. Wildcards and regular expressions are treated literally."
         }
       }
     },
@@ -39,6 +55,11 @@
       {
         "command": "java-message-key-navigator.manageMessageFiles",
         "title": "Manage Message Files",
+        "category": "Java Message Key Navigator"
+      },
+      {
+        "command": "java-message-key-navigator.manageIgnoredKeys",
+        "title": "Manage Ignored Keys",
         "category": "Java Message Key Navigator"
       },
       {
@@ -113,7 +134,8 @@
   },
   "dependencies": {
     "@lezer/common": "^1.5.7",
-    "@lezer/java": "^1.2.4"
+    "@lezer/java": "^1.2.4",
+    "jsonc-parser": "^3.3.1"
   },
   "overrides": {
     "glob@^10 || ^13": "14.0.9",
