@@ -11,7 +11,7 @@ import {
 /**
  * In-memory cache of resolved message keys and property values.
  */
-let propertyCache: Record<string, string> = {};
+let propertyCache: Record<string, string> = Object.create(null);
 let loadedFiles = new Set<string>();
 
 /**
@@ -25,9 +25,57 @@ export function isMessageFile(uri: vscode.Uri): boolean {
 }
 
 /**
- * Loads each matching file once, replaces the cached values and file paths, and
- * invalidates the shared key index. Later definitions override earlier values
- * for the same key.
+ * Reads property values and key positions together. Within a file the last
+ * definition wins, including when its value is empty.
+ *
+ * @param lines File contents in source order.
+ */
+function parseProperties(lines: string[]) {
+  const entries = new Map<
+    string,
+    { value: string; line: number; start: number }
+  >();
+  lines.forEach((text, line) => {
+    const trimmed = text.trimStart();
+    if (!trimmed || /^[#!]/.test(trimmed)) {
+      return;
+    }
+    const [name, ...parts] = trimmed.split("=");
+    entries.set(name.trimEnd(), {
+      value: parts.join("=").trim(),
+      line,
+      start: text.length - trimmed.length,
+    });
+  });
+  return entries;
+}
+
+/**
+ * Expands patterns in configuration order, sorting the matches within each
+ * pattern by path. Overlapping patterns retain the first match for each file.
+ *
+ * @param globs File patterns in order of priority.
+ */
+async function resolvePropertyFiles(globs: string[]): Promise<vscode.Uri[]> {
+  const files = new Map<string, vscode.Uri>();
+  for (const pattern of globs) {
+    outputChannel.appendLine(`🔍 findFiles pattern: ${pattern}`);
+    const uris = await vscode.workspace.findFiles(pattern);
+    outputChannel.appendLine(
+      `  → found: ${uris.map((u) => u.fsPath).join(", ") || "none"}`,
+    );
+    for (const uri of [...uris].sort((a, b) =>
+      a.fsPath.localeCompare(b.fsPath, "en"),
+    )) {
+      files.set(uri.fsPath, uri);
+    }
+  }
+  return [...files.values()];
+}
+
+/**
+ * Loads each file once and publishes the values and paths together. For each
+ * key the first file defining it takes priority.
  *
  * @param customPropertyGlobs Optional patterns overriding workspace settings.
  */
@@ -47,28 +95,15 @@ export async function loadPropertyDefinitions(
       ? customPropertyGlobs
       : config.get<string[]>("propertyFileGlobs", []);
 
-  // Expand each glob and load every matching properties file.
-  for (const pattern of globs) {
-    outputChannel.appendLine(`🔍 findFiles pattern: ${pattern}`);
-    const uris = await vscode.workspace.findFiles(pattern);
-    outputChannel.appendLine(
-      `  → found: ${uris.map((u) => u.fsPath).join(", ") || "none"}`,
-    );
-    for (const uri of uris) {
-      const fp = uri.fsPath;
-      if (files.has(fp) || !fs.existsSync(fp)) {
-        continue;
-      }
-      files.add(fp);
-      outputChannel.appendLine(`🔄 Loading properties: ${fp}`);
-      const content = fs.readFileSync(fp, "utf-8");
-      content
-        .split(/\r?\n/)
-        .filter((l) => l.trim() && !l.startsWith("#"))
-        .forEach((line) => {
-          const [key, ...valueParts] = line.split("=");
-          values[key.trim()] = valueParts.join("=").trim();
-        });
+  for (const { fsPath } of await resolvePropertyFiles(globs)) {
+    if (!fs.existsSync(fsPath)) {
+      continue;
+    }
+    files.add(fsPath);
+    outputChannel.appendLine(`🔄 Loading properties: ${fsPath}`);
+    const lines = fs.readFileSync(fsPath, "utf-8").split(/\r?\n/);
+    for (const [key, entry] of parseProperties(lines)) {
+      values[key] ??= entry.value;
     }
   }
   propertyCache = values;
@@ -112,7 +147,7 @@ export function getCustomPatterns(documentText = ""): MessagePattern[] {
 }
 
 /**
- * Returns the file path and key range of the first matching definition, or
+ * Returns the file path and key range of the effective definition, or
  * `null` if no configured file defines the key.
  *
  * @param key Property key to locate.
@@ -120,30 +155,22 @@ export function getCustomPatterns(documentText = ""): MessagePattern[] {
 export async function findPropertyLocation(
   key: string,
 ): Promise<{ filePath: string; range: vscode.Range } | null> {
-  const config = vscode.workspace.getConfiguration(
-    "java-message-key-navigator",
-  );
-  const customGlobs = config.get<string[]>("propertyFileGlobs", []);
-  for (const pattern of customGlobs) {
-    const uris = await vscode.workspace.findFiles(pattern);
-    for (const uri of uris) {
-      const fp = uri.fsPath;
-      if (!fs.existsSync(fp)) {
-        continue;
-      }
-      const lines = fs.readFileSync(fp, "utf-8").split(/\r?\n/);
-      const idx = lines.findIndex((l) => l.trim().startsWith(`${key}=`));
-      if (idx !== -1) {
-        const keyStart = lines[idx].indexOf(key);
-        return {
-          filePath: fp,
-          range: new vscode.Range(
-            new vscode.Position(idx, keyStart),
-            new vscode.Position(idx, keyStart + key.length),
-          ),
-        };
-      }
+  for (const { fsPath } of await findPropertiesFiles()) {
+    if (!fs.existsSync(fsPath)) {
+      continue;
     }
+    const lines = fs.readFileSync(fsPath, "utf-8").split(/\r?\n/);
+    const entry = parseProperties(lines).get(key);
+    if (!entry) {
+      continue;
+    }
+    return {
+      filePath: fsPath,
+      range: new vscode.Range(
+        new vscode.Position(entry.line, entry.start),
+        new vscode.Position(entry.line, entry.start + key.length),
+      ),
+    };
   }
   return null;
 }
@@ -158,8 +185,8 @@ export async function findPropertyLocation(
 export async function addPropertyKey(key: string, fileToUse: string) {
   // Resolve a glob or relative path to a concrete properties file.
   let targetPath = fileToUse;
-  if (!path.isAbsolute(fileToUse) || !fs.existsSync(fileToUse)) {
-    const uris = await vscode.workspace.findFiles(fileToUse);
+  if (!path.isAbsolute(fileToUse)) {
+    const uris = await resolvePropertyFiles([fileToUse]);
     if (uris.length === 0) {
       vscode.window.showErrorMessage(
         `❌ Property file not found: ${fileToUse}`,
@@ -182,7 +209,7 @@ export async function addPropertyKey(key: string, fileToUse: string) {
   // Build the list of existing keys, excluding blank lines and comments.
   const keys = allLines
     .map((line) => line.split("=", 1)[0].trim())
-    .filter((k) => k && !k.startsWith("#"));
+    .filter((k) => k && !/^[#!]/.test(k));
 
   // Reject duplicate keys.
   if (keys.includes(key)) {
@@ -194,7 +221,7 @@ export async function addPropertyKey(key: string, fileToUse: string) {
   const keyLineMap = new Map<string, number>();
   allLines.forEach((line, idx) => {
     const rawKey = line.split("=", 1)[0].trim();
-    if (rawKey && !rawKey.startsWith("#") && line.includes("=")) {
+    if (rawKey && !/^[#!]/.test(rawKey) && line.includes("=")) {
       keyLineMap.set(rawKey, idx);
     }
   });
@@ -248,18 +275,13 @@ export async function addPropertyKey(key: string, fileToUse: string) {
 }
 
 /**
- * Returns every `.properties` file matched by the configured globs.
+ * Returns each matching properties file once in lookup order.
  */
 export async function findPropertiesFiles(): Promise<vscode.Uri[]> {
   const globs = vscode.workspace
     .getConfiguration("java-message-key-navigator")
     .get<string[]>("propertyFileGlobs", []);
-  const uris: vscode.Uri[] = [];
-  for (const glob of globs) {
-    const found = await vscode.workspace.findFiles(glob);
-    uris.push(...found);
-  }
-  return uris;
+  return resolvePropertyFiles(globs);
 }
 
 /**
@@ -290,11 +312,9 @@ export async function getMessageValueForKey(
 
   for (const uri of await findPropertiesFiles()) {
     const { lines } = await readPropertiesFile(uri);
-    for (const line of lines) {
-      const m = line.match(/^([^=]+)=(.*)$/);
-      if (m && m[1] === key) {
-        return m[2].trim();
-      }
+    const entry = parseProperties(lines).get(key);
+    if (entry) {
+      return entry.value;
     }
   }
   return undefined;

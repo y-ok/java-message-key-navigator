@@ -211,18 +211,64 @@ describe("utils.ts", () => {
       expect(await findPropertyLocation("unknown")).toBeNull();
     });
 
-    it("複数の検索パターンに対応するファイルを設定順に返す", async () => {
-      globs = ["one.properties", "two.properties"];
-      const uris = globs.map((name) =>
-        vscode.Uri.file(writeFile(name, "key=value")),
-      );
+    it("パターンの設定順を守り、各パターン内はパス順で重複なく全件返す", async () => {
+      globs = ["msg*.properties", "*.properties"];
+      const [first, second, extra] = [
+        "msg1.properties",
+        "msg2.properties",
+        "app.properties",
+      ].map((name) => vscode.Uri.file(writeFile(name, "key=value")));
       (vscode.workspace.findFiles as jest.Mock)
-        .mockResolvedValueOnce([uris[0]])
-        .mockResolvedValueOnce([uris[1]]);
+        .mockResolvedValueOnce([second, first])
+        .mockResolvedValueOnce([first, extra, second]);
 
-      expect(await findPropertiesFiles()).toEqual(uris);
+      expect(await findPropertiesFiles()).toEqual([first, second, extra]);
       expect(vscode.workspace.findFiles).toHaveBeenNthCalledWith(1, globs[0]);
       expect(vscode.workspace.findFiles).toHaveBeenNthCalledWith(2, globs[1]);
+    });
+
+    it("同じファイルに同一キーが複数あれば最後の定義を検索・表示する", async () => {
+      globs = ["app.properties"];
+      const file = writeFile(
+        "app.properties",
+        "key=old\n  key = new=value\n  # key=comment",
+      );
+      findFiles(file);
+
+      expect(await getMessageValueForKey("key")).toBe("new=value");
+      await loadPropertyDefinitions();
+      expect(getAllPropertyKeys()).toEqual(["key"]);
+      expect(getPropertyValue("key")).toBe("new=value");
+      expect(await findPropertyLocation("key")).toEqual({
+        filePath: file,
+        range: new vscode.Range(
+          new vscode.Position(1, 2),
+          new vscode.Position(1, 5),
+        ),
+      });
+    });
+
+    it("異なるファイルの同一キーは最初に設定したファイルを読み込み前後とも優先する", async () => {
+      globs = ["custom.properties", "base.properties"];
+      const custom = writeFile(globs[0], "title=\nhello=Welcome {0}");
+      const base = writeFile(
+        globs[1],
+        "title=Title\nhello=Welcome\nextra=More",
+      );
+      (vscode.workspace.findFiles as jest.Mock).mockImplementation(
+        async (glob: string) => [
+          vscode.Uri.file(glob === globs[0] ? custom : base),
+        ],
+      );
+
+      expect(await getMessageValueForKey("hello")).toBe("Welcome {0}");
+      expect(await getMessageValueForKey("title")).toBe("");
+      await loadPropertyDefinitions();
+      expect(getPropertyValue("hello")).toBe("Welcome {0}");
+      expect(getPropertyValue("title")).toBe("");
+      expect(getPropertyValue("extra")).toBe("More");
+      expect(await getMessageValueForKey("hello")).toBe("Welcome {0}");
+      expect((await findPropertyLocation("hello"))?.filePath).toBe(custom);
     });
 
     it.each([
@@ -276,6 +322,16 @@ describe("utils.ts", () => {
         "❌ Property file not found: " + missing,
       );
       expect(fs.existsSync(missing)).toBe(false);
+    });
+
+    it("選択した絶対パスが消えた場合は再検索して別のファイルに書き込まない", async () => {
+      const missing = path.join(directory, "deleted.properties");
+      await addPropertyKey("newKey", missing);
+      expect(vscode.workspace.findFiles).not.toHaveBeenCalled();
+      expect(vscode.window.showErrorMessage).toHaveBeenCalledWith(
+        "❌ Property file not found: " + missing,
+      );
+      expect(fs.readFileSync(file, "utf8")).toBe("aaa=1\nccc=3");
     });
 
     it("キー重複なら警告を表示しファイルを変更しない", async () => {
@@ -362,36 +418,5 @@ describe("utils.ts", () => {
         ["aaa=1", "bbb=", "ccc=3", ""].join(eol),
       );
     });
-  });
-
-  it("probe multiple files with a key in both", async () => {
-    globs = ["*.properties"];
-    const first = writeFile("one.properties", "k1=first\nk2=two");
-    const last = writeFile(
-      "two.properties",
-      "k1=second\nk3=three\nuser.name = Name",
-    );
-    findFiles(first, last);
-    console.log(
-      "matches",
-      (await findPropertiesFiles()).map((f) => path.basename(f.fsPath)),
-      "before load",
-      await getMessageValueForKey("k1"),
-    );
-    await loadPropertyDefinitions();
-    const location = await findPropertyLocation("k1");
-    console.log(
-      "after load",
-      await getMessageValueForKey("k1"),
-      "hover",
-      getPropertyValue("k1"),
-      "jump",
-      path.basename(location!.filePath),
-    );
-    console.log(
-      "spaces",
-      getPropertyValue("user.name"),
-      await findPropertyLocation("user.name"),
-    );
   });
 });

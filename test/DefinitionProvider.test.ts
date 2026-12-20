@@ -89,6 +89,51 @@ describe("PropertiesDefinitionProvider", () => {
   });
 
   it.each([
+    'audit.write("START002"); audit.write("START001");',
+    '@Trace(from="START001") class A {} @Trace(from="START002") class B {}',
+  ])(
+    "同じ連番に未定義キーがあっても定義済みキーへジャンプする（%s）",
+    async (source) => {
+      fs.writeFileSync(file, "START001=Start\n");
+      expect(
+        await definition(source, source.indexOf("START001")),
+      ).toMatchObject({
+        uri: { fsPath: file },
+        range: new vscode.Range(
+          new vscode.Position(0, 0),
+          new vscode.Position(0, 8),
+        ),
+      });
+      expect(await definition(source, source.indexOf("START002"))).toBeNull();
+    },
+  );
+
+  it("同一パターンの検索順が変わっても値を取得した定義へジャンプする", async () => {
+    const fallback = path.join(directory, "fallback.properties");
+    fs.writeFileSync(fallback, "MSG_KEY=Fallback");
+    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
+      get: () => ["*.properties"],
+    });
+    (vscode.workspace.findFiles as jest.Mock)
+      .mockResolvedValueOnce([vscode.Uri.file(file), vscode.Uri.file(fallback)])
+      .mockResolvedValue([vscode.Uri.file(fallback), vscode.Uri.file(file)]);
+    const text = 'logger.info("MSG_KEY");';
+
+    const result = await definition(text, text.indexOf("MSG_KEY"));
+    expect(utils.getPropertyValue("MSG_KEY")).toBe("Hello");
+    expect(result?.uri.fsPath).toBe(file);
+  });
+
+  it("等号の前後に空白があってもキーの範囲にジャンプする", async () => {
+    fs.writeFileSync(file, "  MSG_KEY  =  Hello");
+    const text = 'logger.info("MSG_KEY");';
+    const result = await definition(text, text.indexOf("MSG_KEY"));
+    expect(result?.range).toEqual(
+      new vscode.Range(new vscode.Position(0, 2), new vscode.Position(0, 9)),
+    );
+  });
+
+  it.each([
     'l|og("MSG_KEY");',
     'log("MSG_KEY"|);',
     'messageSource.getMessage("|", null, locale);',
