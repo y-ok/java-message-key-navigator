@@ -1,14 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import * as vscode from "vscode";
-import { prepareKotlin, sourceExcludes, isGeneratedSource } from "./source";
-import { projectFlow } from "./projectFlow";
 import { messageKeys } from "./inference";
 import { outputChannel } from "./outputChannel";
+import { projectFlow } from "./projectFlow";
+import { isGeneratedSource, prepareKotlin, sourceExcludes } from "./source";
 import { ignoreUnusedKey, unusedKeySettings } from "./unusedKeySettings";
 import { isExcludedFile, messageKeyRanges, type PropertyRanges } from "./utils";
 
 type MessageFile = { uri: vscode.Uri; keys: PropertyRanges };
+type PendingAction = {
+  delete: string;
+  ignore?: string;
+  key: string;
+  version: number;
+  warning: vscode.Diagnostic;
+};
 
 /**
  * Returns open local files, ignoring virtual documents such as Git diffs.
@@ -60,13 +67,11 @@ export class UnusedMessageKeys
     "java-message-key-navigator.ignoreUnusedMessageKey";
   private readonly hoverLinks = new WeakMap<
     vscode.TextDocument,
-    {
-      delete: string;
-      ignore: string;
-      key: string;
-      version: number;
-      warning: vscode.Diagnostic;
-    }
+    PendingAction
+  >();
+  private readonly quickFixes = new WeakMap<
+    vscode.TextDocument,
+    PendingAction
   >();
   private settings = unusedKeySettings();
   private scanVersion = 0;
@@ -83,6 +88,29 @@ export class UnusedMessageKeys
   private readonly failed = new Set<string>();
   private ready = false;
   private canHideHover?: boolean;
+
+  /**
+   * Shares pending editor changes with both deletion entry points.
+   *
+   * @param pendingSources Documents waiting for validation.
+   */
+  constructor(private readonly pendingSources: ReadonlyMap<string, unknown>) {}
+
+  /**
+   * Refreshes references edited since the last scan before offering a deletion.
+   *
+   * @param files Local documents that may still have pending source edits.
+   */
+  private refreshPendingSources(files: readonly vscode.TextDocument[]) {
+    for (const source of files) {
+      if (
+        this.pendingSources.has(source.uri.fsPath) &&
+        this.tracksSource(source.uri)
+      ) {
+        this.updateSource(source.uri.fsPath, source.getText());
+      }
+    }
+  }
 
   /**
    * Replaces the selected definitions, preserving unsaved editor content.
@@ -455,31 +483,23 @@ export class UnusedMessageKeys
    *
    * @param action Hover link that was clicked.
    * @param token Single-use identifier for this action.
-   * @param pendingSources Paths of source documents scheduled for validation.
    */
-  async handleHover(
-    action: "delete" | "ignore",
-    token: unknown,
-    pendingSources: ReadonlyMap<string, unknown>,
-  ) {
+  async handleHover(action: "delete" | "ignore", token: unknown) {
     const files = openFiles();
     for (const document of files) {
-      const link = this.hoverLinks.get(document);
+      const actions =
+        action === "delete" && this.quickFixes.get(document)?.delete === token
+          ? this.quickFixes
+          : this.hoverLinks;
+      const link = actions.get(document);
       if (!link || link[action] !== token) {
         continue;
       }
-      this.hoverLinks.delete(document);
+      actions.delete(document);
       if (document.version !== link.version) {
         return;
       }
-      for (const source of files) {
-        if (
-          pendingSources.has(source.uri.fsPath) &&
-          this.tracksSource(source.uri)
-        ) {
-          this.updateSource(source.uri.fsPath, source.getText());
-        }
-      }
+      this.refreshPendingSources(files);
       if (action === "ignore") {
         const isCurrent = () =>
           !document.isClosed &&
@@ -530,6 +550,8 @@ export class UnusedMessageKeys
     if (!warning) {
       return [];
     }
+    const files = openFiles();
+    this.refreshPendingSources(files);
     const deletion = this.deletionFor(document, warning);
     if (!deletion) {
       return [];
@@ -539,7 +561,24 @@ export class UnusedMessageKeys
       vscode.CodeActionKind.QuickFix,
     );
     action.diagnostics = [warning];
-    action.edit = deletion.edit;
+    // An open source can gain a reference while the quick-fix menu is open.
+    // In that case defer the edit until the command rechecks the warning.
+    if (files.some((file) => this.tracksSource(file.uri))) {
+      const token = randomUUID();
+      this.quickFixes.set(document, {
+        delete: token,
+        version: document.version,
+        warning,
+        key: deletion.key,
+      });
+      action.command = {
+        command: UnusedMessageKeys.deleteCommand,
+        title: action.title,
+        arguments: [token],
+      };
+    } else {
+      action.edit = deletion.edit;
+    }
     return [action];
   }
 }

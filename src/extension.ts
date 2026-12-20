@@ -209,7 +209,8 @@ export async function activate(
     duplicateDiagnostics,
   );
   // The user may change warning settings while the file search is running.
-  const unused = new UnusedMessageKeys();
+  const validationTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  const unused = new UnusedMessageKeys(validationTimers);
   context.subscriptions.push(unused.diagnostics);
   unused.setDefinitions(definitions);
   projectFlow.reset();
@@ -219,7 +220,6 @@ export async function activate(
   outputChannel.appendLine("✅ Java Message Key Navigator is now active");
 
   const sourceValidationCache = new Map<string, string>();
-  const validationTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let propertyCacheDirty = false;
   let propertyGlobSignature = toGlobSignature(initialPropertyFileGlobs);
   let validationQueue: Promise<void> = Promise.resolve();
@@ -600,16 +600,14 @@ export async function activate(
     vscode.commands.registerCommand(
       UnusedMessageKeys.deleteCommand,
       (token: unknown) =>
-        queueValidation(() =>
-          unused.handleHover("delete", token, validationTimers),
-        ),
+        queueValidation(() => unused.handleHover("delete", token)),
     ),
     vscode.commands.registerCommand(
       UnusedMessageKeys.ignoreCommand,
       async (token: unknown) => {
         // Let file events continue to run while the confirmation is open.
         await validationQueue;
-        await unused.handleHover("ignore", token, validationTimers);
+        await unused.handleHover("ignore", token);
       },
     ),
     vscode.commands.registerCommand(

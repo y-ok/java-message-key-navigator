@@ -1355,6 +1355,63 @@ describe("activate cache/index behavior (additional cases)", () => {
         expect(executeCommand).not.toHaveBeenCalled();
       });
 
+      it.each([true, false])(
+        "削除候補を表示した後の Java の参照を実行時にも確認する（参照追加 %s）",
+        async (added) => {
+          const doc = propertiesDoc("MSG001=Message\n");
+          let text = "class Service {}";
+          const source = makeJavaDoc(java, () => text);
+          mockWorkspace.textDocuments = [doc, source];
+          await activate(context);
+          await getCommandHandler(command)();
+          const [warning] = unused.get(file)!;
+          const [, provider] = registerCodeActionsProvider.mock.calls.find(
+            ([selector]) => selector.pattern === "**/*.properties",
+          )!;
+          const [fix] = provider.provideCodeActions(doc, warning.range, {
+            diagnostics: [warning],
+          });
+          expect(fix.edit).toBeUndefined();
+          const execute = getCommandHandler(fix.command.command);
+          jest.useFakeTimers();
+          try {
+            if (added) {
+              text = 'class Service { void run() { log("MSG001"); } }';
+              onChangeDocCb?.({ document: source, contentChanges: [{ text }] });
+            }
+            await execute(...fix.command.arguments);
+            await execute(...fix.command.arguments);
+            expect(applyEdit).toHaveBeenCalledTimes(added ? 0 : 1);
+          } finally {
+            jest.useRealTimers();
+          }
+        },
+      );
+
+      it("再検証待ちの Java で参照されたキーをクイック修正の削除候補から除く", async () => {
+        const raw = "MSG001=First\nSECOND=Other\n";
+        fs.writeFileSync(file, raw);
+        let text = "class Service {}";
+        const source = makeJavaDoc(java, () => text);
+        mockWorkspace.textDocuments = [propertiesDoc(raw), source];
+        await activate(context);
+        await getCommandHandler(command)();
+        const [first, second] = unused.get(file)!;
+        findFiles.mockClear();
+        jest.useFakeTimers();
+        try {
+          text = 'class Service { void run() { log("MSG001"); } }';
+          onChangeDocCb?.({ document: source, contentChanges: [{ text }] });
+          expect(actions(raw, first)).toEqual([]);
+          expect(actions(raw, second)).toHaveLength(1);
+          expect(unused.get(file)).toEqual([second]);
+          expect(findFiles).not.toHaveBeenCalled();
+          expect(applyEdit).not.toHaveBeenCalled();
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
       it("編集中の値を検索なしで更新し、未保存のまま閉じたらディスクの値を復元する", async () => {
         const other = path.join(directory, "fallback.properties");
         fs.writeFileSync(other, "MSG001=Fallback\nSECOND=Another\n");
