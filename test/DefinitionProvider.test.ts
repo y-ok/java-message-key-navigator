@@ -1,183 +1,107 @@
-/**
- * test/DefinitionProvider.test.ts
- */
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
+import * as vscode from "vscode";
 import { PropertiesDefinitionProvider } from "../src/DefinitionProvider";
 import * as utils from "../src/utils";
 
-// outputChannelモック
 jest.mock("../src/outputChannel", () => ({
-  __esModule: true,
   outputChannel: { appendLine: jest.fn() },
 }));
 
-// utilsモック
-jest.mock("../src/utils", () => {
-  const actual = jest.requireActual("../src/utils");
-  return {
-    ...actual,
-    getCustomPatterns: jest.fn(),
-    loadPropertyDefinitions: jest.fn(),
-    findPropertyLocation: jest.fn(),
-  };
-});
-
-// vscode完全モック（Uri.file含む）
 jest.mock("vscode", () => ({
-  __esModule: true,
   workspace: {
     getConfiguration: jest.fn(),
+    findFiles: jest.fn(),
   },
-  Uri: {
-    file: (path: string) => ({ fsPath: path }),
-  },
+  Uri: { file: (fsPath: string) => ({ fsPath }) },
   Position: class {
-    constructor(public line: number, public character: number) {}
+    constructor(
+      public line: number,
+      public character: number,
+    ) {}
   },
   Location: class {
-    constructor(public uri: any, public range: any) {
-      this.uri = uri;
-      this.range = range;
-    }
+    constructor(
+      public uri: vscode.Uri,
+      public range: vscode.Range,
+    ) {}
   },
   Range: class {
-    constructor(public start: any, public end: any) {}
+    constructor(
+      public start: vscode.Position,
+      public end: vscode.Position,
+    ) {}
   },
 }));
 
-import * as vscode from "vscode";
-
 describe("PropertiesDefinitionProvider", () => {
-  let provider: PropertiesDefinitionProvider;
-  let doc: any;
-  let position: any;
+  const provider = new PropertiesDefinitionProvider();
+  let directory: string;
+  let file: string;
 
   beforeEach(() => {
-    jest.clearAllMocks();
-    provider = new PropertiesDefinitionProvider();
-    doc = {
-      getText: jest.fn(),
-      offsetAt: jest.fn(),
-    };
-    position = { line: 0, character: 0 };
-  });
-
-  it("正常系: ジャンプ先が見つかる場合、Locationが返る", async () => {
-    const text = 'log("MSG_KEY");';
-    (doc.getText as jest.Mock).mockReturnValue(text);
-    (doc.offsetAt as jest.Mock).mockReturnValue(5 + 1);
-
-    const regex = /log\("([^"]+)"\)/g;
-    (utils.getCustomPatterns as jest.Mock).mockReturnValue([regex]);
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), "jmk-definition-"));
+    file = path.join(directory, "application.properties");
+    fs.writeFileSync(file, "OTHER=Other\n  MSG_KEY=Hello\n");
     (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
-      get: () => [],
+      get: () => ["application.properties"],
     });
-
-    (utils.findPropertyLocation as jest.Mock).mockResolvedValue({
-      filePath: "/foo/bar.properties",
-      range: new vscode.Range(
-        new vscode.Position(3, 5),
-        new vscode.Position(3, 12)
-      ),
-    });
-
-    const res = await provider.provideDefinition(doc as any, position);
-    expect(res).toBeInstanceOf(vscode.Location);
-
-    // ★ nullチェック (TypeScript型安全＋実行時ガード)
-    if (!res) {
-      fail("Location expected, but got null");
-    }
-
-    expect(res.uri.fsPath).toBe("/foo/bar.properties");
-    expect(res.range.start.line).toBe(3);
-    expect(res.range.start.character).toBe(5);
-    expect(res.range.end.line).toBe(3);
-    expect(res.range.end.character).toBe(12);
-  });
-
-  it("異常系: ジャンプ先が見つからない場合、nullが返る", async () => {
-    const text = 'log("NOT_FOUND");';
-    (doc.getText as jest.Mock).mockReturnValue(text);
-    (doc.offsetAt as jest.Mock).mockReturnValue(5 + 1);
-
-    const regex = /log\("([^"]+)"\)/g;
-    (utils.getCustomPatterns as jest.Mock).mockReturnValue([regex]);
-    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
-      get: () => [],
-    });
-    (utils.findPropertyLocation as jest.Mock).mockResolvedValue(null);
-
-    const res = await provider.provideDefinition(doc as any, position);
-    expect(res).toBeNull();
-  });
-
-  it("異常系: キーマッチしてもカーソルが範囲外ならスキップされnull", async () => {
-    const text = 'log("SKIP_KEY");';
-    (doc.getText as jest.Mock).mockReturnValue(text);
-    (doc.offsetAt as jest.Mock).mockReturnValue(1); // 範囲外
-
-    const regex = /log\("([^"]+)"\)/g;
-    (utils.getCustomPatterns as jest.Mock).mockReturnValue([regex]);
-    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
-      get: () => [],
-    });
-
-    const res = await provider.provideDefinition(doc as any, position);
-    expect(res).toBeNull();
-    expect(utils.findPropertyLocation).not.toHaveBeenCalled();
-  });
-
-  it("異常系: キーマッチしない場合もnull", async () => {
-    const text = 'foo("NO_MATCH");';
-    (doc.getText as jest.Mock).mockReturnValue(text);
-    (doc.offsetAt as jest.Mock).mockReturnValue(5);
-
-    (utils.getCustomPatterns as jest.Mock).mockReturnValue([
-      /log\("([^"]+)"\)/g,
+    (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
+      vscode.Uri.file(file),
     ]);
-    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
-      get: () => [],
-    });
-
-    const res = await provider.provideDefinition(doc as any, position);
-    expect(res).toBeNull();
-    expect(utils.findPropertyLocation).not.toHaveBeenCalled();
   });
 
-  it("異常系: key が空文字列だと continue され findPropertyLocation が呼ばれず null を返す", async () => {
-    const text = 'log("")';
-    (doc.getText as jest.Mock).mockReturnValue(text);
-    // offsetAt は何でもよい (continue 前にキー空チェック)
-    (doc.offsetAt as jest.Mock).mockReturnValue(0);
-
-    // 空文字列もキャプチャできる regex
-    const regex = /log\("([^"]*)"\)/g;
-    (utils.getCustomPatterns as jest.Mock).mockReturnValue([regex]);
-    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
-      get: () => [],
-    });
-
-    const res = await provider.provideDefinition(doc as any, position);
-    expect(res).toBeNull();
-    // findPropertyLocation は一度も呼ばれないはず
-    expect(utils.findPropertyLocation).not.toHaveBeenCalled();
+  afterEach(() => {
+    jest.restoreAllMocks();
+    fs.rmSync(directory, { recursive: true, force: true });
   });
 
-  it("異常系: key はマッチするが offset が終了位置より大きく continue されnull", async () => {
-    const text = 'log("ABC")';
-    (doc.getText as jest.Mock).mockReturnValue(text);
-    // match.index=0, key="ABC", start=5,end=8 → offset を 9 にして end を超える
-    (doc.offsetAt as jest.Mock).mockReturnValue(9);
+  function definition(text: string, offset: number) {
+    const document = {
+      getText: () => text,
+      offsetAt: (position: vscode.Position) => position.character,
+    } as vscode.TextDocument;
+    return provider.provideDefinition(document, new vscode.Position(0, offset));
+  }
 
-    const regex = /log\("([^"]+)"\)/g;
-    (utils.getCustomPatterns as jest.Mock).mockReturnValue([regex]);
-    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
-      get: () => [],
-    });
-    // findPropertyLocation が呼ばれないことを検証したいので返り値不要
-
-    const res = await provider.provideDefinition(doc as any, position);
-    expect(res).toBeNull();
-    expect(utils.findPropertyLocation).not.toHaveBeenCalled();
+  it.each([
+    'logger.info("MSG_KEY");',
+    'messageSource.getMessage("MSG_KEY", null, locale);',
+    '@pkg.Label(start="OTHER", end="MSG_KEY") class A {}',
+  ])("キーに対応するファイルと定義範囲を返す（%s）", async (text) => {
+    const result = await definition(text, text.indexOf("MSG_KEY") + 2);
+    expect(result).toBeInstanceOf(vscode.Location);
+    expect(result?.uri.fsPath).toBe(file);
+    expect(result?.range).toEqual(
+      new vscode.Range(new vscode.Position(1, 2), new vscode.Position(1, 9)),
+    );
   });
+
+  it("プロパティファイルの更新後は新しい定義にジャンプする", async () => {
+    const text = 'messageSource.getMessage("NEW", null, locale);';
+    const offset = text.indexOf("NEW");
+    expect(await definition(text, offset)).toBeNull();
+    fs.appendFileSync(file, "NEW=New message\n");
+    expect((await definition(text, offset))?.range.start).toEqual(
+      new vscode.Position(2, 0),
+    );
+  });
+
+  it.each([
+    'l|og("MSG_KEY");',
+    'log("MSG_KEY"|);',
+    'messageSource.getMessage("|", null, locale);',
+    'System.out.println("M|SG_KEY");',
+    '/* log("M|SG_KEY"); */ log("MSG_KEY");',
+    'log("OTHER", "M|SG_KEY");',
+  ])(
+    "キーの範囲外や対象外の式では定義を検索せずに null を返す（%s）",
+    async (source) => {
+      const lookup = jest.spyOn(utils, "findPropertyLocation");
+      const offset = source.indexOf("|");
+      expect(await definition(source.replace("|", ""), offset)).toBeNull();
+      expect(lookup).not.toHaveBeenCalled();
+    },
+  );
 });

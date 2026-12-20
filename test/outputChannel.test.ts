@@ -1,5 +1,3 @@
-// test/outputChannel.test.ts
-
 /**
  * 1) 最初に vscode モックを定義（jest.mock はファイル先頭で自動的に hoist されます）
  */
@@ -56,7 +54,7 @@ describe("initializeOutputChannel", () => {
     // メッセージにタイトルが含まれているか
     assert.ok(
       messages.some((m) => m.includes("Java Message Key Navigator")),
-      `Expected title log, got ${JSON.stringify(messages)}`
+      `Expected title log, got ${JSON.stringify(messages)}`,
     );
   });
 

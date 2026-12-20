@@ -1,17 +1,17 @@
-import { getPropertyFileGlobs, registerMessageFiles } from "./messageFiles";
 import * as vscode from "vscode";
+import { MessageKeyCompletionProvider } from "./CompletionProvider";
 import { PropertiesDefinitionProvider } from "./DefinitionProvider";
 import { PropertiesHoverProvider } from "./HoverProvider";
 import { PropertiesQuickFixProvider } from "./PropertiesQuickFixProvider";
-import { MessageKeyCompletionProvider } from "./CompletionProvider";
 import { validateProperties } from "./PropertyValidator";
 import { validatePlaceholders } from "./diagnostic";
-import {
-  loadPropertyDefinitions,
-  isExcludedFile,
-  addPropertyKey,
-} from "./utils";
+import { getPropertyFileGlobs, registerMessageFiles } from "./messageFiles";
 import { initializeOutputChannel, outputChannel } from "./outputChannel";
+import {
+  addPropertyKey,
+  isExcludedFile,
+  loadPropertyDefinitions,
+} from "./utils";
 
 /**
  * Include glob used when validating Java sources across the workspace.
@@ -40,7 +40,7 @@ class FilteredHoverProvider implements vscode.HoverProvider {
   provideHover(
     document: vscode.TextDocument,
     position: vscode.Position,
-    token: vscode.CancellationToken
+    token: vscode.CancellationToken,
   ): vscode.ProviderResult<vscode.Hover> {
     if (isExcludedFile(document.uri.fsPath)) {
       return undefined;
@@ -65,7 +65,7 @@ class FilteredDefinitionProvider implements vscode.DefinitionProvider {
   provideDefinition(
     document: vscode.TextDocument,
     position: vscode.Position,
-    token: vscode.CancellationToken
+    token: vscode.CancellationToken,
   ): vscode.ProviderResult<vscode.Definition | vscode.LocationLink[]> {
     if (isExcludedFile(document.uri.fsPath)) {
       return undefined;
@@ -92,7 +92,7 @@ class FilteredQuickFixProvider implements vscode.CodeActionProvider {
     document: vscode.TextDocument,
     range: vscode.Range | vscode.Selection,
     context: vscode.CodeActionContext,
-    token: vscode.CancellationToken
+    token: vscode.CancellationToken,
   ): vscode.ProviderResult<(vscode.CodeAction | vscode.Command)[]> {
     if (isExcludedFile(document.uri.fsPath)) {
       return [];
@@ -119,7 +119,7 @@ class FilteredCompletionProvider implements vscode.CompletionItemProvider {
     document: vscode.TextDocument,
     position: vscode.Position,
     token: vscode.CancellationToken,
-    context: vscode.CompletionContext
+    context: vscode.CompletionContext,
   ): vscode.ProviderResult<vscode.CompletionItem[] | vscode.CompletionList> {
     if (isExcludedFile(document.uri.fsPath)) {
       return undefined;
@@ -134,17 +134,21 @@ class FilteredCompletionProvider implements vscode.CompletionItemProvider {
  * @param context Extension context used to register subscriptions.
  */
 export async function activate(
-  context: vscode.ExtensionContext & { secrets?: any }
+  context: vscode.ExtensionContext & { secrets?: any },
 ) {
   initializeOutputChannel();
 
   /**
-   * Converts a list of globs into a stable cache signature.
+   * Builds an order-sensitive signature for the property file patterns.
+   *
+   * @param globs Property file patterns in configuration order.
    */
   const toGlobSignature = (globs: string[]): string => globs.join("\u0000");
 
   /**
-   * Computes a compact fingerprint for a Java document's current text.
+   * Computes a fingerprint used to skip validation of unchanged Java documents.
+   *
+   * @param text Current Java source text.
    */
   const computeTextFingerprint = (text: string): string => {
     let hash = 0;
@@ -173,7 +177,9 @@ export async function activate(
   let validationQueue: Promise<void> = Promise.resolve();
 
   /**
-   * Serializes validation work so concurrent events do not race.
+   * Runs a validation task after earlier queued tasks have finished.
+   *
+   * @param task Validation work to append to the queue.
    */
   const queueValidation = (task: () => Promise<void>) => {
     validationQueue = validationQueue.then(task).catch((err) => {
@@ -183,25 +189,34 @@ export async function activate(
   };
 
   /**
-   * Clears both diagnostic collections for a single URI.
+   * Clears key and placeholder diagnostics for a Java document.
+   *
+   * @param uri Document whose diagnostics should be removed.
    */
   const clearDiagnosticsForUri = (uri: vscode.Uri) => {
-    propDiagnostics.delete?.(uri);
-    phDiagnostics.delete?.(uri);
+    propDiagnostics.delete(uri);
+    phDiagnostics.delete(uri);
   };
 
   /**
-   * Cancels any pending debounce timer for the given document URI.
+   * Cancels pending validation for a Java document.
+   *
+   * @param uri Document whose validation timer should be cleared.
    */
   const clearValidationTimer = (uri: vscode.Uri) => {
     const cacheKey = uri.fsPath;
     const timer = validationTimers.get(cacheKey);
-    if (!timer) {return;}
+    if (!timer) {
+      return;
+    }
     clearTimeout(timer);
     validationTimers.delete(cacheKey);
   };
 
-  /** Reload changed settings before validating a document or a workspace. */
+  /**
+   * Reloads property definitions when a file or the configured patterns change
+   * and returns the current patterns.
+   */
   const refreshProperties = async () => {
     const propertyFileGlobs = getPropertyFileGlobs();
     const nextSignature = toGlobSignature(propertyFileGlobs);
@@ -214,27 +229,31 @@ export async function activate(
   };
 
   /**
-   * Validates one Java document and updates the cache if its fingerprint changed.
+   * Validates keys and placeholders in an eligible Java document and returns
+   * whether validation ran.
+   *
+   * @param document Java document to validate.
+   * @param force Whether to revalidate an unchanged document.
    */
   const validateJavaDocument = async (
     document: vscode.TextDocument,
-    force = false
+    force = false,
   ): Promise<boolean> => {
     if (document.languageId !== "java" || isExcludedFile(document.uri.fsPath)) {
       return false;
     }
 
     const cacheKey = document.uri.fsPath;
-    const text =
-      typeof document.getText === "function" ? document.getText() : "";
-    const fingerprint = computeTextFingerprint(text);
+    const fingerprint = computeTextFingerprint(document.getText());
     if (!force && javaValidationCache.get(cacheKey) === fingerprint) {
       return false;
     }
 
     const propertyFileGlobs = await refreshProperties();
 
-    if (!propertyFileGlobs.length) {return false;}
+    if (!propertyFileGlobs.length) {
+      return false;
+    }
     await validateProperties(document, propDiagnostics, propertyFileGlobs, {
       reloadPropertyDefinitions: false,
     });
@@ -244,7 +263,10 @@ export async function activate(
   };
 
   /**
-   * Opens and validates a Java file from its URI.
+   * Opens an eligible Java file and returns whether validation ran.
+   *
+   * @param uri Java file to open.
+   * @param force Whether to revalidate an unchanged document.
    */
   const validateJavaUri = async (uri: vscode.Uri, force = false) => {
     if (!uri.fsPath.endsWith(".java") || isExcludedFile(uri.fsPath)) {
@@ -254,13 +276,16 @@ export async function activate(
       const document = await vscode.workspace.openTextDocument(uri);
       return await validateJavaDocument(document, force);
     } catch (err) {
-      outputChannel.appendLine(`[Error] Failed to validate ${uri.fsPath}: ${err}`);
+      outputChannel.appendLine(
+        `[Error] Failed to validate ${uri.fsPath}: ${err}`,
+      );
       return false;
     }
   };
 
   /**
-   * Revalidates every in-scope Java source file in the workspace.
+   * Rebuilds diagnostics for eligible Java files and returns the counts of
+   * checked, skipped, and discovered files.
    */
   const validateWorkspaceJavaFiles = async (): Promise<{
     checked: number;
@@ -280,7 +305,7 @@ export async function activate(
     }
     const files = await vscode.workspace.findFiles(
       JAVA_INCLUDE_PATTERN,
-      JAVA_EXCLUDE_PATTERN
+      JAVA_EXCLUDE_PATTERN,
     );
 
     const found = new Set<string>();
@@ -295,11 +320,14 @@ export async function activate(
       try {
         const document = await vscode.workspace.openTextDocument(file);
         const updated = await validateJavaDocument(document, true);
-        if (updated) {checked++;}
-        else {skipped++;}
+        if (updated) {
+          checked++;
+        } else {
+          skipped++;
+        }
       } catch (err) {
         outputChannel.appendLine(
-          `[Error] Failed to validate ${file.fsPath}: ${err}`
+          `[Error] Failed to validate ${file.fsPath}: ${err}`,
         );
       }
     }
@@ -315,13 +343,13 @@ export async function activate(
     }
 
     outputChannel.appendLine(
-      `✅ Validation completed: ${checked} updated, ${skipped} unchanged (${found.size} Java files).`
+      `✅ Validation completed: ${checked} updated, ${skipped} unchanged (${found.size} Java files).`,
     );
     return { checked, skipped, total: found.size };
   };
 
   /**
-   * Revalidates Java files already known to the cache after property changes.
+   * Reloads property definitions and forces validation of cached Java files.
    */
   const revalidateOnPropChange = () => {
     propertyCacheDirty = true;
@@ -334,7 +362,9 @@ export async function activate(
   };
 
   /**
-   * Debounces validation for a single Java document.
+   * Schedules validation after the document has been idle for 500 milliseconds.
+   *
+   * @param doc Java document that changed.
    */
   const scheduleAll = (doc: vscode.TextDocument) => {
     if (doc.languageId !== "java" || isExcludedFile(doc.uri.fsPath)) {
@@ -345,7 +375,9 @@ export async function activate(
       validationTimers.delete(doc.uri.fsPath);
       outputChannel.appendLine("🔍 Re-validating properties and placeholders…");
       void validateJavaDocument(doc).catch((err) => {
-        outputChannel.appendLine(`[Error] Failed to validate ${doc.uri.fsPath}: ${err}`);
+        outputChannel.appendLine(
+          `[Error] Failed to validate ${doc.uri.fsPath}: ${err}`,
+        );
       });
     }, 500);
     validationTimers.set(doc.uri.fsPath, timer);
@@ -355,12 +387,12 @@ export async function activate(
     // Hover provider
     vscode.languages.registerHoverProvider(
       selector,
-      new FilteredHoverProvider(new PropertiesHoverProvider())
+      new FilteredHoverProvider(new PropertiesHoverProvider()),
     ),
     // Definition provider
     vscode.languages.registerDefinitionProvider(
       selector,
-      new FilteredDefinitionProvider(new PropertiesDefinitionProvider())
+      new FilteredDefinitionProvider(new PropertiesDefinitionProvider()),
     ),
     // Code action provider (Quick Fix)
     vscode.languages.registerCodeActionsProvider(
@@ -369,13 +401,13 @@ export async function activate(
       {
         providedCodeActionKinds:
           PropertiesQuickFixProvider.providedCodeActionKinds,
-      }
+      },
     ),
     // Completion item provider
     vscode.languages.registerCompletionItemProvider(
       selector,
       new FilteredCompletionProvider(new MessageKeyCompletionProvider()),
-      '"'
+      '"',
     ),
     // Quick Fix command handler
     vscode.commands.registerCommand(
@@ -384,7 +416,7 @@ export async function activate(
         const globs = getPropertyFileGlobs();
         if (globs.length === 0) {
           vscode.window.showWarningMessage(
-            "No propertyFileGlobs defined in settings."
+            "No propertyFileGlobs defined in settings.",
           );
           return;
         }
@@ -392,11 +424,13 @@ export async function activate(
         const uris = new Map<string, vscode.Uri>();
         for (const glob of globs) {
           const found = await vscode.workspace.findFiles(glob);
-          for (const uri of found) {uris.set(uri.fsPath, uri);}
+          for (const uri of found) {
+            uris.set(uri.fsPath, uri);
+          }
         }
         if (uris.size === 0) {
           vscode.window.showWarningMessage(
-            "No properties files found matching propertyFileGlobs."
+            "No properties files found matching propertyFileGlobs.",
           );
           return;
         }
@@ -416,8 +450,8 @@ export async function activate(
         await addPropertyKey(key, selected.uri.fsPath);
 
         await revalidateOnPropChange();
-      }
-    )
+      },
+    ),
   );
 
   // Validate all Java files in the workspace.
@@ -428,11 +462,11 @@ export async function activate(
         await queueValidation(async () => {
           const { checked } = await validateWorkspaceJavaFiles();
           vscode.window.showInformationMessage(
-            `✅ Validation completed for ${checked} Java files`
+            `✅ Validation completed for ${checked} Java files`,
           );
         });
-      }
-    )
+      },
+    ),
   );
 
   // Trigger validation on open, change, save, and active-editor switches.
@@ -444,33 +478,32 @@ export async function activate(
         scheduleAll(doc);
         return;
       }
-      if (doc.languageId === "properties" || doc.uri.fsPath.endsWith(".properties")) {
+      if (
+        doc.languageId === "properties" ||
+        doc.uri.fsPath.endsWith(".properties")
+      ) {
         void revalidateOnPropChange();
       }
     }),
     vscode.window.onDidChangeActiveTextEditor(
-      (ed) => ed?.document && scheduleAll(ed.document)
-    )
+      (ed) => ed?.document && scheduleAll(ed.document),
+    ),
+    vscode.workspace.onDidCloseTextDocument((doc) =>
+      clearValidationTimer(doc.uri),
+    ),
   );
-
-  if (typeof vscode.workspace.onDidCloseTextDocument === "function") {
-    context.subscriptions.push(
-      vscode.workspace.onDidCloseTextDocument((doc) =>
-        clearValidationTimer(doc.uri)
-      )
-    );
-  }
 
   let propWatcherDisposables: vscode.Disposable[] = [];
 
   /**
-   * Recreates file watchers for every configured properties glob.
+   * Replaces the property file watchers when the configured patterns change.
+   *
+   * @param globs Property file patterns to watch for changes.
    */
   const createPropWatchers = (globs: string[]) => {
-    if (typeof vscode.workspace.createFileSystemWatcher !== "function") {
-      return;
+    for (const d of propWatcherDisposables) {
+      d.dispose();
     }
-    for (const d of propWatcherDisposables) {d.dispose();}
     propWatcherDisposables = [];
     for (const glob of globs) {
       const w = vscode.workspace.createFileSystemWatcher(glob);
@@ -478,68 +511,61 @@ export async function activate(
         w,
         w.onDidCreate(revalidateOnPropChange),
         w.onDidChange(revalidateOnPropChange),
-        w.onDidDelete(revalidateOnPropChange)
+        w.onDidDelete(revalidateOnPropChange),
       );
     }
     context.subscriptions.push(...propWatcherDisposables);
   };
 
-  if (typeof vscode.workspace.onDidChangeConfiguration === "function") {
-    context.subscriptions.push(
-      vscode.workspace.onDidChangeConfiguration((e) => {
-        const affectsPropertyGlobs = e.affectsConfiguration(
-          "java-message-key-navigator.propertyFileGlobs"
-        );
-        if (!affectsPropertyGlobs) {
-          return;
-        }
-        propertyCacheDirty = true;
-        propertyGlobSignature = "";
-        createPropWatchers(getPropertyFileGlobs());
-        void queueValidation(async () => {
-          await validateWorkspaceJavaFiles();
-        });
-      })
-    );
-  }
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      const affectsPropertyGlobs = e.affectsConfiguration(
+        "java-message-key-navigator.propertyFileGlobs",
+      );
+      if (!affectsPropertyGlobs) {
+        return;
+      }
+      propertyCacheDirty = true;
+      propertyGlobSignature = "";
+      createPropWatchers(getPropertyFileGlobs());
+      void queueValidation(async () => {
+        await validateWorkspaceJavaFiles();
+      });
+    }),
+  );
 
-  if (typeof vscode.workspace.createFileSystemWatcher === "function") {
-    const javaWatcher =
-      vscode.workspace.createFileSystemWatcher(JAVA_INCLUDE_PATTERN);
-    context.subscriptions.push(
-      javaWatcher,
-      javaWatcher.onDidCreate((uri) => {
-        if (isExcludedFile(uri.fsPath)) {
-          return;
-        }
-        void queueValidation(async () => {
-          await validateJavaUri(uri, true);
-        });
-      }),
-      javaWatcher.onDidChange((uri) => {
-        if (isExcludedFile(uri.fsPath)) {
-          return;
-        }
-        void queueValidation(async () => {
-          await validateJavaUri(uri);
-        });
-      }),
-      javaWatcher.onDidDelete((uri) => {
-        const cacheKey = uri.fsPath;
-        javaValidationCache.delete(cacheKey);
-        clearValidationTimer(uri);
-        clearDiagnosticsForUri(uri);
-      })
-    );
+  const javaWatcher =
+    vscode.workspace.createFileSystemWatcher(JAVA_INCLUDE_PATTERN);
+  context.subscriptions.push(
+    javaWatcher,
+    javaWatcher.onDidCreate((uri) => {
+      if (isExcludedFile(uri.fsPath)) {
+        return;
+      }
+      void queueValidation(async () => {
+        await validateJavaUri(uri, true);
+      });
+    }),
+    javaWatcher.onDidChange((uri) => {
+      if (isExcludedFile(uri.fsPath)) {
+        return;
+      }
+      void queueValidation(async () => {
+        await validateJavaUri(uri);
+      });
+    }),
+    javaWatcher.onDidDelete((uri) => {
+      const cacheKey = uri.fsPath;
+      javaValidationCache.delete(cacheKey);
+      clearValidationTimer(uri);
+      clearDiagnosticsForUri(uri);
+    }),
+  );
 
-    createPropWatchers(initialPropertyFileGlobs);
-  }
+  createPropWatchers(initialPropertyFileGlobs);
 
   // Warm the validation cache when a workspace is already open.
-  if (
-    Array.isArray(vscode.workspace.workspaceFolders) &&
-    vscode.workspace.workspaceFolders.length > 0
-  ) {
+  if (vscode.workspace.workspaceFolders?.length) {
     void queueValidation(async () => {
       await validateWorkspaceJavaFiles();
       outputChannel.appendLine("✅ Java validation cache warmed up.");

@@ -11,12 +11,7 @@ const showTextDocument = jest.fn();
 const applyEdit = jest.fn();
 const openTextDocument = jest.fn();
 const asRelativePath = jest.fn((uri) => uri.fsPath);
-const createDiagnosticCollection = jest.fn(() => ({
-  clear: jest.fn(),
-  set: jest.fn(),
-  delete: jest.fn(),
-  dispose: jest.fn(),
-}));
+const createDiagnosticCollection = jest.fn();
 const registerHoverProvider = jest.fn();
 const registerDefinitionProvider = jest.fn();
 const registerCodeActionsProvider = jest.fn();
@@ -36,7 +31,8 @@ let onOpenDocCb: ((doc: any) => void) | undefined;
 let onChangeDocCb: ((e: { document: any }) => void) | undefined;
 let onSaveDocCb: ((doc: any) => void) | undefined;
 let onCloseDocCb: ((doc: any) => void) | undefined;
-let onConfigChangeCb: ((e: { affectsConfiguration: (key: string) => boolean }) => void) | undefined;
+let onConfigChangeCb:
+  ((e: { affectsConfiguration: (key: string) => boolean }) => void) | undefined;
 let onActiveEditorCb: ((ed: { document: any } | undefined) => void) | undefined;
 let watcherCreateCb: ((uri: any) => void) | undefined;
 let watcherChangeCb: ((uri: any) => void) | undefined;
@@ -176,7 +172,7 @@ function getCommandHandler(name: string): (...args: any[]) => Promise<void> {
 
 function makeJavaDoc(
   fsPath: string,
-  getText: () => string
+  getText: () => string,
 ): { uri: { fsPath: string }; languageId: string; getText: () => string } {
   return {
     uri: { fsPath },
@@ -189,7 +185,13 @@ describe("activate cache/index behavior (additional cases)", () => {
   let context: any;
 
   beforeEach(() => {
-    jest.clearAllMocks();
+    jest.resetAllMocks();
+    createDiagnosticCollection.mockImplementation(() => ({
+      clear: jest.fn(),
+      set: jest.fn(),
+      delete: jest.fn(),
+      dispose: jest.fn(),
+    }));
     jest.useRealTimers();
 
     context = { subscriptions: [] };
@@ -204,9 +206,6 @@ describe("activate cache/index behavior (additional cases)", () => {
     watcherDeleteCb = undefined;
 
     mockWorkspace.workspaceFolders = undefined;
-    mockWorkspace.onDidCloseTextDocument = onDidCloseTextDocument;
-    mockWorkspace.onDidChangeConfiguration = onDidChangeConfiguration;
-    mockWorkspace.createFileSystemWatcher = createFileSystemWatcher;
     mockWindow.activeTextEditor = undefined;
 
     getConfiguration.mockReturnValue({
@@ -240,15 +239,21 @@ describe("activate cache/index behavior (additional cases)", () => {
 
     createFileSystemWatcher.mockImplementation((pattern: string) => ({
       onDidCreate: jest.fn((fn: any) => {
-        if (!pattern.includes(".properties")) {watcherCreateCb = fn;}
+        if (pattern === JAVA_INCLUDE_PATTERN) {
+          watcherCreateCb = fn;
+        }
         return disposable();
       }),
       onDidChange: jest.fn((fn: any) => {
-        if (!pattern.includes(".properties")) {watcherChangeCb = fn;}
+        if (pattern === JAVA_INCLUDE_PATTERN) {
+          watcherChangeCb = fn;
+        }
         return disposable();
       }),
       onDidDelete: jest.fn((fn: any) => {
-        if (!pattern.includes(".properties")) {watcherDeleteCb = fn;}
+        if (pattern === JAVA_INCLUDE_PATTERN) {
+          watcherDeleteCb = fn;
+        }
         return disposable();
       }),
       dispose: jest.fn(),
@@ -258,7 +263,7 @@ describe("activate cache/index behavior (additional cases)", () => {
     (utils.isExcludedFile as jest.Mock).mockReturnValue(false);
     (utils.addPropertyKey as jest.Mock).mockResolvedValue(undefined);
     (PropertyValidator.validateProperties as jest.Mock).mockResolvedValue(
-      undefined
+      undefined,
     );
     (diagnostic.validatePlaceholders as jest.Mock).mockResolvedValue(undefined);
   });
@@ -267,7 +272,7 @@ describe("activate cache/index behavior (additional cases)", () => {
     mockWorkspace.workspaceFolders = [{ uri: { fsPath: "/project" } }];
     findFiles.mockResolvedValueOnce([{ fsPath: "/project/src/Foo.java" }]);
     openTextDocument.mockResolvedValue(
-      makeJavaDoc("/project/src/Foo.java", () => "class Foo {}")
+      makeJavaDoc("/project/src/Foo.java", () => "class Foo {}"),
     );
 
     await activate(context);
@@ -275,14 +280,14 @@ describe("activate cache/index behavior (additional cases)", () => {
 
     expect(findFiles).toHaveBeenCalledWith(
       JAVA_INCLUDE_PATTERN,
-      JAVA_EXCLUDE_PATTERN
+      JAVA_EXCLUDE_PATTERN,
     );
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      1
-    );
-    expect((diagnostic.validatePlaceholders as jest.Mock).mock.calls.length).toBe(
-      1
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(1);
+    expect(
+      (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
+    ).toBe(1);
   });
 
   it("workspaceFolders がない場合は初回ウォームアップを実行しない", async () => {
@@ -292,9 +297,9 @@ describe("activate cache/index behavior (additional cases)", () => {
     await flushMicrotasks(4);
 
     expect(findFiles).not.toHaveBeenCalled();
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      0
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(0);
   });
 
   it("同一内容の Java は差分キャッシュで再検証をスキップする", async () => {
@@ -311,12 +316,12 @@ describe("activate cache/index behavior (additional cases)", () => {
     jest.advanceTimersByTime(500);
     await flushMicrotasks(6);
 
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      1
-    );
-    expect((diagnostic.validatePlaceholders as jest.Mock).mock.calls.length).toBe(
-      1
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(1);
+    expect(
+      (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
+    ).toBe(1);
   });
 
   it("Java 内容が変わった場合は差分キャッシュで再検証される", async () => {
@@ -336,39 +341,42 @@ describe("activate cache/index behavior (additional cases)", () => {
     jest.advanceTimersByTime(500);
     await flushMicrotasks(6);
 
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      2
-    );
-    expect((diagnostic.validatePlaceholders as jest.Mock).mock.calls.length).toBe(
-      2
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(2);
+    expect(
+      (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
+    ).toBe(2);
   });
 
   it("validateAll はキャッシュ済みでも強制再検証する", async () => {
     findFiles.mockResolvedValue([{ fsPath: "/src/A.java" }]);
     openTextDocument.mockResolvedValue(
-      makeJavaDoc("/src/A.java", () => "class A {}")
+      makeJavaDoc("/src/A.java", () => "class A {}"),
     );
 
     await activate(context);
     const validateAll = getCommandHandler(
-      "java-message-key-navigator.validateAll"
+      "java-message-key-navigator.validateAll",
     );
 
     await validateAll();
     await validateAll();
 
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      2
-    );
-    expect((diagnostic.validatePlaceholders as jest.Mock).mock.calls.length).toBe(
-      2
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(2);
+    expect(
+      (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
+    ).toBe(2);
   });
 
   it("validateAll 再実行時に消えた Java ファイルの診断を削除する", async () => {
     findFiles
-      .mockResolvedValueOnce([{ fsPath: "/src/A.java" }, { fsPath: "/src/B.java" }])
+      .mockResolvedValueOnce([
+        { fsPath: "/src/A.java" },
+        { fsPath: "/src/B.java" },
+      ])
       .mockResolvedValueOnce([{ fsPath: "/src/A.java" }]);
     openTextDocument.mockImplementation((uri: { fsPath: string }) => {
       if (uri.fsPath === "/src/A.java") {
@@ -382,7 +390,7 @@ describe("activate cache/index behavior (additional cases)", () => {
 
     await activate(context);
     const validateAll = getCommandHandler(
-      "java-message-key-navigator.validateAll"
+      "java-message-key-navigator.validateAll",
     );
     const propDiagnostics = createDiagnosticCollection.mock.results[0].value;
     const phDiagnostics = createDiagnosticCollection.mock.results[1].value;
@@ -391,10 +399,10 @@ describe("activate cache/index behavior (additional cases)", () => {
     await validateAll();
 
     expect(propDiagnostics.delete).toHaveBeenCalledWith(
-      expect.objectContaining({ fsPath: "/src/B.java" })
+      expect.objectContaining({ fsPath: "/src/B.java" }),
     );
     expect(phDiagnostics.delete).toHaveBeenCalledWith(
-      expect.objectContaining({ fsPath: "/src/B.java" })
+      expect.objectContaining({ fsPath: "/src/B.java" }),
     );
   });
 
@@ -415,7 +423,7 @@ describe("activate cache/index behavior (additional cases)", () => {
 
     await activate(context);
     const validateAll = getCommandHandler(
-      "java-message-key-navigator.validateAll"
+      "java-message-key-navigator.validateAll",
     );
     await validateAll();
     assert.ok(onSaveDocCb);
@@ -426,12 +434,12 @@ describe("activate cache/index behavior (additional cases)", () => {
     });
     await flushMicrotasks(12);
 
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      4
-    );
-    expect((diagnostic.validatePlaceholders as jest.Mock).mock.calls.length).toBe(
-      4
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(4);
+    expect(
+      (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
+    ).toBe(4);
   });
 
   it("Java 保存時は対象ファイルのみ再検証する", async () => {
@@ -452,7 +460,7 @@ describe("activate cache/index behavior (additional cases)", () => {
 
     await activate(context);
     const validateAll = getCommandHandler(
-      "java-message-key-navigator.validateAll"
+      "java-message-key-navigator.validateAll",
     );
     await validateAll();
     assert.ok(onSaveDocCb);
@@ -466,18 +474,18 @@ describe("activate cache/index behavior (additional cases)", () => {
     jest.advanceTimersByTime(500);
     await flushMicrotasks(8);
 
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      3
-    );
-    expect((diagnostic.validatePlaceholders as jest.Mock).mock.calls.length).toBe(
-      3
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(3);
+    expect(
+      (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
+    ).toBe(3);
   });
 
   it("propertyFileGlobs 設定変更で全 Java 強制再検証する", async () => {
     findFiles.mockResolvedValueOnce([{ fsPath: "/src/A.java" }]);
     openTextDocument.mockResolvedValue(
-      makeJavaDoc("/src/A.java", () => "class A {}")
+      makeJavaDoc("/src/A.java", () => "class A {}"),
     );
 
     await activate(context);
@@ -491,19 +499,14 @@ describe("activate cache/index behavior (additional cases)", () => {
 
     expect(findFiles).toHaveBeenCalledWith(
       JAVA_INCLUDE_PATTERN,
-      JAVA_EXCLUDE_PATTERN
+      JAVA_EXCLUDE_PATTERN,
     );
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      1
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(1);
   });
 
   it("削除済み抽出設定の変更は再検証トリガーにならない", async () => {
-    findFiles.mockResolvedValueOnce([{ fsPath: "/src/A.java" }]);
-    openTextDocument.mockResolvedValue(
-      makeJavaDoc("/src/A.java", () => "class A {}")
-    );
-
     await activate(context);
     assert.ok(onConfigChangeCb);
 
@@ -514,7 +517,9 @@ describe("activate cache/index behavior (additional cases)", () => {
     await flushMicrotasks(12);
 
     expect(findFiles).not.toHaveBeenCalled();
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(0);
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(0);
   });
 
   it("無関係な設定変更では再検証しない", async () => {
@@ -527,14 +532,14 @@ describe("activate cache/index behavior (additional cases)", () => {
     await flushMicrotasks(6);
 
     expect(findFiles).not.toHaveBeenCalled();
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      0
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(0);
   });
 
   it("Watcher onDidCreate で Java 追加時に検証する", async () => {
     openTextDocument.mockResolvedValue(
-      makeJavaDoc("/src/New.java", () => "class New {}")
+      makeJavaDoc("/src/New.java", () => "class New {}"),
     );
     await activate(context);
     assert.ok(watcherCreateCb);
@@ -542,18 +547,18 @@ describe("activate cache/index behavior (additional cases)", () => {
     watcherCreateCb?.({ fsPath: "/src/New.java" });
     await flushMicrotasks(10);
 
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      1
-    );
-    expect((diagnostic.validatePlaceholders as jest.Mock).mock.calls.length).toBe(
-      1
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(1);
+    expect(
+      (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
+    ).toBe(1);
   });
 
   it("Watcher onDidChange で Java 更新時に差分検証する", async () => {
     let text = "class New {}";
     openTextDocument.mockImplementation(() =>
-      Promise.resolve(makeJavaDoc("/src/New.java", () => text))
+      Promise.resolve(makeJavaDoc("/src/New.java", () => text)),
     );
     await activate(context);
     assert.ok(watcherCreateCb);
@@ -566,12 +571,12 @@ describe("activate cache/index behavior (additional cases)", () => {
     watcherChangeCb?.({ fsPath: "/src/New.java" });
     await flushMicrotasks(10);
 
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      2
-    );
-    expect((diagnostic.validatePlaceholders as jest.Mock).mock.calls.length).toBe(
-      2
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(2);
+    expect(
+      (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
+    ).toBe(2);
   });
 
   it("Watcher onDidDelete で診断を削除する", async () => {
@@ -583,52 +588,18 @@ describe("activate cache/index behavior (additional cases)", () => {
     watcherDeleteCb?.({ fsPath: "/src/Dead.java" });
 
     expect(propDiagnostics.delete).toHaveBeenCalledWith(
-      expect.objectContaining({ fsPath: "/src/Dead.java" })
+      expect.objectContaining({ fsPath: "/src/Dead.java" }),
     );
     expect(phDiagnostics.delete).toHaveBeenCalledWith(
-      expect.objectContaining({ fsPath: "/src/Dead.java" })
+      expect.objectContaining({ fsPath: "/src/Dead.java" }),
     );
-  });
-
-  it("onDidCloseTextDocument が未提供でも activate は失敗しない", async () => {
-    mockWorkspace.onDidCloseTextDocument = undefined;
-
-    await expect(activate(context)).resolves.toBeUndefined();
-  });
-
-  it("createFileSystemWatcher が未提供でも activate は失敗しない", async () => {
-    mockWorkspace.createFileSystemWatcher = undefined;
-
-    await expect(activate(context)).resolves.toBeUndefined();
-  });
-
-  it("createFileSystemWatcher が未提供でも propertyFileGlobs 設定変更時に失敗しない", async () => {
-    mockWorkspace.createFileSystemWatcher = undefined;
-    getConfiguration.mockReturnValue({
-      get: jest.fn().mockImplementation((key: string) => {
-        if (key === "propertyFileGlobs") {
-          return ["src/main/resources/**/*.properties"];
-        }
-        return [];
-      }),
-    });
-
-    await activate(context);
-
-    expect(onConfigChangeCb).toBeDefined();
-    expect(() =>
-      onConfigChangeCb?.({
-        affectsConfiguration: (key: string) =>
-          key === "java-message-key-navigator.propertyFileGlobs",
-      })
-    ).not.toThrow();
   });
 
   it("queueValidation のタスク失敗時にエラーログを出す", async () => {
     findFiles.mockRejectedValueOnce(new Error("queue boom"));
     await activate(context);
     const validateAll = getCommandHandler(
-      "java-message-key-navigator.validateAll"
+      "java-message-key-navigator.validateAll",
     );
     const output = require("../src/outputChannel").outputChannel;
 
@@ -636,7 +607,7 @@ describe("activate cache/index behavior (additional cases)", () => {
     await flushMicrotasks(8);
 
     expect(output.appendLine).toHaveBeenCalledWith(
-      expect.stringContaining("Validation queue failed")
+      expect.stringContaining("Validation queue failed"),
     );
   });
 
@@ -646,18 +617,21 @@ describe("activate cache/index behavior (additional cases)", () => {
     assert.ok(onOpenDocCb);
     assert.ok(onCloseDocCb);
 
-    const doc = makeJavaDoc("/src/CloseTarget.java", () => "class CloseTarget {}");
+    const doc = makeJavaDoc(
+      "/src/CloseTarget.java",
+      () => "class CloseTarget {}",
+    );
     onOpenDocCb?.(doc);
     onCloseDocCb?.(doc);
     jest.advanceTimersByTime(500);
     await flushMicrotasks(8);
 
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      0
-    );
-    expect((diagnostic.validatePlaceholders as jest.Mock).mock.calls.length).toBe(
-      0
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(0);
+    expect(
+      (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
+    ).toBe(0);
   });
 
   it("propertyFileGlobs シグネチャ変更時は再ロードして検証する", async () => {
@@ -682,23 +656,33 @@ describe("activate cache/index behavior (additional cases)", () => {
     await flushMicrotasks(8);
 
     expect(utils.loadPropertyDefinitions).toHaveBeenCalledWith(currentGlobs);
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      1
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(1);
   });
 
-  it("Watcher は .java 以外のパスを検証しない", async () => {
-    await activate(context);
-    assert.ok(watcherCreateCb);
+  it.each(["Untitled-1", "/src/Example.txt"])(
+    "Java モードでも properties 保存時に %s は再度開かない",
+    async (file) => {
+      jest.useFakeTimers();
+      await activate(context);
+      const doc = makeJavaDoc(file, () => "class Draft {}");
+      onOpenDocCb?.(doc);
+      await jest.advanceTimersByTimeAsync(500);
+      expect(PropertyValidator.validateProperties).toHaveBeenCalledTimes(1);
 
-    watcherCreateCb?.({ fsPath: "/src/not-java.txt" });
-    await flushMicrotasks(8);
+      onSaveDocCb?.({
+        languageId: "properties",
+        uri: { fsPath: "/src/messages.properties" },
+      });
+      await flushMicrotasks(10);
 
-    expect(openTextDocument).not.toHaveBeenCalled();
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      0
-    );
-  });
+      expect(utils.loadPropertyDefinitions).toHaveBeenCalledTimes(2);
+      expect(openTextDocument).not.toHaveBeenCalled();
+      expect(PropertyValidator.validateProperties).toHaveBeenCalledTimes(1);
+      expect(diagnostic.validatePlaceholders).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it("validateJavaUri の openTextDocument 失敗時は false 扱いで継続する", async () => {
     openTextDocument.mockRejectedValueOnce(new Error("open failed"));
@@ -710,11 +694,11 @@ describe("activate cache/index behavior (additional cases)", () => {
     await flushMicrotasks(10);
 
     expect(output.appendLine).toHaveBeenCalledWith(
-      expect.stringContaining("Failed to validate /src/ErrorOnOpen.java")
+      expect.stringContaining("Failed to validate /src/ErrorOnOpen.java"),
     );
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      0
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(0);
   });
 
   it("validateAll で open したドキュメントが java 以外なら unchanged に入る", async () => {
@@ -726,24 +710,24 @@ describe("activate cache/index behavior (additional cases)", () => {
     });
     await activate(context);
     const validateAll = getCommandHandler(
-      "java-message-key-navigator.validateAll"
+      "java-message-key-navigator.validateAll",
     );
     const output = require("../src/outputChannel").outputChannel;
 
     await validateAll();
 
     expect(output.appendLine).toHaveBeenCalledWith(
-      expect.stringContaining("0 updated, 1 unchanged")
+      expect.stringContaining("0 updated, 1 unchanged"),
     );
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      0
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(0);
   });
 
   it("scheduleAll 内で検証関数が例外を投げても catch でログする", async () => {
     jest.useFakeTimers();
     (PropertyValidator.validateProperties as jest.Mock).mockRejectedValueOnce(
-      new Error("validate failed")
+      new Error("validate failed"),
     );
     await activate(context);
     assert.ok(onChangeDocCb);
@@ -755,7 +739,7 @@ describe("activate cache/index behavior (additional cases)", () => {
     await flushMicrotasks(12);
 
     expect(output.appendLine).toHaveBeenCalledWith(
-      expect.stringContaining("Failed to validate /src/ScheduleFail.java")
+      expect.stringContaining("Failed to validate /src/ScheduleFail.java"),
     );
   });
 
@@ -770,9 +754,9 @@ describe("activate cache/index behavior (additional cases)", () => {
     await flushMicrotasks(8);
 
     expect(openTextDocument).not.toHaveBeenCalled();
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(
-      0
-    );
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(0);
   });
 
   it.each([5000, 10000])(
@@ -782,7 +766,7 @@ describe("activate cache/index behavior (additional cases)", () => {
         fsPath: `/project/src/main/java/p${i}/C${i}.java`,
       }));
       const texts = new Map<string, string>(
-        files.map((f, i) => [f.fsPath, `class C${i} {}`])
+        files.map((f, i) => [f.fsPath, `class C${i} {}`]),
       );
 
       findFiles.mockResolvedValueOnce(files);
@@ -796,19 +780,19 @@ describe("activate cache/index behavior (additional cases)", () => {
 
       await activate(context);
       const validateAll = getCommandHandler(
-        "java-message-key-navigator.validateAll"
+        "java-message-key-navigator.validateAll",
       );
 
       await validateAll();
 
       expect(
-        (PropertyValidator.validateProperties as jest.Mock).mock.calls.length
+        (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
       ).toBe(fileCount);
       expect(
-        (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length
+        (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
       ).toBe(fileCount);
       expect(openTextDocument.mock.calls.length).toBe(fileCount);
-    }
+    },
   );
 
   it.each([5000, 10000])(
@@ -818,7 +802,7 @@ describe("activate cache/index behavior (additional cases)", () => {
         fsPath: `/project/src/main/java/p${i}/C${i}.java`,
       }));
       const texts = new Map<string, string>(
-        files.map((f, i) => [f.fsPath, `class C${i} {}`])
+        files.map((f, i) => [f.fsPath, `class C${i} {}`]),
       );
 
       findFiles.mockResolvedValueOnce(files);
@@ -832,7 +816,7 @@ describe("activate cache/index behavior (additional cases)", () => {
 
       await activate(context);
       const validateAll = getCommandHandler(
-        "java-message-key-navigator.validateAll"
+        "java-message-key-navigator.validateAll",
       );
       await validateAll();
 
@@ -845,21 +829,16 @@ describe("activate cache/index behavior (additional cases)", () => {
       await flushMicrotasks(16);
 
       expect(
-        (PropertyValidator.validateProperties as jest.Mock).mock.calls.length
+        (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
       ).toBe(fileCount + 1);
       expect(
-        (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length
+        (diagnostic.validatePlaceholders as jest.Mock).mock.calls.length,
       ).toBe(fileCount + 1);
       expect(openTextDocument.mock.calls.length).toBe(fileCount + 1);
-    }
+    },
   );
 
   it("削除済み argBuilder 設定の変更は再検証トリガーにならない", async () => {
-    findFiles.mockResolvedValueOnce([{ fsPath: "/src/A.java" }]);
-    openTextDocument.mockResolvedValue(
-      makeJavaDoc("/src/A.java", () => "class A {}")
-    );
-
     await activate(context);
     assert.ok(onConfigChangeCb);
 
@@ -870,24 +849,26 @@ describe("activate cache/index behavior (additional cases)", () => {
     await flushMicrotasks(12);
 
     expect(findFiles).not.toHaveBeenCalled();
-    expect((PropertyValidator.validateProperties as jest.Mock).mock.calls.length).toBe(0);
+    expect(
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
+    ).toBe(0);
   });
 
   it("activate 時に propertyFileGlobs の FileSystemWatcher が作成される", async () => {
     getConfiguration.mockReturnValue({
       get: jest.fn((key: string) =>
-        key === "propertyFileGlobs" ? ["src/**/*.properties"] : []
+        key === "propertyFileGlobs" ? ["src/**/*.properties"] : [],
       ),
     });
 
     await activate(context);
 
     const patterns = createFileSystemWatcher.mock.calls.map(
-      (call: any[]) => call[0]
+      (call: any[]) => call[0],
     );
     assert.ok(
       patterns.includes("src/**/*.properties"),
-      `propertyFileGlobs の watcher が登録されていない。登録済み: ${JSON.stringify(patterns)}`
+      `propertyFileGlobs の watcher が登録されていない。登録済み: ${JSON.stringify(patterns)}`,
     );
   });
 
@@ -895,7 +876,7 @@ describe("activate cache/index behavior (additional cases)", () => {
     let propChangeCb: ((uri: any) => void) | undefined;
     getConfiguration.mockReturnValue({
       get: jest.fn((key: string) =>
-        key === "propertyFileGlobs" ? ["src/**/*.properties"] : []
+        key === "propertyFileGlobs" ? ["src/**/*.properties"] : [],
       ),
     });
     createFileSystemWatcher.mockImplementation((pattern: string) => ({
@@ -920,31 +901,39 @@ describe("activate cache/index behavior (additional cases)", () => {
     mockWorkspace.workspaceFolders = [{ uri: { fsPath: "/project" } }];
     findFiles.mockResolvedValue([{ fsPath: "/project/src/Foo.java" }]);
     openTextDocument.mockResolvedValue(
-      makeJavaDoc("/project/src/Foo.java", () => "class Foo {}")
+      makeJavaDoc("/project/src/Foo.java", () => "class Foo {}"),
     );
 
     await activate(context);
     await flushMicrotasks(12);
-    assert.ok(watcherCreateCb, "Java watcher の onDidCreate が登録されていない");
+    assert.ok(
+      watcherCreateCb,
+      "Java watcher の onDidCreate が登録されていない",
+    );
     watcherCreateCb?.({ fsPath: "/project/src/Foo.java" });
     await flushMicrotasks(12);
 
     (PropertyValidator.validateProperties as jest.Mock).mockClear();
     (diagnostic.validatePlaceholders as jest.Mock).mockClear();
 
-    assert.ok(propChangeCb, "propertyFileGlobs 用の onDidChange が登録されていない");
-    propChangeCb?.({ fsPath: "/project/src/main/resources/messages.properties" });
+    assert.ok(
+      propChangeCb,
+      "propertyFileGlobs 用の onDidChange が登録されていない",
+    );
+    propChangeCb?.({
+      fsPath: "/project/src/main/resources/messages.properties",
+    });
     await flushMicrotasks(12);
 
     expect(
-      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length
+      (PropertyValidator.validateProperties as jest.Mock).mock.calls.length,
     ).toBeGreaterThanOrEqual(1);
   });
 
   it("propertyFileGlobs 変更後に新しい glob で watcher が再作成される", async () => {
     getConfiguration.mockReturnValue({
       get: jest.fn((key: string) =>
-        key === "propertyFileGlobs" ? ["src/**/messages.yaml"] : []
+        key === "propertyFileGlobs" ? ["src/**/messages.yaml"] : [],
       ),
     });
 
@@ -957,12 +946,12 @@ describe("activate cache/index behavior (additional cases)", () => {
       get: jest.fn((key: string) =>
         key === "propertyFileGlobs"
           ? ["src/**/messages.yaml", "src/**/errors.json"]
-          : []
+          : [],
       ),
     });
     findFiles.mockResolvedValueOnce([{ fsPath: "/src/A.java" }]);
     openTextDocument.mockResolvedValue(
-      makeJavaDoc("/src/A.java", () => "class A {}")
+      makeJavaDoc("/src/A.java", () => "class A {}"),
     );
 
     onConfigChangeCb?.({
@@ -975,11 +964,11 @@ describe("activate cache/index behavior (additional cases)", () => {
       .slice(watcherCallsBefore)
       .map((call: any[]) => call[0]);
     const hasNewWatcher = newPatterns.some((p: string) =>
-      p.includes("errors.json")
+      p.includes("errors.json"),
     );
     assert.ok(
       hasNewWatcher,
-      `propertyFileGlobs 変更後に新 glob の watcher が作成されていない。新規パターン: ${JSON.stringify(newPatterns)}`
+      `propertyFileGlobs 変更後に新 glob の watcher が作成されていない。新規パターン: ${JSON.stringify(newPatterns)}`,
     );
   });
 });

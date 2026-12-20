@@ -13,12 +13,12 @@ export function initializeOutputChannel() {
     outputChannel.clear();
   } else {
     outputChannel = vscode.window.createOutputChannel(
-      "Java Message Key Navigator"
+      "Java Message Key Navigator",
     );
   }
 
   // Keep the output tab hidden until the user opens it explicitly.
   outputChannel.appendLine(
-    "✅ Java Message Key Navigator: output console initialized"
+    "✅ Java Message Key Navigator: output console initialized",
   );
 }

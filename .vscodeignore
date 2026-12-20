@@ -1,6 +1,9 @@
 **
 !.vscodeignore
-!out/**
+!out/*
+!node_modules/@lezer/*/package.json
+!node_modules/@lezer/*/dist/index.cjs
+!node_modules/@lezer/*/LICENSE
 !package.json
 !README.md
 !CHANGELOG.md

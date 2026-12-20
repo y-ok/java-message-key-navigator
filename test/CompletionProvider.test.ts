@@ -1,284 +1,143 @@
 import { strict as assert } from "assert";
-import type { TextDocument, Position, CompletionItem } from "vscode";
-import * as vscode from "vscode";
-import * as utils from "../src/utils";
-import {
-  inferAnnotationTargets,
-  inferMethodPatterns,
-  matchesInferredCompletionContext,
-} from "../src/inference";
+import type { Position, TextDocument } from "vscode";
 import { MessageKeyCompletionProvider } from "../src/CompletionProvider";
+import { invalidatePropertyKeyIndex } from "../src/propertyKeyIndex";
+import * as utils from "../src/utils";
 
-jest.mock("vscode", () => {
-  let stubChannel: any;
-  return {
-    __esModule: true,
-    window: {
-      createOutputChannel: () => stubChannel,
-      showErrorMessage: jest.fn(),
-      showWarningMessage: jest.fn(),
-      showInformationMessage: jest.fn(),
-      showTextDocument: jest.fn(),
-    },
-    workspace: {
-      getConfiguration: jest.fn(),
-      findFiles: jest.fn(),
-      openTextDocument: jest.fn(),
-      applyEdit: jest.fn(),
-    },
-    CompletionItem: class {
-      label: string;
-      kind: any;
-      insertText: any;
-      documentation: any;
-      constructor(label: string, kind: any) {
-        this.label = label;
-        this.kind = kind;
-      }
-    },
-    CompletionItemKind: { Value: "Value" },
-    MarkdownString: class {
-      value: string;
-      constructor(v: string) {
-        this.value = v;
-      }
-    },
-    Uri: {
-      file: (fsPath: string) => ({ fsPath }),
-    },
-    Position: class {
-      constructor(public line: number, public character: number) {}
-    },
-    Range: class {
-      constructor(public start: any, public end: any) {}
-    },
-    ViewColumn: { One: 1 },
-    __setChannel: (chan: any) => {
-      stubChannel = chan;
-    },
-  };
-});
+jest.mock("vscode", () => ({
+  CompletionItem: class {
+    constructor(
+      public label: string,
+      public kind: number,
+    ) {}
+  },
+  CompletionItemKind: { Value: 1 },
+  MarkdownString: class {
+    constructor(public value: string) {}
+  },
+}));
 
 jest.mock("../src/utils", () => ({
   getAllPropertyKeys: jest.fn(),
   getPropertyValue: jest.fn(),
 }));
 
-jest.mock("../src/inference", () => ({
-  __esModule: true,
-  inferMethodPatterns: jest.fn(),
-  inferAnnotationTargets: jest.fn(),
-  matchesInferredCompletionContext: jest.fn(),
-}));
-
 describe("MessageKeyCompletionProvider.provideCompletionItems", () => {
-  let provider: MessageKeyCompletionProvider;
-  let fakeChannel: any;
-  let doc: TextDocument;
-  let currentLine: string;
-  let currentText: string;
+  const provider = new MessageKeyCompletionProvider();
+  const properties = new Map([
+    ["user.name", "User"],
+    ["user.id", "ID"],
+    ["admin.key", "Admin"],
+    ["publicKey", "Public"],
+    ["other.setting", ""],
+  ]);
 
   beforeEach(() => {
-    jest.resetAllMocks();
-    provider = new MessageKeyCompletionProvider();
+    invalidatePropertyKeyIndex();
+    jest
+      .mocked(utils.getAllPropertyKeys)
+      .mockReturnValue([...properties.keys()]);
+    jest
+      .mocked(utils.getPropertyValue)
+      .mockImplementation((key) => properties.get(key));
+  });
 
-    (utils.getAllPropertyKeys as jest.Mock).mockReturnValue([
-      "user.name",
-      "admin.key",
-      "publicKey",
-      "other.setting",
+  function complete(text: string) {
+    const document = {
+      getText: () => text,
+      lineAt: () => ({ text }),
+      offsetAt: (position: Position) => position.character,
+    } as unknown as TextDocument;
+    return provider.provideCompletionItems(document, {
+      line: 0,
+      character: text.length,
+    } as Position);
+  }
+
+  it("キーの入力前は全候補を表示し、挿入するのはキーだけ", async () => {
+    const items = await complete('log("user.name"); log("');
+    expect(items).toMatchObject(
+      Array.from(properties, ([key, value]) => ({
+        label: `${key} - ${value}`,
+        insertText: key,
+        documentation: { value: `**${key}**\n\n${value}` },
+      })),
+    );
+  });
+
+  it("入力した文字列で大文字小文字を区別せずに絞り込む", async () => {
+    const items = await complete('log("user.name"); log("Key');
+    assert.deepStrictEqual(
+      items?.map((item) => item.insertText),
+      ["admin.key", "publicKey"],
+    );
+  });
+
+  it("値が空のプロパティも補完できる", async () => {
+    const items = await complete('messageSource.getMessage("other');
+    expect(items).toMatchObject([
+      {
+        label: "other.setting - ",
+        insertText: "other.setting",
+        documentation: { value: "**other.setting**\n\n" },
+      },
     ]);
-    (utils.getPropertyValue as jest.Mock).mockImplementation(
-      (k: string) => `value:${k}`
-    );
-
-    (inferMethodPatterns as jest.Mock).mockReturnValue(["foo"]);
-    (inferAnnotationTargets as jest.Mock).mockReturnValue(new Set<string>());
-    (matchesInferredCompletionContext as jest.Mock).mockReturnValue(true);
-
-    const logs: string[] = [];
-    fakeChannel = {
-      appendLine(msg: string) {
-        logs.push(msg);
-      },
-      clear() {
-        logs.length = 0;
-      },
-    };
-    (vscode as any).__setChannel(fakeChannel);
-
-    currentText = "class A {}";
-    doc = {
-      getText: () => currentText,
-      lineAt: () => ({ text: currentLine }),
-    } as any;
   });
 
-  it("補完パターン設定が undefined の場合は undefined を返す", async () => {
-    doc = {
-      lineAt: () => ({ text: `foo("` }),
-    } as any;
-    const pos = { line: 0, character: 5 } as Position;
-
-    const res = await provider.provideCompletionItems(doc, pos);
-    assert.strictEqual(res, undefined);
+  it("定義がない場合、Spring の呼び出しでは空の候補を返す", async () => {
+    jest.mocked(utils.getAllPropertyKeys).mockReturnValue([]);
+    assert.deepStrictEqual(await complete('messageSource.getMessage("'), []);
   });
 
-  it("行がいずれのパターンにもマッチしない場合は undefined を返す", async () => {
-    (matchesInferredCompletionContext as jest.Mock).mockReturnValue(false);
-    currentLine = `bar("`;
-    const pos = { line: 0, character: currentLine.length } as Position;
-
-    const res = await provider.provideCompletionItems(doc, pos);
-    assert.strictEqual(res, undefined);
+  it("メソッドとアノテーション属性の両方を同じ文書で推論する", async () => {
+    const source =
+      '@Label(value="user.name") class A { void run() { log("admin.key"); } } ';
+    for (const input of [
+      '@Label(value="user',
+      'class B { void run() { log("user',
+    ]) {
+      const items = await complete(source + input);
+      expect(items).toMatchObject([
+        { insertText: "user.name", label: "user.name - User" },
+        { insertText: "user.id", label: "user.id - ID" },
+      ]);
+    }
   });
 
-  it('プレフィックス空 (foo(") の場合は全キーを配列で返す', async () => {
-    currentLine = `foo("`;
-    const pos = { line: 0, character: currentLine.length } as Position;
+  it.each([
+    ['@pkg.Label(order=1, value="user.name")', '@Label(order=2, value="user'],
+    ['@Label(value="user.name")', '@Label("user'],
+    ['@Label("user.name")', '@Label(value="user'],
+  ])(
+    "メソッド呼び出しがなくても %s から %s の候補を推論する",
+    async (known, input) => {
+      const items = await complete(known + " class A {} " + input);
+      expect(items).toMatchObject([
+        { insertText: "user.name", label: "user.name - User" },
+        { insertText: "user.id", label: "user.id - ID" },
+      ]);
+    },
+  );
 
-    const items = (await provider.provideCompletionItems(
-      doc,
-      pos
-    )) as CompletionItem[];
-    assert.strictEqual(items.length, 4);
-    assert.strictEqual(items[0].label, "user.name - value:user.name");
-    assert.strictEqual(items[0].insertText, "user.name");
-    assert.strictEqual(
-      (items[0].documentation as any).value,
-      "**user.name**\n\nvalue:user.name"
-    );
+  it.each([
+    'logger.log("user.name"); other.log("plain text"); other.log("user',
+    '@Label("user.name") class A {} @Label(value="plain text") class B {} @Label("user',
+    '@Label(value="user.name") class A {} @Label(="user',
+    'class A { void run(OtherService messageSource) { messageSource.getMessage("user',
+  ])("キーと判断できない位置には補完候補を出さない（%s）", async (input) => {
+    expect(await complete(input)).toBeUndefined();
   });
 
-  it("入力プレフィックス “Key” でキーをフィルタリングする", async () => {
-    currentLine = `foo("Key`;
-    const pos = { line: 0, character: currentLine.length } as Position;
-
-    const items = (await provider.provideCompletionItems(
-      doc,
-      pos
-    )) as CompletionItem[];
-    const inserts = items.map((i) => i.insertText);
-    assert.deepStrictEqual(inserts, ["admin.key", "publicKey"]);
+  it("Spring の呼び出しでも引用符の入力前は補完しない", async () => {
+    assert.strictEqual(await complete("messageSource.getMessage("), undefined);
   });
 
-  it("パターン設定が空配列の場合は undefined を返す", async () => {
-    (inferMethodPatterns as jest.Mock).mockReturnValue([]);
-    (inferAnnotationTargets as jest.Mock).mockReturnValue(new Set<string>());
-    (matchesInferredCompletionContext as jest.Mock).mockReturnValue(false);
-    currentLine = `foo("`;
-    const pos = { line: 0, character: currentLine.length } as Position;
-
-    const res = await provider.provideCompletionItems(doc, pos);
-    assert.strictEqual(res, undefined);
-  });
-
-  it("マッチするパターンかつキャッシュが空の場合は空配列を返す", async () => {
-    (utils.getAllPropertyKeys as jest.Mock).mockReturnValue([]);
-    currentLine = `foo("`;
-    const pos = { line: 0, character: currentLine.length } as Position;
-
-    const res = await provider.provideCompletionItems(doc, pos);
-    assert.deepStrictEqual(res, []);
-  });
-
-  it("マッチしキャッシュにキーがある場合は CompletionItem[] を返す", async () => {
-    (utils.getAllPropertyKeys as jest.Mock).mockReturnValue(["A", "B"]);
-    (utils.getPropertyValue as jest.Mock)
-      .mockReturnValueOnce("VA")
-      .mockReturnValueOnce("VB");
-    currentLine = `foo("`;
-    const pos = { line: 0, character: currentLine.length } as Position;
-
-    const items = (await provider.provideCompletionItems(
-      doc,
-      pos
-    )) as CompletionItem[];
-    assert.strictEqual(items[0].label, "A - VA");
-    assert.strictEqual(items[1].label, "B - VB");
-  });
-
-  it("パターンが一致し、キャッシュが空の場合は空配列を返す", async () => {
-    (utils.getAllPropertyKeys as jest.Mock).mockReturnValue([]);
-    (inferMethodPatterns as jest.Mock).mockReturnValue(["log"]);
-    currentLine = `log("`;
-    const pos = { line: 0, character: currentLine.length } as Position;
-
-    const res = await provider.provideCompletionItems(doc, pos);
-    assert.deepStrictEqual(res, []);
-  });
-
-  it("annotationKeyExtractionPatterns でのみマッチする場合も補完が動作する", async () => {
-    (inferMethodPatterns as jest.Mock).mockReturnValue([]);
-    (inferAnnotationTargets as jest.Mock).mockReturnValue(new Set(["Anno#value"]));
-    (utils.getAllPropertyKeys as jest.Mock).mockReturnValue(["abc", "def"]);
-    (utils.getPropertyValue as jest.Mock).mockReturnValue("VAL");
-    currentLine = `@Anno("`;
-    const pos = { line: 0, character: currentLine.length } as Position;
-
-    const items = (await provider.provideCompletionItems(
-      doc,
-      pos
-    )) as CompletionItem[];
-    assert.strictEqual(items.length, 2);
-    assert.strictEqual(items[0].label, "abc - VAL");
-    assert.strictEqual(items[1].label, "def - VAL");
-  });
-
-  it("getPropertyValue が undefined の場合は空文字として扱う", async () => {
-    (utils.getAllPropertyKeys as jest.Mock).mockReturnValue(["XYZ"]);
-    (utils.getPropertyValue as jest.Mock).mockReturnValue(undefined);
-    currentLine = `log("`;
-    const pos = { line: 0, character: currentLine.length } as Position;
-
-    const items = (await provider.provideCompletionItems(
-      doc,
-      pos
-    )) as CompletionItem[];
-    assert.strictEqual(items.length, 1);
-    assert.strictEqual(items[0].label, "XYZ - ");
-    assert.strictEqual(items[0].insertText, "XYZ");
-  });
-
-  it("messageKeyExtractionPatterns と annotationKeyExtractionPatterns 両方にマッチする場合も補完が動作する", async () => {
-    (utils.getAllPropertyKeys as jest.Mock).mockReturnValue(["X", "Y"]);
-    (utils.getPropertyValue as jest.Mock)
-      .mockReturnValueOnce("VX")
-      .mockReturnValueOnce("VY")
-      .mockReturnValueOnce("value:X")
-      .mockReturnValueOnce("value:Y");
-
-    currentLine = `log("`;
-    let pos = { line: 0, character: currentLine.length } as Position;
-    let items = (await provider.provideCompletionItems(doc, pos)) as CompletionItem[];
-    assert.strictEqual(items.length, 2);
-    assert.strictEqual(items[0].label, "X - VX");
-    assert.strictEqual(items[1].label, "Y - VY");
-
-    currentLine = `@Anno("`;
-    pos = { line: 0, character: currentLine.length } as Position;
-    items = (await provider.provideCompletionItems(doc, pos)) as CompletionItem[];
-    assert.strictEqual(items.length, 2);
-    assert.strictEqual(items[0].label, "X - value:X");
-    assert.strictEqual(items[1].label, "Y - value:Y");
-  });
-
-  it("lineUntilPosition.match が null のとき（引用符直前以外）inputMatch=null 分岐をテスト", async () => {
-    (utils.getAllPropertyKeys as jest.Mock).mockReturnValue(["A"]);
-    (utils.getPropertyValue as jest.Mock).mockReturnValue("VA");
-    currentLine = `foo(`;
-    const pos = { line: 0, character: currentLine.length } as Position;
-    const items = (await provider.provideCompletionItems(doc, pos)) as CompletionItem[];
-    assert.deepStrictEqual(items.map((i) => i.insertText), ["A"]);
-  });
-
-  it("getPropertyValue が undefined の場合は空文字として扱う分岐（51行目）をテスト", async () => {
-    (utils.getAllPropertyKeys as jest.Mock).mockReturnValue(["Z"]);
-    (utils.getPropertyValue as jest.Mock).mockReturnValue(undefined);
-    currentLine = `foo("`;
-    const pos = { line: 0, character: currentLine.length } as Position;
-    const items = (await provider.provideCompletionItems(doc, pos)) as CompletionItem[];
-    assert.strictEqual(items[0].label, "Z - ");
-    assert.strictEqual((items[0].documentation as any).value, "**Z**\n\n");
+  it.each([
+    ["log(", "引用符の入力前"],
+    ['other("', "未認識の呼び出し"],
+    ['log("user.name", "', "第2引数"],
+    ['log("unknown"); log("', "未知のキーも受け取るメソッド"],
+  ])("%s では候補を出さない（%s）", async (input) => {
+    assert.strictEqual(await complete('log("user.name"); ' + input), undefined);
   });
 });

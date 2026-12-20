@@ -81,11 +81,11 @@ describe("PropertiesQuickFixProvider.provideCodeActions", () => {
     const expectedTitle = `💾 Add "${key}" to properties file`;
     expect(appendLineSpy).toHaveBeenNthCalledWith(
       1,
-      `🔍 Undefined key: ${key}`
+      `🔍 Undefined key: ${key}`,
     );
     expect(appendLineSpy).toHaveBeenNthCalledWith(
       2,
-      `✅ Quick fix added: ${expectedTitle}`
+      `✅ Quick fix added: ${expectedTitle}`,
     );
 
     const action = actions[0];
@@ -96,7 +96,7 @@ describe("PropertiesQuickFixProvider.provideCodeActions", () => {
     const cmd = action.command!;
     assert.strictEqual(
       cmd.command,
-      "java-message-key-navigator.addPropertyKey"
+      "java-message-key-navigator.addPropertyKey",
     );
     assert.strictEqual(cmd.title, expectedTitle);
     // key のみ渡す（ファイル選択はコマンドハンドラ側の showQuickPick で行う）

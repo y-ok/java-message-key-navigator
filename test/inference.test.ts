@@ -1,10 +1,9 @@
 import { strict as assert } from "assert";
 import {
-  inferAnnotationRegexSources,
   inferAnnotationTargets,
   inferMethodPatterns,
   matchesInferredCompletionContext,
-  parseCallLikeArg,
+  messagePatterns,
 } from "../src/inference";
 
 describe("inference", () => {
@@ -24,7 +23,7 @@ describe("inference", () => {
     const patterns = inferMethodPatterns(source, new Set(["MSG.OK"]));
     assert.deepStrictEqual(
       new Set(patterns),
-      new Set(["appLogger.warn", "messageSource.getMessage"])
+      new Set(["appLogger.warn", "messageSource.getMessage"]),
     );
   });
 
@@ -32,6 +31,48 @@ describe("inference", () => {
     const source = `a.log("MSG\\\\.A\\n\\r\\t"); b.log("MSG\\\\.A\\n\\r\\t");`;
     const patterns = inferMethodPatterns(source, new Set(["MSG\\.A\n\r\t"]));
     assert.deepStrictEqual(patterns, ["a.log", "b.log"]);
+  });
+
+  it.each(["MSG\\u002eOK", "MSG\\056OK"])(
+    "inferMethodPatterns decodes the Java escape in %s before looking up the key",
+    (key) => {
+      const source = `appLogger.warn("${key}");`;
+      const patterns = inferMethodPatterns(source, new Set(["MSG.OK"]));
+      assert.deepStrictEqual(patterns, ["appLogger.warn"]);
+    },
+  );
+
+  it("recognizes a qualified MessageSource field shadowed by a parameter", () => {
+    const source = `
+      class Labels {
+        private org.springframework.context.MessageSource messages;
+        void show(OtherService messages, Locale locale) {
+          this.messages.getMessage("unknown.field", null, locale);
+          messages.getMessage("unknown.other", null, locale);
+        }
+      }
+    `;
+
+    assert.deepStrictEqual(inferMethodPatterns(source, new Set()), [
+      "this.messages.getMessage",
+    ]);
+  });
+
+  it("recognizes MessageSource parameters and local aliases without known keys", () => {
+    const source = `
+      class Labels {
+        void show(MessageSource source, Locale locale) {
+          MessageSource local = source;
+          source.getMessage("unknown.parameter", null, locale);
+          local.getMessage("unknown.local", null, locale);
+        }
+      }
+    `;
+
+    assert.deepStrictEqual(inferMethodPatterns(source, new Set()), [
+      "source.getMessage",
+      "local.getMessage",
+    ]);
   });
 
   it("inferMethodPatterns handles zero-arg calls, malformed paths, and nested structures", () => {
@@ -45,7 +86,7 @@ describe("inference", () => {
     assert.ok(patterns.includes("ok.warn"));
   });
 
-  it("inferAnnotationTargets and regex sources infer only non-ambiguous annotation attrs", () => {
+  it("inferAnnotationTargets infers only non-ambiguous annotation attributes", () => {
     const source = [
       `@pkg.LogStartEnd(start = "MSG_START", end = "MSG_END", exception = "MISS")`,
       `@LogStartEnd(start = "MSG_START")`,
@@ -57,17 +98,22 @@ describe("inference", () => {
     const targets = inferAnnotationTargets(source, keys);
     assert.deepStrictEqual(
       targets,
-      new Set(["LogStartEnd#start", "LogStartEnd#end"])
+      new Set(["LogStartEnd#start", "LogStartEnd#end"]),
     );
+  });
 
-    const regexes = inferAnnotationRegexSources(source, keys);
-    assert.ok(
-      regexes.some((r) => new RegExp(r, "g").test(`@LogStartEnd(start="MSG_START")`))
+  it("value の抽出パターンは名前付き属性と省略形の両方からキーだけを返す", () => {
+    const patterns = messagePatterns(
+      '@pkg.Label("MSG") class A {}',
+      new Set(["MSG"]),
     );
-    assert.ok(
-      regexes.some((r) => new RegExp(r, "g").test(`@LogStartEnd(foo=1, end="MSG_END")`))
-    );
-    assert.strictEqual(regexes.some((r) => r.includes("exception")), false);
+    const pattern = patterns.find((item) => item.target === "Label#value")!;
+    const text =
+      '@Label(value="FIRST") class B {} @pkg.Label("SECOND") class C {} @Label(other="SKIP") class D {}';
+    expect(Array.from(text.matchAll(pattern), (match) => match[1])).toEqual([
+      "FIRST",
+      "SECOND",
+    ]);
   });
 
   it("inferAnnotationTargets skips malformed annotation forms", () => {
@@ -88,104 +134,88 @@ describe("inference", () => {
     assert.strictEqual(targets.has("Ann#arr"), false);
   });
 
-  it("parseCallLikeArg parses method call and arg count", () => {
-    assert.deepStrictEqual(parseCallLikeArg("createLogParams(a, b)"), {
-      methodName: "createLogParams",
-      argCount: 2,
-    });
-    assert.deepStrictEqual(parseCallLikeArg("Utils.buildArgs ( req )"), {
-      methodName: "buildArgs",
-      argCount: 1,
-    });
-    assert.deepStrictEqual(parseCallLikeArg("emptyArgs()"), {
-      methodName: "emptyArgs",
-      argCount: 0,
-    });
-  });
-
-  it("parseCallLikeArg rejects non-call and malformed expressions", () => {
-    assert.strictEqual(parseCallLikeArg("justVariable"), null);
-    assert.strictEqual(parseCallLikeArg("(a, b)"), null);
-    assert.strictEqual(parseCallLikeArg("buildArgs(a)) + suffix"), null);
-    assert.strictEqual(parseCallLikeArg(".buildArgs(a)"), null);
-    assert.strictEqual(parseCallLikeArg("buildArgs(a))"), null);
-    assert.deepStrictEqual(parseCallLikeArg("f(,a)"), {
-      methodName: "f",
-      argCount: 1,
-    });
-    assert.strictEqual(parseCallLikeArg("a.b.c."), null);
-    assert.deepStrictEqual(parseCallLikeArg("buildArgs(a, b, c)"), {
-      methodName: "buildArgs",
-      argCount: 3,
-    });
-  });
-
   it("matchesInferredCompletionContext matches method invocation context", () => {
     assert.strictEqual(
       matchesInferredCompletionContext(
         `infrastructureLogger.log("`,
         ["infrastructureLogger.log"],
-        new Set()
+        new Set(),
       ),
-      true
+      true,
     );
     assert.strictEqual(
-      matchesInferredCompletionContext(`foo.log("`, ["appLogger.log"], new Set()),
-      true
+      matchesInferredCompletionContext(
+        `foo.log("`,
+        ["appLogger.log"],
+        new Set(),
+      ),
+      true,
     );
   });
+
+  it.each(["System.out", "java.lang.System.err"])(
+    "does not complete %s.println even when another println method accepts keys",
+    (receiver) => {
+      const matches = matchesInferredCompletionContext(
+        `${receiver}.println("MSG`,
+        ["appLogger.println"],
+        new Set(),
+      );
+      assert.strictEqual(matches, false);
+    },
+  );
 
   it("matchesInferredCompletionContext matches annotation assignment context", () => {
     assert.strictEqual(
       matchesInferredCompletionContext(
         `@LogStartEnd(start="`,
         [],
-        new Set(["LogStartEnd#start"])
+        new Set(["LogStartEnd#start"]),
       ),
-      true
+      true,
     );
     assert.strictEqual(
       matchesInferredCompletionContext(
         `@a.b.LogStartEnd(end = "`,
         [],
-        new Set(["LogStartEnd#end"])
+        new Set(["LogStartEnd#end"]),
       ),
-      true
+      true,
     );
   });
 
   it("matchesInferredCompletionContext returns false for unsupported contexts", () => {
     assert.strictEqual(
       matchesInferredCompletionContext(`plain text`, ["a.log"], new Set()),
-      false
+      false,
     );
     assert.strictEqual(
       matchesInferredCompletionContext(`foo("`, [], new Set()),
-      false
+      false,
     );
     assert.strictEqual(
       matchesInferredCompletionContext(`start="`, [], new Set(["A#start"])),
-      false
+      false,
     );
     assert.strictEqual(
       matchesInferredCompletionContext(`@1Bad(start="`, [], new Set()),
-      false
+      false,
     );
     assert.strictEqual(
       matchesInferredCompletionContext(`@LogStartEnd(="`, [], new Set()),
-      false
+      false,
     );
     assert.strictEqual(
       matchesInferredCompletionContext(`@Ann(1a="`, [], new Set()),
-      false
+      false,
     );
     assert.strictEqual(
       matchesInferredCompletionContext(`("`, ["x.y"], new Set()),
-      false
+      false,
     );
     assert.strictEqual(
       matchesInferredCompletionContext(`foo "`, ["x.y"], new Set()),
-      false
+      false,
     );
   });
 });

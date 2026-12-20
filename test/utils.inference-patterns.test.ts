@@ -1,7 +1,7 @@
+import { strict as assert } from "assert";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { strict as assert } from "assert";
 import * as vscode from "vscode";
 
 jest.mock("vscode", () => ({
@@ -20,13 +20,22 @@ jest.mock("vscode", () => ({
   },
   Uri: { file: (fsPath: string) => ({ fsPath }) },
   Position: class {
-    constructor(public line: number, public character: number) {}
+    constructor(
+      public line: number,
+      public character: number,
+    ) {}
   },
   Range: class {
-    constructor(public start: any, public end: any) {}
+    constructor(
+      public start: any,
+      public end: any,
+    ) {}
   },
   Selection: class {
-    constructor(public start: any, public end: any) {}
+    constructor(
+      public start: any,
+      public end: any,
+    ) {}
   },
   ViewColumn: { One: 1 },
 }));
@@ -63,16 +72,28 @@ describe("getCustomPatterns inference", () => {
     await loadPropertyDefinitions();
     const text = [
       `appLogger.warn("MSG_START");`,
-      `@LogStartEnd(start = "MSG_END")`,
+      `@pkg.LogStartEnd(start = "MSG_START", end = "MSG_END", exception = "MISS")`,
     ].join("\n");
 
     const regexes = getCustomPatterns(text);
     assert.ok(regexes.some((re) => re.test(`appLogger.warn("MSG_START")`)));
     assert.ok(
       regexes.some((re) => re.test(`@LogStartEnd(start = "MSG_END")`)),
-      `inferred annotation regexes: ${regexes.map((r) => r.source).join(", ")}`
+      `inferred annotation regexes: ${regexes.map((r) => r.source).join(", ")}`,
     );
     assert.ok(regexes.some((re) => re.test(`messageSource.getMessage("K")`)));
+    const annotations = regexes.filter((re) =>
+      re.target.startsWith("LogStartEnd#"),
+    );
+    assert.deepStrictEqual(annotations.map((re) => re.target).sort(), [
+      "LogStartEnd#end",
+      "LogStartEnd#start",
+    ]);
+    const end = annotations.find((re) => re.target === "LogStartEnd#end")!;
+    assert.strictEqual(
+      end.exec('@LogStartEnd(foo=1, end="MSG_END")')?.[1],
+      "MSG_END",
+    );
   });
 
   it("falls back to messageSource pattern when inference source is insufficient", () => {

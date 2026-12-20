@@ -34,7 +34,9 @@ describe("getMessageValueForKey cache fast-path", () => {
   });
 
   it("キャッシュに値がある場合は findPropertiesFiles/readPropertiesFile を辿らない", async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "jmk-cache-fastpath-"));
+    const tmpDir = fs.mkdtempSync(
+      path.join(os.tmpdir(), "jmk-cache-fastpath-"),
+    );
     const filePath = path.join(tmpDir, "messages.properties");
     fs.writeFileSync(filePath, "HELLO=world\n", "utf-8");
 

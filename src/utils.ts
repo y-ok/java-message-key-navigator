@@ -1,12 +1,12 @@
 import * as fs from "fs";
-import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
+import { messagePatterns, type MessagePattern } from "./inference";
 import { outputChannel } from "./outputChannel";
 import {
-  inferAnnotationRegexSources,
-  inferMethodPatterns,
-} from "./inference";
+  invalidatePropertyKeyIndex,
+  propertyKeyIndex,
+} from "./propertyKeyIndex";
 
 /**
  * In-memory cache of resolved message keys and property values.
@@ -15,21 +15,24 @@ let propertyCache: Record<string, string> = {};
 let loadedFiles = new Set<string>();
 
 /**
- * Check coverage by configured patterns without expanding the globs again.
- * @param uri Candidate from the workspace picker or Explorer.
+ * Returns whether the last property load included the file, including files
+ * matched by a glob.
+ *
+ * @param uri File selected in the workspace or Explorer.
  */
 export function isMessageFile(uri: vscode.Uri): boolean {
   return loadedFiles.has(uri.fsPath);
 }
 
 /**
- * Loads `.properties` files matched by the configured globs into memory.
+ * Loads each matching file once, replaces the cached values and file paths, and
+ * invalidates the shared key index. Later definitions override earlier values
+ * for the same key.
  *
- * @param customPropertyGlobs Optional glob overrides used by tests or dynamic
- * configuration flows.
+ * @param customPropertyGlobs Optional patterns overriding workspace settings.
  */
 export async function loadPropertyDefinitions(
-  customPropertyGlobs: string[] = []
+  customPropertyGlobs: string[] = [],
 ): Promise<void> {
   // Publish paths and values together after all globs have resolved.
   const files = new Set<string>();
@@ -37,7 +40,7 @@ export async function loadPropertyDefinitions(
 
   // Choose the glob list, falling back to workspace settings when needed.
   const config = vscode.workspace.getConfiguration(
-    "java-message-key-navigator"
+    "java-message-key-navigator",
   );
   const globs: string[] =
     customPropertyGlobs.length > 0
@@ -49,11 +52,13 @@ export async function loadPropertyDefinitions(
     outputChannel.appendLine(`🔍 findFiles pattern: ${pattern}`);
     const uris = await vscode.workspace.findFiles(pattern);
     outputChannel.appendLine(
-      `  → found: ${uris.map((u) => u.fsPath).join(", ") || "none"}`
+      `  → found: ${uris.map((u) => u.fsPath).join(", ") || "none"}`,
     );
     for (const uri of uris) {
       const fp = uri.fsPath;
-      if (files.has(fp) || !fs.existsSync(fp)) {continue;}
+      if (files.has(fp) || !fs.existsSync(fp)) {
+        continue;
+      }
       files.add(fp);
       outputChannel.appendLine(`🔄 Loading properties: ${fp}`);
       const content = fs.readFileSync(fp, "utf-8");
@@ -67,82 +72,65 @@ export async function loadPropertyDefinitions(
     }
   }
   propertyCache = values;
+  invalidatePropertyKeyIndex();
   loadedFiles = files;
 }
 
 /**
- * Returns every property key currently present in the cache.
+ * Returns a new array containing all cached property keys.
  */
 export function getAllPropertyKeys(): string[] {
   return Object.keys(propertyCache);
 }
 
 /**
- * Returns whether the given key exists in the in-memory cache.
+ * Returns whether the cache contains the key, including keys with empty values.
  *
- * @param key Property key to check in cache.
+ * @param key Property key to look up.
  */
 export function isPropertyDefined(key: string): boolean {
   return Object.prototype.hasOwnProperty.call(propertyCache, key);
 }
 
 /**
- * Returns the cached property value for the given key.
+ * Returns the cached property value or `undefined` if the key is missing.
  *
- * @param key Property key whose value should be returned.
+ * @param key Property key to look up.
  */
 export function getPropertyValue(key: string): string | undefined {
   return propertyCache[key];
 }
 
 /**
- * Builds extraction regexes from the extension configuration.
+ * Builds message key patterns from Java source and the shared property key
+ * index. An empty document yields the default Spring pattern.
  *
- * @param documentText Java source text used for inference-based pattern expansion.
+ * @param documentText Java source text used for message key inference.
  */
-export function getCustomPatterns(documentText = ""): RegExp[] {
-  const definedKeys = new Set(getAllPropertyKeys());
-  const shouldInfer = documentText.trim().length > 0;
-  const inferredMethods = shouldInfer
-    ? inferMethodPatterns(documentText, definedKeys)
-    : [];
-  const inferredAnnotationPatterns = shouldInfer
-    ? inferAnnotationRegexSources(documentText, definedKeys)
-    : [];
-
-  const invocationRegexes = [...inferredMethods, "messageSource.getMessage"].map(
-    (method) => {
-      const esc = method.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      return new RegExp(`(?:[\\w$]+\\.)?${esc}\\(\\s*['"]([^'"]+)['"]`, "g");
-    }
-  );
-
-  // 2) Compile inferred annotation regex patterns.
-  const annotationRegexes = inferredAnnotationPatterns.map((pat) =>
-    new RegExp(pat, "g")
-  );
-
-  // 3) Return the combined pattern list.
-  return [...invocationRegexes, ...annotationRegexes];
+export function getCustomPatterns(documentText = ""): MessagePattern[] {
+  return messagePatterns(documentText, propertyKeyIndex(getAllPropertyKeys));
 }
 
 /**
- * Finds the location of the first properties entry that defines the key.
+ * Returns the file path and key range of the first matching definition, or
+ * `null` if no configured file defines the key.
  *
- * @param key Property key to locate in configured `.properties` files.
+ * @param key Property key to locate.
  */
 export async function findPropertyLocation(
-  key: string
+  key: string,
 ): Promise<{ filePath: string; range: vscode.Range } | null> {
   const config = vscode.workspace.getConfiguration(
-    "java-message-key-navigator"
+    "java-message-key-navigator",
   );
   const customGlobs = config.get<string[]>("propertyFileGlobs", []);
   for (const pattern of customGlobs) {
     const uris = await vscode.workspace.findFiles(pattern);
     for (const uri of uris) {
       const fp = uri.fsPath;
-      if (!fs.existsSync(fp)) {continue;}
+      if (!fs.existsSync(fp)) {
+        continue;
+      }
       const lines = fs.readFileSync(fp, "utf-8").split(/\r?\n/);
       const idx = lines.findIndex((l) => l.trim().startsWith(`${key}=`));
       if (idx !== -1) {
@@ -151,7 +139,7 @@ export async function findPropertyLocation(
           filePath: fp,
           range: new vscode.Range(
             new vscode.Position(idx, keyStart),
-            new vscode.Position(idx, keyStart + key.length)
+            new vscode.Position(idx, keyStart + key.length),
           ),
         };
       }
@@ -161,23 +149,20 @@ export async function findPropertyLocation(
 }
 
 /**
- * Inserts a new property key into the selected file and moves the cursor to
- * the value position.
+ * Inserts a missing key with an empty value, updates the cache, and moves the
+ * caret after the equals sign. Existing keys are left unchanged.
  *
  * @param key Property key to insert.
  * @param fileToUse Glob, relative path, or absolute path to the target file.
  */
 export async function addPropertyKey(key: string, fileToUse: string) {
-  // 1) Capture the source URI from the active editor.
-  const sourceUri = vscode.window.activeTextEditor?.document.uri;
-
-  // 2) Resolve a glob or relative path to a concrete properties file.
+  // Resolve a glob or relative path to a concrete properties file.
   let targetPath = fileToUse;
   if (!path.isAbsolute(fileToUse) || !fs.existsSync(fileToUse)) {
     const uris = await vscode.workspace.findFiles(fileToUse);
     if (uris.length === 0) {
       vscode.window.showErrorMessage(
-        `❌ Property file not found: ${fileToUse}`
+        `❌ Property file not found: ${fileToUse}`,
       );
       return;
     }
@@ -188,7 +173,7 @@ export async function addPropertyKey(key: string, fileToUse: string) {
     return;
   }
 
-  // 3) Read the file while preserving its original line ending style.
+  // Read the file while preserving its original line ending style.
   const raw = fs.readFileSync(targetPath, "utf-8");
   const eol = raw.includes("\r\n") ? "\r\n" : "\n";
   const allLines = raw.split(/\r?\n/);
@@ -199,13 +184,13 @@ export async function addPropertyKey(key: string, fileToUse: string) {
     .map((line) => line.split("=", 1)[0].trim())
     .filter((k) => k && !k.startsWith("#"));
 
-  // 4) Reject duplicate keys.
+  // Reject duplicate keys.
   if (keys.includes(key)) {
     vscode.window.showWarningMessage(`⚠️ "${key}" already exists in ${label}.`);
     return;
   }
 
-  // 5) Build a key-to-line-number map used to choose the insertion point.
+  // Build a key-to-line-number map used to choose the insertion point.
   const keyLineMap = new Map<string, number>();
   allLines.forEach((line, idx) => {
     const rawKey = line.split("=", 1)[0].trim();
@@ -228,17 +213,18 @@ export async function addPropertyKey(key: string, fileToUse: string) {
     insertIdx = keyLineMap.get(nextKey) ?? allLines.length;
   }
 
-  // 6) Insert the new line and save the file.
+  // Insert the new line and save the file.
   allLines.splice(insertIdx, 0, `${key}=`);
   fs.writeFileSync(targetPath, allLines.join(eol), "utf-8");
   vscode.window.showInformationMessage(
-    `✅ Added "${key}" to ${label}! (line ${insertIdx + 1})`
+    `✅ Added "${key}" to ${label}! (line ${insertIdx + 1})`,
   );
 
-  // 7) Update only the new key in cache without rebuilding other entries.
+  // Update only the new key in cache without rebuilding other entries.
   propertyCache[key] = "";
+  invalidatePropertyKeyIndex();
 
-  // 8) Open the properties file in the primary editor column.
+  // Open the properties file in the primary editor column.
   const propDoc = await vscode.workspace.openTextDocument(targetPath);
   const propEd = await vscode.window.showTextDocument(propDoc, {
     viewColumn: vscode.ViewColumn.One,
@@ -246,20 +232,18 @@ export async function addPropertyKey(key: string, fileToUse: string) {
     preview: false,
   });
 
-  // 9) Move the caret to the value position on the inserted line.
-  if (propEd) {
-    // Read the inserted line back from the VS Code document.
-    const line = propDoc.lineAt(insertIdx);
-    // Place the caret after "=" when present, otherwise at the end of the line.
-    const eqIdx = line.text.indexOf("=");
-    const eqPos = eqIdx >= 0 ? eqIdx + 1 : line.text.length;
-    const pos = new vscode.Position(insertIdx, eqPos);
-    propEd.selection = new vscode.Selection(pos, pos);
-    propEd.revealRange(new vscode.Range(pos, pos));
-  }
+  // Move the caret to the value position on the inserted line.
+  const line = propDoc.lineAt(insertIdx);
+  const eqIdx = line.text.indexOf("=");
+  const pos = new vscode.Position(
+    insertIdx,
+    eqIdx >= 0 ? eqIdx + 1 : line.text.length,
+  );
+  propEd.selection = new vscode.Selection(pos, pos);
+  propEd.revealRange(new vscode.Range(pos, pos));
 
   outputChannel.appendLine(
-    `📍 Added ${key}= to ${label} at line ${insertIdx + 1}`
+    `📍 Added ${key}= to ${label} at line ${insertIdx + 1}`,
   );
 }
 
@@ -284,19 +268,20 @@ export async function findPropertiesFiles(): Promise<vscode.Uri[]> {
  * @param uri URI of the properties file to read.
  */
 export async function readPropertiesFile(
-  uri: vscode.Uri
+  uri: vscode.Uri,
 ): Promise<{ lines: string[] }> {
   const doc = await vscode.workspace.openTextDocument(uri);
   return { lines: doc.getText().split(/\r?\n/) };
 }
 
 /**
- * Returns the first property value found for the given key.
+ * Returns the cached value when available. On a cache miss, searches the
+ * configured files in order and returns the first match or `undefined`.
  *
- * @param key Property key whose value should be resolved.
+ * @param key Message key to look up.
  */
 export async function getMessageValueForKey(
-  key: string
+  key: string,
 ): Promise<string | undefined> {
   const cached = getPropertyValue(key);
   if (cached !== undefined) {

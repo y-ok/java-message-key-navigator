@@ -19,14 +19,16 @@ export class PropertiesQuickFixProvider implements vscode.CodeActionProvider {
   public async provideCodeActions(
     document: vscode.TextDocument,
     range: vscode.Range,
-    context: vscode.CodeActionContext
+    context: vscode.CodeActionContext,
   ): Promise<vscode.CodeAction[]> {
     const diagnostics = context.diagnostics.filter(
       (d) =>
         d.code === "undefinedMessageKey" &&
-        d.range.intersection(range) !== undefined
+        d.range.intersection(range) !== undefined,
     );
-    if (diagnostics.length === 0) {return [];}
+    if (diagnostics.length === 0) {
+      return [];
+    }
 
     // Extract the missing key from the diagnostic range.
     const key = document.getText(range).replace(/["']/g, "").trim();

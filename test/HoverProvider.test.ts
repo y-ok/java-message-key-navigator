@@ -1,259 +1,180 @@
-/**
- * test/HoverProvider.test.ts
- */
-import { PropertiesHoverProvider } from "../src/HoverProvider";
-import * as utils from "../src/utils";
+import * as fs from "fs";
+import * as os from "os";
+import * as path from "path";
 import * as vscode from "vscode";
+import { PropertiesHoverProvider } from "../src/HoverProvider";
 import { outputChannel } from "../src/outputChannel";
+import { loadPropertyDefinitions } from "../src/utils";
 
-// ——— vscode API モック
-jest.mock("vscode", () => {
-  const actual = jest.requireActual("vscode");
-  return {
-    __esModule: true,
-    ...actual,
-    workspace: { getConfiguration: jest.fn() },
-    MarkdownString: class {
-      value: string;
-      constructor(val: string) {
-        this.value = val;
-      }
-    },
-    Hover: class {
-      contents: any[];
-      constructor(contents: any) {
-        this.contents = [contents];
-      }
-    },
-    Diagnostic: class {
-      constructor(
-        public range: any,
-        public message: string,
-        public severity: any
-      ) {}
-    },
-    DiagnosticSeverity: { Error: 0 },
-    Range: class {
-      constructor(public start: any, public end: any) {}
-    },
-  };
-});
+jest.mock("vscode", () => ({
+  workspace: { getConfiguration: jest.fn(), findFiles: jest.fn() },
+  MarkdownString: class {
+    constructor(public value: string) {}
+  },
+  Hover: class {
+    contents: vscode.MarkdownString[];
+    constructor(contents: vscode.MarkdownString) {
+      this.contents = [contents];
+    }
+  },
+}));
 
-// outputChannel モック
 jest.mock("../src/outputChannel", () => ({
-  __esModule: true,
   outputChannel: { appendLine: jest.fn() },
 }));
 
-// ユーティリティ関数モック
-jest.mock("../src/utils", () => ({
-  __esModule: true,
-  getCustomPatterns: jest.fn(),
-  getPropertyValue: jest.fn(),
-}));
-
 describe("PropertiesHoverProvider", () => {
-  let provider: PropertiesHoverProvider;
-  let doc: any;
-  let pos: any;
+  const provider = new PropertiesHoverProvider();
+  let directory: string;
+
+  beforeAll(async () => {
+    directory = fs.mkdtempSync(path.join(os.tmpdir(), "jmk-hover-"));
+    const file = path.join(directory, "labels.properties");
+    fs.writeFileSync(
+      file,
+      [
+        "MSG_KEY=Hello, World!",
+        "EQ_KEY=foo=bar",
+        "EMPTY=",
+        "LOG_START=Start Message",
+        "LOG_END=End Message",
+        "LOG_EXCEPTION=Exception Message",
+        "START001=Start",
+        "END001=End",
+        "EXC001=Exception",
+      ].join("\n"),
+    );
+    (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
+      { fsPath: file },
+    ]);
+    await loadPropertyDefinitions(["labels.properties"]);
+  });
+
+  afterAll(() => {
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
 
   beforeEach(() => {
-    provider = new PropertiesHoverProvider();
-    doc = {
-      getText: jest.fn(),
-      offsetAt: jest.fn(),
-    };
-    pos = { line: 0, character: 0 };
-    (utils.getCustomPatterns as jest.Mock).mockReset();
-    (utils.getPropertyValue as jest.Mock).mockReset();
+    jest.clearAllMocks();
   });
 
-  it("正常系: キー上でホバーした場合にメッセージが返る", () => {
+  function javaDocument(text: string) {
+    return {
+      getText: () => text,
+      offsetAt: (position: vscode.Position) => position.character,
+    } as vscode.TextDocument;
+  }
+
+  function hover(text: string, offset: number) {
+    return provider.provideHover(javaDocument(text), {
+      line: 0,
+      character: offset,
+    } as vscode.Position);
+  }
+
+  it("同じ文書の同じ位置に再度ホバーしてもメッセージを表示する", () => {
     const text = 'log("MSG_KEY");';
-    doc.getText.mockReturnValue(text);
-    // "MSG_KEY" の位置範囲内にいる想定
-    doc.offsetAt.mockReturnValue(text.indexOf("MSG_KEY") + 2);
+    const document = javaDocument(text);
+    const position = {
+      line: 0,
+      character: text.indexOf("MSG_KEY"),
+    } as vscode.Position;
+    const expected = { contents: [{ value: "Hello, World!" }] };
 
-    // "log"関数パターンのみ返す
-    (utils.getCustomPatterns as jest.Mock).mockReturnValue([
-      /log\("([^"]+)"\)/g,
-    ]);
-    (utils.getPropertyValue as jest.Mock).mockReturnValue("Hello, World!");
-
-    const res = provider.provideHover(doc, pos);
-    expect(res).toBeInstanceOf(vscode.Hover);
-    if (!res) fail();
-    const md = (res as vscode.Hover).contents[0] as vscode.MarkdownString;
-    expect(md.value).toBe("Hello, World!");
+    expect(provider.provideHover(document, position)).toMatchObject(expected);
+    expect(provider.provideHover(document, position)).toMatchObject(expected);
   });
 
-  it("正常系: 値に=を含む場合はコードブロックで返す", () => {
+  it("同じキーが複数回使われていても各位置でメッセージを表示する", () => {
+    const text = 'log("MSG_KEY"); log("MSG_KEY");';
+    for (const offset of [
+      text.indexOf("MSG_KEY"),
+      text.lastIndexOf("MSG_KEY") + "MSG_KEY".length,
+    ]) {
+      const result = hover(text, offset);
+      expect(result).toBeInstanceOf(vscode.Hover);
+      expect(result).toMatchObject({ contents: [{ value: "Hello, World!" }] });
+    }
+  });
+
+  it("値に = を含む場合はコードブロックで表示する", () => {
     const text = 'log("EQ_KEY");';
-    doc.getText.mockReturnValue(text);
-    doc.offsetAt.mockReturnValue(text.indexOf("EQ_KEY") + 2);
-
-    (utils.getCustomPatterns as jest.Mock).mockReturnValue([
-      /log\("([^"]+)"\)/g,
-    ]);
-    (utils.getPropertyValue as jest.Mock).mockReturnValue("foo=bar");
-
-    const res = provider.provideHover(doc, pos);
-    expect(res).toBeInstanceOf(vscode.Hover);
-    if (!res) fail();
-    const md = (res as vscode.Hover).contents[0] as vscode.MarkdownString;
-    expect(md.value).toMatch(/^```[\s\S]+```$/);
+    expect(hover(text, text.indexOf("EQ_KEY"))).toMatchObject({
+      contents: [{ value: "```\nfoo=bar\n```" }],
+    });
   });
 
-  it("異常系: 対象範囲外ならhoverは返らない", () => {
-    const text = 'log("NO_KEY");';
-    doc.getText.mockReturnValue(text);
-    // "NO_KEY"の外側（0）を指定
-    doc.offsetAt.mockReturnValue(0);
+  it.each([
+    '@pkg.Label("MSG_KEY") class A {}',
+    '@Label(value = "MSG_KEY") class A {}',
+  ])(
+    "value の省略の有無にかかわらず同じキーのメッセージを表示する（%s）",
+    (text) => {
+      expect(hover(text, text.indexOf("MSG_KEY"))).toMatchObject({
+        contents: [{ value: "Hello, World!" }],
+      });
+    },
+  );
 
-    (utils.getCustomPatterns as jest.Mock).mockReturnValue([
-      /log\("([^"]+)"\)/g,
-    ]);
-    (utils.getPropertyValue as jest.Mock).mockReturnValue("何も返さない");
+  it.each([
+    ["LOG_START", "Start Message"],
+    ["LOG_END", "End Message"],
+    ["LOG_EXCEPTION", "Exception Message"],
+  ])(
+    "アノテーションの属性値 %s に対応するメッセージを表示する",
+    (key, value) => {
+      const text =
+        '@LogStartEnd(start="LOG_START", end="LOG_END", exception="LOG_EXCEPTION") class A {}';
+      const offset = text.indexOf('"' + key + '"') + 1;
+      expect(hover(text, offset)).toMatchObject({ contents: [{ value }] });
+    },
+  );
 
-    const res = provider.provideHover(doc, pos);
-    expect(res).toBeUndefined();
+  it.each([
+    [
+      '@LogStartEnd(start = "START001", end = "END001", exception = "EXC001") class Service {}',
+      "EXC001",
+      "Exception",
+    ],
+    ['audit.write("START001"); audit.write("START002");', "START001", "Start"],
+    [
+      '@Audit("END002") class A {} @Audit("END001") class B {}',
+      "END001",
+      "End",
+    ],
+  ])("独自の呼び出しで定義済みの %s の文言を表示する", (source, key, value) => {
+    expect(hover(source, source.indexOf(key))).toMatchObject({
+      contents: [{ value }],
+    });
   });
 
-  it("異常系: キーが取得できない場合hoverを返さない", () => {
-    const text = 'log("");';
-    doc.getText.mockReturnValue(text);
-    doc.offsetAt.mockReturnValue(text.indexOf('""') + 1);
-
-    (utils.getCustomPatterns as jest.Mock).mockReturnValue([
-      /log\("([^"]*)"\)/g,
-    ]);
-    (utils.getPropertyValue as jest.Mock).mockReturnValue(undefined);
-
-    const res = provider.provideHover(doc, pos);
-    expect(res).toBeUndefined();
+  it.each([
+    '|log("MSG_KEY");',
+    'messageSource.getMessage("|", null, locale);',
+    '// log("M|SG_KEY");',
+    'System.out.println("M|SG_KEY");',
+    'log("M|SG_KEY" + suffix);',
+    'log("M|SG_KEY"); log("unknown");',
+    'log("EQ_KEY", "M|SG_KEY");',
+    '@Label("MSG_KEY") class A {} @Label(value="|") class B {}',
+    '@Label("M|SG_KEY") class A {} @Label(value="unrelated") class B {}',
+    '@Label("M|SG_KEY" + suffix) class A {}',
+  ])("キーの範囲外や対象外の式には表示しない（%s）", (source) => {
+    const offset = source.indexOf("|");
+    expect(hover(source.replace("|", ""), offset)).toBeUndefined();
   });
 
-  it("異常系: すでにprocessedKeysに含まれるキーでも常にHoverが返る", () => {
-    const text = 'log("DUP_KEY");log("DUP_KEY");';
-    doc.getText.mockReturnValue(text);
-    doc.offsetAt.mockReturnValue(text.indexOf("DUP_KEY") + 2);
-
-    (utils.getCustomPatterns as jest.Mock).mockReturnValue([
-      /log\("([^"]+)"\)/g,
-    ]);
-    (utils.getPropertyValue as jest.Mock)
-      .mockReturnValueOnce("message1")
-      .mockReturnValueOnce("message2");
-
-    // 1回目
-    const first = provider.provideHover(doc, pos);
-    expect(first).toBeInstanceOf(vscode.Hover);
-
-    // 2回目もHoverが返る
-    const second = provider.provideHover(doc, pos);
-    expect(second).toBeInstanceOf(vscode.Hover);
-  });
-
-  describe("LogStartEndアノテーション対応", () => {
-    const text = '@LogStartEnd(start="S", end="E", exception="X")';
-    beforeEach(() => {
-      // LogStartEnd用の正規表現を返す
-      (utils.getCustomPatterns as jest.Mock).mockReturnValue([
-        /@LogStartEnd\(\s*start="([^"]+)"\s*,\s*end="([^"]+)"\s*,\s*exception="([^"]+)"\s*\)/g,
-      ]);
-      // プロパティサービスのモック
-      (utils.getPropertyValue as jest.Mock).mockImplementation(
-        (key: string) => {
-          switch (key) {
-            case "S":
-              return "Start Message";
-            case "E":
-              return "End Message";
-            case "X":
-              return "Exception Message";
-            default:
-              return undefined;
-          }
-        }
+  it.each(["MISSING", "EMPTY"])(
+    "未定義または値が空のキー %s は表示しない",
+    (key) => {
+      const text = 'messageSource.getMessage("' + key + '", null, locale);';
+      expect(hover(text, text.indexOf(key))).toBeUndefined();
+      expect(outputChannel.appendLine).toHaveBeenCalledWith(
+        expect.stringContaining("Hover target key: " + key),
       );
-      doc.getText.mockReturnValue(text);
-    });
-
-    it("start属性にホバーすると対応メッセージが返る", () => {
-      doc.offsetAt.mockReturnValue(text.indexOf("S") + 1);
-      const res = provider.provideHover(doc, pos);
-      expect(res).toBeInstanceOf(vscode.Hover);
-      const md = (res as vscode.Hover).contents[0] as vscode.MarkdownString;
-      expect(md.value).toBe("Start Message");
-    });
-
-    it("end属性にホバーすると対応メッセージが返る", () => {
-      doc.offsetAt.mockReturnValue(text.indexOf("E") + 1);
-      const res = provider.provideHover(doc, pos);
-      expect(res).toBeInstanceOf(vscode.Hover);
-      const md = (res as vscode.Hover).contents[0] as vscode.MarkdownString;
-      expect(md.value).toBe("End Message");
-    });
-
-    it("exception属性にホバーすると対応メッセージが返る", () => {
-      doc.offsetAt.mockReturnValue(text.indexOf("X") + 1);
-      const res = provider.provideHover(doc, pos);
-      expect(res).toBeInstanceOf(vscode.Hover);
-      const md = (res as vscode.Hover).contents[0] as vscode.MarkdownString;
-      expect(md.value).toBe("Exception Message");
-    });
-  });
-
-  describe("PropertiesHoverProvider – value falsy スキップ", () => {
-    let provider: PropertiesHoverProvider;
-    let doc: any;
-    const pos = { line: 0, character: 1 } as vscode.Position;
-
-    beforeEach(() => {
-      jest.clearAllMocks();
-      provider = new PropertiesHoverProvider();
-      doc = {
-        getText: jest.fn().mockReturnValue('log("SKIP_KEY");'),
-        offsetAt: jest.fn().mockReturnValue(5), // 範囲内
-        uri: { fsPath: "/foo/Bar.java" },
-      } as any;
-      // まずは log("KEY") パターン
-      (utils.getCustomPatterns as jest.Mock).mockReturnValue([
-        /log\("([^"]+)"\)/g,
-      ]);
-    });
-
-    it("getPropertyValue が undefined のときは Displaying hover message を出さない", () => {
-      (utils.getPropertyValue as jest.Mock).mockReturnValue(undefined);
-
-      const res = provider.provideHover(doc, pos);
-      expect(res).toBeUndefined();
-
-      const logs = (outputChannel.appendLine as jest.Mock).mock.calls.map(
-        ([msg]: [string]) => msg
+      expect(outputChannel.appendLine).not.toHaveBeenCalledWith(
+        expect.stringContaining("Displaying hover message"),
       );
-      expect(logs[0]).toContain("✅ Hover target key: SKIP_KEY");
-      // 「📢 Displaying hover message」は含まれない
-      expect(logs.some((l) => l.includes("📢 Displaying hover message"))).toBe(
-        false
-      );
-    });
-
-    it('getPropertyValue が空文字列 "" のときも Displaying hover message を出さない', () => {
-      (utils.getPropertyValue as jest.Mock).mockReturnValue("");
-
-      const res = provider.provideHover(doc, pos);
-      expect(res).toBeUndefined();
-
-      const logs = (outputChannel.appendLine as jest.Mock).mock.calls.map(
-        ([msg]: [string]) => msg
-      );
-      expect(logs[0]).toContain("✅ Hover target key: SKIP_KEY");
-      expect(logs).not.toEqual(
-        expect.arrayContaining([
-          expect.stringContaining("📢 Displaying hover message"),
-        ])
-      );
-    });
-  });
+    },
+  );
 });

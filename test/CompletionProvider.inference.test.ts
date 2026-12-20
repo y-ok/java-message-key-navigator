@@ -1,12 +1,11 @@
 import { strict as assert } from "assert";
 import type { CompletionItem, Position, TextDocument } from "vscode";
-import * as vscode from "vscode";
-import * as utils from "../src/utils";
 import { MessageKeyCompletionProvider } from "../src/CompletionProvider";
+import { invalidatePropertyKeyIndex } from "../src/propertyKeyIndex";
+import * as utils from "../src/utils";
 
 jest.mock("vscode", () => ({
   __esModule: true,
-  workspace: { getConfiguration: jest.fn() },
   CompletionItem: class {
     label: string;
     kind: any;
@@ -36,18 +35,68 @@ describe("MessageKeyCompletionProvider inference mode", () => {
 
   beforeEach(() => {
     jest.clearAllMocks();
+    invalidatePropertyKeyIndex();
     provider = new MessageKeyCompletionProvider();
     (utils.getAllPropertyKeys as jest.Mock).mockReturnValue([
       "MSG_START",
       "MSG_END",
     ]);
     (utils.getPropertyValue as jest.Mock).mockImplementation(
-      (k: string) => `value:${k}`
+      (k: string) => `value:${k}`,
     );
-    (vscode.workspace.getConfiguration as jest.Mock).mockReturnValue({
-      get: (_key: string) => [],
-    });
   });
+
+  it.each<[string, string[] | undefined]>([
+    ['@LogStartEnd(start = "STA|") class A {}', ["START001"]],
+    ['@LogStartEnd(start = "START001", end = "EN|', ["END001"]],
+    [
+      '@pkg.LogStartEnd(start = "START001", end = "END001", exception = "EX|") class A {}',
+      ["EXC001"],
+    ],
+    ['@Trace(from = "START001", to = "|', ["START001", "END001", "EXC001"]],
+    [
+      '@Trace(from = "|", to = "END001") class A {}',
+      ["START001", "END001", "EXC001"],
+    ],
+    ['@Label("ex|") class A {}', ["EXC001"]],
+    ['audit.record("sta|', ["START001"]],
+    [
+      'audit.record("START002"); audit.record("START001"); audit.record("EN|',
+      ["END001"],
+    ],
+    ['other.record("plain text"); other.record("STA|', undefined],
+    [
+      '@Trace(note="plain text") class A {} @Trace(start="START001", note="STA|',
+      undefined,
+    ],
+    ['@Trace(start="START001") class A {} @Trace(note="|', undefined],
+    ['@Trace(start="START001", note="unrelated|', undefined],
+    ['@Trace(start="STA|', ["START001"]],
+    ['@Trace(start="|', undefined],
+    ['@Trace(start="not a key", note="|', undefined],
+    ['System.out.println("STA|', undefined],
+    ['audit.record(1, "STA|', undefined],
+    ['// audit.record("STA|', undefined],
+    ['@Trace(start="ART|', undefined],
+  ])(
+    "初出の独自メソッドと属性は入力中の接頭辞や同じ注釈内のキーを考慮する（%s）",
+    async (source, expected) => {
+      jest
+        .mocked(utils.getAllPropertyKeys)
+        .mockReturnValue(["START001", "END001", "EXC001"]);
+      const text = source.replace("|", "");
+      const document = {
+        getText: () => text,
+        lineAt: () => ({ text }),
+        offsetAt: (position: Position) => position.character,
+      } as unknown as TextDocument;
+      const items = await provider.provideCompletionItems(document, {
+        line: 0,
+        character: source.indexOf("|"),
+      } as Position);
+      expect(items?.map((item) => item.insertText)).toEqual(expected);
+    },
+  );
 
   it("returns completion items when inferred method context matches", async () => {
     const fullText = [
@@ -58,25 +107,91 @@ describe("MessageKeyCompletionProvider inference mode", () => {
     const doc = {
       getText: () => fullText,
       lineAt: () => ({ text: line }),
+      offsetAt: (position: Position) =>
+        fullText.lastIndexOf("\n") + 1 + position.character,
     } as unknown as TextDocument;
     const pos = { line: 1, character: line.length } as Position;
 
     const items = (await provider.provideCompletionItems(
       doc,
-      pos
+      pos,
     )) as CompletionItem[];
     assert.strictEqual(items.length, 2);
     assert.strictEqual(items[0].insertText, "MSG_START");
   });
 
+  it("completes a partially edited key in a multiline call", async () => {
+    const lines = [
+      'appLogger.warn("MSG_START");',
+      "appLogger.warn(",
+      '  "MSG_Edited");',
+    ];
+    const text = lines.join("\n");
+    const pos = { line: 2, character: lines[2].indexOf("dited") } as Position;
+    const doc = {
+      getText: () => text,
+      lineAt: (position: Position) => ({ text: lines[position.line] }),
+      offsetAt: (position: Position) =>
+        lines.slice(0, position.line).join("\n").length +
+        1 +
+        position.character,
+    } as unknown as TextDocument;
+
+    const items = await provider.provideCompletionItems(doc, pos);
+    assert.deepStrictEqual(
+      items?.map((item) => item.insertText),
+      ["MSG_END"],
+    );
+  });
+
+  it.each<[string, string, string[] | undefined]>([
+    [
+      'logger.log("MSG_START"); other.log("',
+      '"); other.log("ordinary text");',
+      undefined,
+    ],
+    [
+      'class A { void run() { messageSource.getMessage("',
+      '"); } OtherService messageSource; }',
+      undefined,
+    ],
+    [
+      'class A { void run() { labels.getMessage("',
+      '", null, locale); } MessageSource labels; }',
+      ["MSG_START", "MSG_END"],
+    ],
+    [
+      'class A { void one(MessageSource s) { s.getMessage("MSG_START", null, locale); } void two(OtherService s) { s.getMessage("',
+      '"); } }',
+      undefined,
+    ],
+  ])(
+    "文書内の呼び出しと宣言を考慮して補完する（%s）",
+    async (prefix, suffix, expected) => {
+      const text = prefix + suffix;
+      const document = {
+        getText: () => text,
+        lineAt: () => ({ text }),
+        offsetAt: (position: Position) => position.character,
+      } as unknown as TextDocument;
+      const items = await provider.provideCompletionItems(document, {
+        line: 0,
+        character: prefix.length,
+      } as Position);
+      expect(items?.map((item) => item.insertText)).toEqual(expected);
+    },
+  );
+
   it("returns undefined when inferred context does not match", async () => {
-    const fullText = `foo("BAR");`;
-    const line = `plain("`;
+    const line = 'plain("';
+    const fullText = 'foo("MSG_START");\n' + line;
     const doc = {
       getText: () => fullText,
       lineAt: () => ({ text: line }),
+      offsetAt: (position: Position) =>
+        fullText.lastIndexOf("\n") + 1 + position.character,
     } as unknown as TextDocument;
-    const pos = { line: 0, character: line.length } as Position;
+    const pos = { line: 1, character: line.length } as Position;
 
     const result = await provider.provideCompletionItems(doc, pos);
     assert.strictEqual(result, undefined);

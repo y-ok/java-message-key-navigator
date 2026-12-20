@@ -110,6 +110,10 @@
     "type": "git",
     "url": "https://github.com/y-ok/java-message-key-navigator.git"
   },
+  "dependencies": {
+    "@lezer/common": "^1.5.7",
+    "@lezer/java": "^1.2.4"
+  },
   "overrides": {
     "glob@^10 || ^13": "14.0.9",
     "minimatch@^10": "11.0.19"
