@@ -4,219 +4,53 @@
 [![CI](https://github.com/y-ok/java-message-key-navigator/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/y-ok/java-message-key-navigator/actions/workflows/ci.yml)
 [![Coverage](https://codecov.io/gh/y-ok/java-message-key-navigator/branch/main/graph/badge.svg)](https://codecov.io/gh/y-ok/java-message-key-navigator)
 
-**Java Message Key Navigator** is a VS Code extension designed to supercharge your Java internationalization (I18N) workflow. Hover over any I18N method call to instantly preview the corresponding value from your `.properties` files, and use ⌘/Ctrl + click to jump straight to the exact message-key definition. When a key is missing, you’ll see an automatic warning plus a one-click quick fix that inserts the new key in the correct sorted order—no more manual file edits or guesswork. With automatic key-context inference and support for multiple property-file globs, this extension keeps your message keys organized and your development flow uninterrupted.
+**Java Message Key Navigator** is a VS Code extension for managing and validating externalized messages in **Java and Kotlin**.
 
----
+See the actual message behind a key like `PLF2017` without opening a properties or YAML file. Find missing keys, detect placeholder mismatches, and navigate directly to message definitions.
 
-## 🚀 Key Features
+![Select PLF2017 in Java, preview “Order shipped.” and jump to its definition in messages.properties](images/complete-and-preview.gif)
 
-This extension provides powerful features to streamline your Java internationalization workflow:
+## Quick start
 
-**Hover Previews**
-Place your cursor on any call like
+1. [Install the extension](https://marketplace.visualstudio.com/items?itemName=y-ok.java-message-key-navigator) in VS Code 1.85 or later.
+2. Open your project folder. Press **F1** and run **Java Message Key Navigator: Manage Message Files**.
+3. Select your message files and press **OK**. Type inside the quotes of a message call to see suggestions.
 
-```java
-infrastructureLogger.log("PLF1001");
-```
+The picker searches each module’s `src/main/resources` folder. For other locations, right-click a file or folder in Explorer and choose **Add or Remove Message File** or **Add Message Folder**.
 
-and instantly see the localized message inline.
+## Add a missing key
 
-**Go to Definition**
-Use ⌘ Click (macOS) or Ctrl Click to jump directly to the exact message key in your `.properties` file.
+Hover over the warning, click **Add to properties file** or **Add to message file**, then choose a file. Enter the message and save.
 
-**Undefined Key Detection & Quick Fixes**
-When you use a key that doesn’t exist in any of your `.properties` files, a warning will appear automatically. The extension offers a quick fix that:
+![Add PLF500 to errors.properties and preview “Payment declined.” in Java](images/add-missing-key.gif)
 
-1. Resolves your configured `propertyFileGlobs` to actual `.properties` files.
-2. Reads each file line by line, strips comments and blank lines, and builds a list of existing keys.
-3. Checks for duplicate keys, aborting with a warning if the key already exists.
-4. Determines the correct insertion position by finding the first existing key lexicographically greater than your new key — for example, inserting `PLF4997` before `PLF4998` if needed.
-5. Splices the new key-value entry into the file, preserving the original line endings (CRLF/LF), rewrites the file in one go, reopens it, and moves your cursor directly to the inserted line.
-6. If multiple `.properties` files are present, prompts you with a dialog so you can select which file to add the new key to, giving you precise control over key organization.
+## Check your messages
 
-**Automatic Key Context Inference**
-The extension infers message-key call and annotation contexts directly from Java source and loaded `.properties` keys.  
-`messageSource.getMessage(...)` is always recognized automatically.
+Run **Validate All Files** and open **View → Problems**.
 
-**Multi-File Support**
-The extension supports multiple `.properties` files specified using glob patterns, for example:
+| Warning or error | What to do |
+| --- | --- |
+| Undefined key | Check the spelling and selected files before adding it. |
+| Placeholder mismatch | Pass one value for `{0}`, two for `{0}` and `{1}`. |
+| Duplicate key | Keep one definition per file. Across files, the first matching file wins. |
+| Potentially unused key | Check for runtime references before choosing **Delete**. Use **Ignore** to hide one or all unused-key warnings. |
+
+Run **Manage Ignored Keys** to restore warnings.
+
+## Workspace settings
+
+For custom paths or multi-root workspaces, edit `settings.json`. Ignored keys are exact and case-sensitive.
 
 ```json
-"java-message-key-navigator.propertyFileGlobs": [
-  "src/main/resources/message*.properties",
-  "src/main/resources/validation/**/*.properties"
-]
-```
-
-**Placeholder Count Validation**  
-Detects when the number of `{0}`, `{1}`, … placeholders in your `.properties` value does not match the number of arguments you pass in code.
-
-- 🔍 Supports array literals like `new Object[] {…}`, `new String[] {…}`, etc.
-- 🔍 Also supports varargs calls such as
-
-  ```java
-  infrastructureLogger.log("KEY", arg1, arg2, …);
-  ```
-
-- 🔍 Treats common exception arguments (e.g. `e`, `ex`, `exceptionObj`) as non-placeholder arguments in logger-style calls
-- ❌ Highlights any mismatch with a red squiggly underline in the editor for immediate correction
-
-## ⚙️ Configuration
-
-Open a project folder and a Java file, then choose **Select Files**. You can also
-run **Java Message Key Navigator: Manage Message Files** from the Command Palette.
-Select the `.properties` files you use for messages and confirm to save your
-selection in workspace settings. The search lists file paths without reading
-the contents of unselected files. Validation stays off until you configure a pattern.
-
-- To remove a file or glob, uncheck it in **Manage Message Files**. Cancelling leaves settings unchanged.
-- In Explorer, right-click a file to toggle it or choose **Add Message Folder** on a folder to include current and future `.properties` files recursively. Choose a folder dedicated to messages.
-- For multi-root workspaces, configure globs manually. A workspace pattern applies to every root.
-
-You can also edit **User** or **Workspace** `settings.json` directly.
-
-```jsonc
 {
-  // Which .properties files to read & write (glob patterns)
-  "java-message-key-navigator.propertyFileGlobs": [
-    "src/main/resources/message*.properties",
-    "src/main/resources/validation/**/*.properties",
-  ],
+  "java-message-key-navigator.propertyFileGlobs": ["**/src/main/resources/i18n/*.{properties,yml,yaml}"],
+  "java-message-key-navigator.enableUnusedKeyWarnings": true,
+  "java-message-key-navigator.ignoredUnusedKeys": ["email.footer"]
 }
 ```
 
-| Setting                                   | Description                                                                                                                                                |
-| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `propertyFileGlobs` (array)               | Glob patterns for your `.properties` files to include in look-up and auto-insertion                                                                        |
+## License and credits
 
----
+[MIT License](LICENSE.txt) · Forked from [TOMATOofGOHAN/java-i18n-ally](https://github.com/y-ok/java-message-key-navigator/tree/e1a877e7bfc8bc742d12c083eda5dd88742f46f1).
 
-## 📖 Usage
-
-1. **Hover**  
-   Hover over any supported method call to see the message value inline.
-
-2. **Definition**  
-   ⌘ Click / Ctrl Click to jump to the exact message key in the `.properties` file.
-
-3. **Quick Fix**
-   When you see “Undefined message key” warnings, click the lightbulb or press `⌨️ Cmd/Ctrl + .` to add the missing key in the correct sorted position of your chosen file.
-
-4. **Choose Target Property File**
-   If multiple property files are available, a dialog will appear letting you select which file the new key should be added to. This helps you manage multiple `.properties` files without manually editing each one.
-
-   ![Quick Fix target property file selection dialog](images/sample2.png)
-
-   ![Quick Fix property file picker](images/sample3.png)
-
-   ![Quick Fix insertion result in properties file](images/sample4.png)
-
-   ![Quick Fix command and editor interaction](images/sample5.png)
-
-5. **Completion for Existing Keys**
-   As you type inside supported method calls, existing keys are suggested as completion candidates, letting you quickly select an existing key.
-
-6. **Validate All Java Files**
-   Run command palette: `Java Message Key Navigator: Validate All Files` to validate all `src/main/java/**/*.java` files at once.
-
-   ![Validate All Java Files command output](images/sample1.png)
-
----
-
-## 🛠 Maintenance
-
-1. **Clone & install**
-
-   ```bash
-   git clone https://github.com/y-ok/java-message-key-navigator.git
-   cd java-message-key-navigator
-   npm install
-   ```
-
-2. **Build & package**
-
-   ```bash
-   npm run build
-   ```
-
-3. **Run in VS Code**
-   - Open this folder in VS Code
-   - Press **F5** to launch a fresh Extension Development Host
-
-4. **Or install the VSIX**
-
-   ```bash
-   code --install-extension java-message-key-navigator-(version).vsix
-   ```
-
-5. **Run benchmark-based regression checks (for maintainers)**
-
-   This benchmark is for maintainers changing Java file detection, validation, and cache update logic.
-   Its purpose is to catch performance regressions in large workspaces, especially accidental fallbacks
-   from incremental revalidation to full rescans.
-
-   It exercises the extension integration path with real files on disk:
-   - `activate`
-   - `validateAll`
-   - Java file change handling
-   - `.properties` save handling
-
-   It does **not** measure a real VS Code Extension Host session or end-user editor latency.
-
-   ```bash
-   npm run benchmark
-   ```
-
-   - Strict mode:
-
-   ```bash
-   npm run benchmark:strict
-   ```
-
-   - What it checks:
-     - full-workspace validation cost at `5000` and `10000` Java files
-     - incremental Java change stays incremental instead of degrading to a full rescan
-     - `.properties` save revalidates cached Java files through the expected path
-   - Measured metrics:
-     - wall time / CPU time
-     - memory delta (RSS / heap)
-     - disk I/O bytes and call counts (read/write)
-     - open Java document count (to detect accidental full rescans)
-   - Scenarios:
-     - `integration_validate_all_5000_java`
-     - `integration_validate_all_10000_java`
-     - `integration_incremental_java_change_10000`
-     - `integration_property_save_revalidate_10000`
-   - Threshold config: `benchmark/thresholds.json`
-   - Result JSON: `dist/benchmark/last-result.json`
-   - Cleanup: `npm run clean` removes the benchmark result JSON as well
-
-6. **GitHub Actions**
-
-   - CI workflow: [.github/workflows/ci.yml](.github/workflows/ci.yml)
-     - runs on `push` and `pull_request`
-     - executes `npm ci`, `npm run lint`, `npm test`, and `npm run build`
-     - uploads coverage and generated VSIX as workflow artifacts
-   - Release workflow: [.github/workflows/release.yml](.github/workflows/release.yml)
-     - runs only when a version tag such as `v1.0.14` is pushed
-     - requires the pushed tag to match `package.json` version
-     - reruns lint, tests, and `npm run benchmark:strict` before release upload
-     - creates the GitHub Release if it does not exist yet, then uploads the generated VSIX
-     - publishes the extension to Visual Studio Marketplace using `VSCE_PAT`
-
-   Required repository secret:
-   - `VSCE_PAT`: Personal Access Token for Visual Studio Marketplace publishing
-
----
-
-## 🛡 License
-
-This project is released under the [MIT License](LICENSE).
-Feel free to fork, adapt, and share!
-
----
-
-## Credits
-
-This extension is a fork of [TOMATOofGOHAN/java-i18n-ally](https://github.com/TOMATOofGOHAN/java-i18n-ally) (MIT License).
-Thank you [TOMATOofGOHAN](https://github.com/TOMATOofGOHAN) for the original work!
+Kotlin parsing uses [Tree-sitter](https://github.com/tree-sitter/tree-sitter) and [fwcd’s Kotlin grammar](LICENSE-tree-sitter-kotlin) compiled by Lumis. See the [MIT and BSD-3-Clause notices for @xmcl/asm](LICENSE-xmcl-asm).
