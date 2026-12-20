@@ -1,10 +1,13 @@
 import * as vscode from "vscode";
 import { isMessageFile } from "./utils";
 import { section, updateWorkspaceSetting } from "./workspaceSettings";
+import { isYamlFile } from "./yamlMessages";
 
 export const addPropertyKeyCommand = section + ".addPropertyKey";
 
 const setting = "propertyFileGlobs";
+export const yamlPattern = "**/*.{yml,yaml}";
+const excluded = "**/{.git,node_modules,target,build,.gradle,out,dist}/**";
 const dismissed = "messageFiles.dismissed";
 
 /**
@@ -28,18 +31,21 @@ function literalPath(uri: vscode.Uri): string {
 }
 
 /**
- * Offers configured patterns and uncovered properties files for selection.
+ * Offers configured patterns and uncovered message files for selection.
  * Existing patterns remain selected even when their files are missing.
  *
  * @param patterns Current workspace patterns in display order.
  */
 async function pickFiles(patterns: string[]) {
-  const files = await vscode.workspace.findFiles(
-    "**/*.properties",
-    "**/{.git,node_modules,target,build,.gradle,out,dist}/**",
-  );
+  const [properties, yaml] = await Promise.all([
+    vscode.workspace.findFiles("**/*.properties", excluded),
+    vscode.workspace.findFiles(yamlPattern, excluded),
+  ]);
   const choices = new Map(patterns.map((pattern) => [pattern, true]));
-  for (const file of files) {
+  for (const file of [
+    ...properties,
+    ...yaml.filter((uri) => isYamlFile(uri.fsPath)),
+  ]) {
     if (!isMessageFile(file)) {
       const path = literalPath(file);
       if (!choices.has(path)) {
@@ -49,7 +55,7 @@ async function pickFiles(patterns: string[]) {
   }
   if (!choices.size) {
     void vscode.window.showInformationMessage(
-      "No .properties files found in this workspace.",
+      "No .properties, .yml or .yaml files found in this workspace.",
     );
     return;
   }
@@ -72,7 +78,7 @@ async function pickFiles(patterns: string[]) {
  * @param uri File or directory selected in the workspace.
  * @param folder Whether to include properties files in all subdirectories.
  */
-function editPath(patterns: string[], uri: vscode.Uri, folder: boolean) {
+async function editPath(patterns: string[], uri: vscode.Uri, folder: boolean) {
   const root = vscode.workspace.getWorkspaceFolder(uri);
   if (!root) {
     void vscode.window.showWarningMessage(
@@ -83,7 +89,18 @@ function editPath(patterns: string[], uri: vscode.Uri, folder: boolean) {
   const path = literalPath(uri);
   if (folder) {
     const prefix = root.uri.fsPath === uri.fsPath ? "" : path + "/";
-    return [...new Set([...patterns, prefix + "**/*.properties"])];
+    const properties = prefix + "**/*.properties";
+    const yaml = prefix + yamlPattern;
+    const matches = await vscode.workspace.findFiles(yaml, excluded, 1);
+    // A folder may contain unrelated configuration, so YAML requires opt-in.
+    if (matches.some((file) => isYamlFile(file.fsPath))) {
+      const selected = await vscode.window.showQuickPick(
+        [properties, yaml, prefix + "**/*.{properties,yml,yaml}"],
+        { placeHolder: "Select the message file pattern for this folder" },
+      );
+      return selected ? [...new Set([...patterns, selected])] : undefined;
+    }
+    return [...new Set([...patterns, properties])];
   }
   if (patterns.includes(path)) {
     return patterns.filter((value) => value !== path);
@@ -129,7 +146,7 @@ async function manage(action: "pick" | "toggle" | "folder", uri?: vscode.Uri) {
           return;
         }
       }
-      next = editPath(patterns, uri, action === "folder");
+      next = await editPath(patterns, uri, action === "folder");
     }
     const original = JSON.stringify(patterns);
     if (!next || JSON.stringify(next) === original) {
@@ -150,13 +167,16 @@ async function manage(action: "pick" | "toggle" | "folder", uri?: vscode.Uri) {
 }
 
 /**
- * Recognizes properties files by path even when the editor uses another
+ * Recognizes message files by path even when the editor uses another
  * language mode.
  *
  * @param uri Document URI to check.
  */
 export function isPropertiesFile(uri: vscode.Uri): boolean {
-  return uri.scheme === "file" && uri.fsPath.endsWith(".properties");
+  return (
+    uri.scheme === "file" &&
+    (uri.fsPath.endsWith(".properties") || isYamlFile(uri.fsPath))
+  );
 }
 
 /**
@@ -173,7 +193,7 @@ function isSetupEditor(editor: vscode.TextEditor | undefined): boolean {
 }
 
 /**
- * Registers message file commands and offers setup when a Java or .properties
+ * Registers message file commands and offers setup when a Java or message
  * file becomes active in an unconfigured single-folder workspace.
  *
  * @param context Extension context used for subscriptions and workspace state.

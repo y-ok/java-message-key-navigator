@@ -1437,4 +1437,87 @@ AAArKyy5AAcBAAEBuQANBABXKyy5ABMBAC0BuQANBABXGQQsuQAWAQAttgAZsQAAAAAAAA==
       });
     });
   });
+
+  describe("YAMLを使ったJavaの診断", () => {
+    const name = "messages.yml";
+    let file: string;
+
+    beforeEach(() => {
+      file = path.join(directory, name);
+      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
+        { fsPath: file },
+      ]);
+    });
+
+    afterEach(async () => {
+      projectFlow.reset();
+      (vscode.workspace.findFiles as jest.Mock).mockResolvedValue([
+        { fsPath: path.join(directory, "messages.properties") },
+      ]);
+      await utils.loadPropertyDefinitions(["messages.properties"]);
+    });
+
+    it("不正なYAMLで未定義キーを誤報せず、修復後は通常の警告と引数検証に戻る", async () => {
+      fs.writeFileSync(file, "ready: [");
+      await utils.loadPropertyDefinitions([name]);
+      expect(await diagnose(valid + missing)).toEqual([]);
+      fs.writeFileSync(
+        file,
+        "ready: OK\ntask:\n  created: >-\n    Created {0}\n    by {1}\n",
+      );
+      await utils.loadPropertyDefinitions([name]);
+      const source = [
+        valid,
+        missing,
+        'messageSource.getMessage("task.created", new Object[]{name}, locale);',
+        'messageSource.getMessage("task.created", new Object[]{name, owner}, locale);',
+      ].join("\n");
+      expect(await diagnose(source)).toMatchObject([
+        { code: "undefinedMessageKey", range: { start: { line: 1 } } },
+        {
+          message: expect.stringContaining("Placeholder count (2)"),
+          range: { start: { line: 2 } },
+        },
+      ]);
+    });
+
+    it("独自アノテーションと独自メソッドで階層キーの引数を検証する", async () => {
+      fs.writeFileSync(file, "audit:\n  start: '開始 {0}'\n  end: 終了");
+      await utils.loadPropertyDefinitions([name]);
+      const source = [
+        '@Audit(code="audit.start") class App {',
+        '  void run() { labels.show("audit.start"); labels.show("audit.end"); }',
+        "}",
+      ].join("\n");
+      projectFlow.setDefinitions(
+        new Map([
+          [file, new Map(utils.getAllPropertyKeys().map((k) => [k, true]))],
+        ]),
+      );
+      projectFlow.update("App.java", source);
+      projectFlow.update(
+        "Handler.java",
+        [
+          "class Handler {",
+          "  void log(Audit a, MessageSource ms) { ms.getMessage(a.code(), null, locale); }",
+          "  void show(String code) { messageSource.getMessage(code, null, locale); }",
+          "}",
+        ].join("\n"),
+      );
+      await projectFlow.resolve(async () => []);
+      const warnings = await diagnose(source);
+      expect(
+        warnings.sort((a, b) => a.range.start.line - b.range.start.line),
+      ).toMatchObject([
+        {
+          message: expect.stringContaining("Placeholder count (1)"),
+          range: { start: { line: 0 } },
+        },
+        {
+          message: expect.stringContaining("Placeholder count (1)"),
+          range: { start: { line: 1 } },
+        },
+      ]);
+    });
+  });
 });

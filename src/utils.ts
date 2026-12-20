@@ -7,12 +7,20 @@ import {
   invalidatePropertyKeyIndex,
   propertyKeyIndex,
 } from "./propertyKeyIndex";
+import {
+  insertYamlMessage,
+  isYamlFile,
+  pruneYamlCache,
+  yamlMessages,
+} from "./yamlMessages";
 
 /**
  * In-memory cache of resolved message keys and property values.
  */
 let propertyCache: Record<string, string> = Object.create(null);
 let loadedFiles = new Set<string>();
+export let hasInvalidMessageFile = false;
+export let messageFileLabel = "properties file";
 
 /**
  * Returns whether the last property load included the file, including files
@@ -29,7 +37,7 @@ export function isMessageFile(uri: vscode.Uri): boolean {
  * The first definition and the physical end of a continued line are tracked
  * separately from the line where this definition starts.
  */
-type PropertyEntry = {
+export type PropertyEntry = {
   key: string;
   value: string;
   line: number;
@@ -38,6 +46,8 @@ type PropertyEntry = {
   keyLength: number;
   firstLine: number;
   hasSeparator: boolean;
+  readOnly?: boolean;
+  commentStart?: number;
 };
 
 /**
@@ -133,7 +143,12 @@ function propertyKeyRange(lines: string[], entry: PropertyEntry): vscode.Range {
  */
 export type PropertyRanges = Map<
   string,
-  { range: vscode.Range; lastLine: number }
+  {
+    range: vscode.Range;
+    lastLine: number;
+    readOnly?: boolean;
+    commentStart?: number;
+  }
 >;
 
 /**
@@ -153,10 +168,42 @@ export function propertyKeyRanges(
       ranges.set(key, {
         range: propertyKeyRange(lines, entry),
         lastLine: entry.lastLine,
+        readOnly: entry.readOnly,
+        commentStart: entry.commentStart,
       });
     }
   }
   return ranges;
+}
+
+/**
+ * Selects the parser by file name, keeping editor offsets and disk lookups
+ * in the same coordinate system.
+ *
+ * @param filePath Absolute path of the selected message file.
+ * @param text Current file contents.
+ */
+function parseMessageFile(filePath: string, text: string) {
+  const lines = text.split(/\r?\n/);
+  if (isYamlFile(filePath)) {
+    const { entries, duplicates, problem } = yamlMessages(filePath, text);
+    return { lines, entries, duplicates, problem };
+  }
+  return { lines, ...parseProperties(lines), problem: undefined };
+}
+
+/**
+ * Resolves definitions from the open buffer, including pending edits.
+ *
+ * @param document Selected message file.
+ */
+export function messageKeyRanges(document: vscode.TextDocument) {
+  const text = document.getText();
+  const path = document.uri.fsPath;
+  return propertyKeyRanges(
+    text.split(/\r?\n/),
+    isYamlFile(path) ? yamlMessages(path, text).entries : undefined,
+  );
 }
 
 /**
@@ -176,6 +223,13 @@ async function resolvePropertyFiles(globs: string[]): Promise<vscode.Uri[]> {
     for (const uri of [...uris].sort((a, b) =>
       a.fsPath.localeCompare(b.fsPath, "en"),
     )) {
+      // Keep legacy properties-only selections isolated from other formats.
+      if (
+        pattern.endsWith(".properties") &&
+        !uri.fsPath.endsWith(".properties")
+      ) {
+        continue;
+      }
       files.set(uri.fsPath, uri);
     }
   }
@@ -199,6 +253,8 @@ export async function loadPropertyDefinitions(
   const files = new Set<string>();
   const values: Record<string, string> = Object.create(null);
   const warnings = new Map<vscode.Uri, vscode.Diagnostic[]>();
+  let invalid = false;
+  let includesYaml = false;
 
   // Choose the glob list, falling back to workspace settings when needed.
   const config = vscode.workspace.getConfiguration(
@@ -216,12 +272,33 @@ export async function loadPropertyDefinitions(
     }
     files.add(fsPath);
     outputChannel.appendLine(`🔄 Loading properties: ${fsPath}`);
-    const lines = fs.readFileSync(fsPath, "utf-8").split(/\r?\n/);
-    const { entries, duplicates } = parseProperties(lines);
+    const { lines, entries, duplicates, problem } = parseMessageFile(
+      fsPath,
+      fs.readFileSync(fsPath, "utf-8"),
+    );
+    const yaml = isYamlFile(fsPath);
+    includesYaml ||= yaml;
+    if (problem) {
+      invalid = true;
+      if (duplicateDiagnostics) {
+        const { line, start, message } = problem;
+        const warning = new vscode.Diagnostic(
+          new vscode.Range(
+            new vscode.Position(line, start),
+            new vscode.Position(line, start + 1),
+          ),
+          "Invalid message YAML: " + message,
+          vscode.DiagnosticSeverity.Warning,
+        );
+        warning.code = "invalidMessageYaml";
+        warning.source = "Java Message Key Navigator";
+        warnings.set(uri, [warning]);
+      }
+    }
     for (const [key, entry] of entries) {
       values[key] ??= entry.value;
     }
-    if (duplicateDiagnostics && fsPath.endsWith(".properties")) {
+    if (duplicateDiagnostics && (yaml || fsPath.endsWith(".properties"))) {
       definitions.set(uri, propertyKeyRanges(lines, entries));
     }
     if (duplicateDiagnostics && duplicates.length) {
@@ -240,6 +317,9 @@ export async function loadPropertyDefinitions(
       );
     }
   }
+  pruneYamlCache(files);
+  hasInvalidMessageFile = invalid;
+  messageFileLabel = includesYaml ? "message file" : "properties file";
   propertyCache = values;
   invalidatePropertyKeyIndex();
   loadedFiles = files;
@@ -300,8 +380,11 @@ export async function findPropertyLocation(
     if (!fs.existsSync(fsPath)) {
       continue;
     }
-    const lines = fs.readFileSync(fsPath, "utf-8").split(/\r?\n/);
-    const entry = parseProperties(lines).entries.get(key);
+    const { lines, entries } = parseMessageFile(
+      fsPath,
+      fs.readFileSync(fsPath, "utf-8"),
+    );
+    const entry = entries.get(key);
     if (!entry) {
       continue;
     }
@@ -311,8 +394,37 @@ export async function findPropertyLocation(
 }
 
 /**
+ * Keeps the properties file's existing separators, comments and line endings.
+ *
+ * @param raw File text before insertion.
+ * @param allLines Physical lines to edit.
+ * @param entries Effective property definitions.
+ * @param key Decoded message key to insert.
+ */
+function insertPropertyMessage(
+  raw: string,
+  allLines: string[],
+  entries: Map<string, PropertyEntry>,
+  key: string,
+) {
+  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  // Preserve standalone lines without a separator when choosing where to insert.
+  const sorted = [...entries.keys(), key].sort((a, b) => a.localeCompare(b));
+  const next = entries.get(sorted[sorted.indexOf(key) + 1]);
+  const line = next?.hasSeparator ? next.line : allLines.length;
+
+  // Escape separators before inserting the key.
+  const escapedKey = key
+    .replace(/[\\:= \t\f]|^[#!]/g, "\\$&")
+    .replace(/\r/g, "\\r")
+    .replace(/\n/g, "\\n");
+  allLines.splice(line, 0, `${escapedKey}=`);
+  return { text: allLines.join(eol), line, escapedKey };
+}
+
+/**
  * Inserts a missing key with an empty value, updates the cache, and moves the
- * caret after the equals sign. Existing keys are left unchanged.
+ * caret to the value. Existing keys are left unchanged.
  *
  * @param key Property key to insert.
  * @param fileToUse Glob, relative path, or absolute path to the target file.
@@ -337,29 +449,49 @@ export async function addPropertyKey(key: string, fileToUse: string) {
 
   // Read the file while preserving its original line ending style.
   const raw = fs.readFileSync(targetPath, "utf-8");
-  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
-  const allLines = raw.split(/\r?\n/);
   const label = path.basename(targetPath);
-
-  // Check only the selected file, even if another file defines the same key.
-  const { entries } = parseProperties(allLines);
+  const yaml = isYamlFile(targetPath)
+    ? yamlMessages(targetPath, raw)
+    : undefined;
+  const allLines = raw.split(/\r?\n/);
+  const { entries } = yaml ?? parseProperties(allLines);
   if (entries.has(key)) {
     vscode.window.showWarningMessage(`⚠️ "${key}" already exists in ${label}.`);
     return;
   }
 
-  // Preserve standalone lines without a separator when choosing where to insert.
-  const sorted = [...entries.keys(), key].sort((a, b) => a.localeCompare(b));
-  const next = entries.get(sorted[sorted.indexOf(key) + 1]);
-  const insertIdx = next?.hasSeparator ? next.line : allLines.length;
-
-  // Insert the new line and save the file.
-  const escapedKey = key
-    .replace(/[\\:= \t\f]|^[#!]/g, "\\$&")
-    .replace(/\r/g, "\\r")
-    .replace(/\n/g, "\\n");
-  allLines.splice(insertIdx, 0, `${escapedKey}=`);
-  fs.writeFileSync(targetPath, allLines.join(eol), "utf-8");
+  const openYaml =
+    yaml &&
+    vscode.workspace.textDocuments?.find(
+      (doc) => doc.uri.scheme === "file" && doc.uri.fsPath === targetPath,
+    );
+  const insertion = yaml
+    ? !(openYaml && (openYaml.isDirty || openYaml.getText() !== raw)) &&
+      insertYamlMessage(raw, yaml, key)
+    : insertPropertyMessage(raw, allLines, entries, key);
+  if (!insertion) {
+    vscode.window.showWarningMessage(
+      `Cannot safely add "${key}" to ${label}. Check the YAML structure and save any pending edits.`,
+    );
+    return;
+  }
+  const { line: insertIdx } = insertion;
+  if (openYaml && "addition" in insertion) {
+    // An external file write can move the cursor again when VS Code reloads
+    // the buffer. Apply the insertion before positioning the caret.
+    const edit = new vscode.WorkspaceEdit();
+    edit.insert(
+      openYaml.uri,
+      openYaml.positionAt(insertion.offset),
+      insertion.addition,
+    );
+    if (!(await vscode.workspace.applyEdit(edit)) || !(await openYaml.save())) {
+      vscode.window.showWarningMessage(`Could not save "${key}" in ${label}.`);
+      return;
+    }
+  } else {
+    fs.writeFileSync(targetPath, insertion.text, "utf-8");
+  }
   vscode.window.showInformationMessage(
     `✅ Added "${key}" to ${label}! (line ${insertIdx + 1})`,
   );
@@ -368,7 +500,7 @@ export async function addPropertyKey(key: string, fileToUse: string) {
   propertyCache[key] = "";
   invalidatePropertyKeyIndex();
 
-  // Open the properties file in the primary editor column.
+  // Open the message file in the primary editor column.
   const propDoc = await vscode.workspace.openTextDocument(targetPath);
   const propEd = await vscode.window.showTextDocument(propDoc, {
     viewColumn: vscode.ViewColumn.One,
@@ -377,17 +509,20 @@ export async function addPropertyKey(key: string, fileToUse: string) {
   });
 
   // Move the caret to the value position on the inserted line.
-  const line = propDoc.lineAt(insertIdx);
-  const eqIdx = line.text.indexOf("=", escapedKey.length);
-  const pos = new vscode.Position(
-    insertIdx,
-    eqIdx >= 0 ? eqIdx + 1 : line.text.length,
-  );
+  let character: number;
+  if ("character" in insertion) {
+    character = insertion.character;
+  } else {
+    const line = propDoc.lineAt(insertIdx);
+    const eqIdx = line.text.indexOf("=", insertion.escapedKey.length);
+    character = eqIdx >= 0 ? eqIdx + 1 : line.text.length;
+  }
+  const pos = new vscode.Position(insertIdx, character);
   propEd.selection = new vscode.Selection(pos, pos);
   propEd.revealRange(new vscode.Range(pos, pos));
 
   outputChannel.appendLine(
-    `📍 Added ${key}= to ${label} at line ${insertIdx + 1}`,
+    `📍 Added ${key} to ${label} at line ${insertIdx + 1}`,
   );
 }
 
@@ -427,9 +562,14 @@ export async function getMessageValueForKey(
     return cached;
   }
 
+  if (hasInvalidMessageFile) {
+    return undefined;
+  }
   for (const uri of await findPropertiesFiles()) {
     const { lines } = await readPropertiesFile(uri);
-    const entry = parseProperties(lines).entries.get(key);
+    const entry = isYamlFile(uri.fsPath)
+      ? yamlMessages(uri.fsPath, lines.join("\n")).entries.get(key)
+      : parseProperties(lines).entries.get(key);
     if (entry) {
       return entry.value;
     }

@@ -19,3 +19,6 @@
 !node_modules/fflate/package.json
 !node_modules/fflate/lib/node.cjs
 !node_modules/fflate/LICENSE
+!node_modules/yaml/package.json
+!node_modules/yaml/dist/**/*.js
+!node_modules/yaml/LICENSE

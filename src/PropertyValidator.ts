@@ -3,6 +3,7 @@ import { messageKeys } from "./inference";
 import { outputChannel } from "./outputChannel";
 import {
   getCustomPatterns,
+  hasInvalidMessageFile,
   isPropertyDefined,
   loadPropertyDefinitions,
 } from "./utils";
@@ -37,6 +38,11 @@ export async function validateProperties(
     await loadPropertyDefinitions(customGlobs);
   }
 
+  // A missing key may be defined in a file that could not be parsed.
+  if (hasInvalidMessageFile) {
+    diagnostics.set(document.uri, []);
+    return;
+  }
   const text = document.getText();
   const patterns = getCustomPatterns(text);
   const errors: vscode.Diagnostic[] = [];

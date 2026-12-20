@@ -894,6 +894,189 @@ describe("activate cache/index behavior (additional cases)", () => {
         };
       }
 
+      describe("選択したYAMLの診断と編集", () => {
+        let yaml: string;
+        beforeEach(() => {
+          yaml = path.join(directory, "labels.yaml");
+          getConfiguration.mockReturnValue({
+            get: (key: string, fallback: unknown) =>
+              key === "propertyFileGlobs"
+                ? ["labels.yaml", "messages.properties"]
+                : fallback,
+          });
+          findFiles.mockImplementation(async (pattern: string) => {
+            const paths: Record<string, string[]> = {
+              "labels.yaml": [yaml],
+              "messages.properties": [file],
+              "**/*.java": sources,
+            };
+            return (paths[pattern] ?? []).map((fsPath) => ({ fsPath }));
+          });
+        });
+
+        it("同一ファイル内で階層表現とドット表現の重複だけを警告し、最終値を使用する", async () => {
+          fs.writeFileSync(
+            yaml,
+            "user:\n  name: First\nuser.name: Last\nMSG001: Message",
+          );
+          await activate(context);
+          expect([...warnings.keys()]).toEqual([yaml]);
+          expect(warnings.get(yaml)).toMatchObject([
+            {
+              code: "duplicatePropertyKey",
+              message: expect.stringContaining(
+                "'user.name'. First defined on line 2.",
+              ),
+              range: {
+                start: { line: 2, character: 0 },
+                end: { line: 2, character: 9 },
+              },
+            },
+          ]);
+          expect(actualUtils.getPropertyValue("user.name")).toBe("Last");
+        });
+
+        it.each(["broken: [", "name: One\n---\nname: Two"])(
+          "構文エラーまたは複数文書 %j は部分的に読み込まず、保存後に診断を復旧する",
+          async (text) => {
+            fs.writeFileSync(yaml, text);
+            await activate(context);
+            await getCommandHandler(command)();
+            expect(warnings.get(yaml)).toMatchObject([
+              { code: "invalidMessageYaml", severity: 1 },
+            ]);
+            expect(unused.has(yaml)).toBe(false);
+            expect(actualUtils.getPropertyValue("name")).toBeUndefined();
+            fs.writeFileSync(yaml, "name: OK");
+            onSaveDocCb!({
+              uri: { fsPath: yaml, scheme: "file" },
+              languageId: "yaml",
+            });
+            await flushMicrotasks(32);
+            expect(warnings.has(yaml)).toBe(false);
+            expect(actualUtils.getPropertyValue("name")).toBe("OK");
+            expect(unused.get(yaml)).toHaveLength(1);
+          },
+        );
+
+        it("未選択のアプリ設定の保存ではメッセージを再読込しない", async () => {
+          fs.writeFileSync(yaml, "name: OK");
+          await activate(context);
+          await getCommandHandler(command)();
+          jest.mocked(utils.loadPropertyDefinitions).mockClear();
+          onSaveDocCb!({
+            uri: {
+              fsPath: path.join(directory, "application.yml"),
+              scheme: "file",
+            },
+            languageId: "yaml",
+          });
+          await flushMicrotasks(20);
+          expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+        });
+
+        it("使用中の定義と前後の行を残し、未使用のブロック値をまとめて削除する", async () => {
+          const text =
+            "order:\r\n  # keep\r\n  old: |-\r\n    One\r\n    Two\r\n  ready: OK\r\n";
+          fs.writeFileSync(yaml, text);
+          fs.writeFileSync(
+            java,
+            'messageSource.getMessage("order.ready", null, locale);',
+          );
+          const document = propertiesDoc(text, yaml);
+          document.languageId = "yaml";
+          mockWorkspace.textDocuments = [document];
+          await activate(context);
+          await getCommandHandler(command)();
+          expect(unused.get(yaml)).toMatchObject([
+            {
+              message: "Potentially unused message key: 'order.old'",
+              range: {
+                start: { line: 2, character: 2 },
+                end: { line: 2, character: 5 },
+              },
+            },
+          ]);
+          const [, provider] = registerHoverProvider.mock.calls.find(
+            ([selector]) => selector.pattern === "**/*.{yml,yaml}",
+          )!;
+          const hover = provider.provideHover(document, {
+            line: 2,
+            character: 3,
+          });
+          expect(hover.contents[0].value).toContain("[Ignore]");
+          const query = hover.contents[0].value.match(
+            /\[Delete\]\(command:([^?]+)\?([^)]+)\)/,
+          );
+          await getCommandHandler(query[1])(
+            ...JSON.parse(decodeURIComponent(query[2])),
+          );
+          expect(applyEdit.mock.calls[0][0].delete).toHaveBeenCalledWith(
+            document.uri,
+            {
+              start: { line: 2, character: 0 },
+              end: { line: 5, character: 0 },
+            },
+          );
+          const edited = propertiesDoc("order:\n  ready: OK", yaml);
+          jest.useFakeTimers();
+          const intermediate = { ...edited, getText: jest.fn(() => "order:") };
+          onChangeDocCb!({
+            document: intermediate,
+            contentChanges: [{ text: "order:" }],
+          });
+          jest.advanceTimersByTime(250);
+          onChangeDocCb!({ document: edited, contentChanges: [{ text: "" }] });
+          jest.advanceTimersByTime(501);
+          expect(intermediate.getText).not.toHaveBeenCalled();
+          expect(unused.has(yaml)).toBe(false);
+        });
+
+        it("行末コメントを保つ範囲だけを削除し、ヘッダーにコメントがあるブロックは保護する", async () => {
+          const text =
+            "order:\n  old: 'A # B'  # keep\n  other: |- # header\n    content\n  empty: | # keep\n";
+          fs.writeFileSync(yaml, text);
+          const document = propertiesDoc(text, yaml);
+          await activate(context);
+          await getCommandHandler(command)();
+          const [old, other, empty] = unused.get(yaml)!;
+          const [, provider] = registerCodeActionsProvider.mock.calls.find(
+            ([selector]) => selector.pattern === "**/*.{yml,yaml}",
+          )!;
+          const quickFix = (warning: Diagnostic) =>
+            provider.provideCodeActions(document, warning.range, {
+              diagnostics: [warning],
+            });
+          const [action] = quickFix(old);
+          expect(action.edit.delete).toHaveBeenCalledWith(document.uri, {
+            start: { line: 1, character: 2 },
+            end: { line: 1, character: 16 },
+          });
+          expect(quickFix(other)).toEqual([]);
+          expect(quickFix(empty)).toEqual([]);
+        });
+
+        it("同じ行に複数のキーがあるときは削除を提示せず、無視は可能にする", async () => {
+          const text = "order: { old: Old, new: New }";
+          fs.writeFileSync(yaml, text);
+          const document = propertiesDoc(text, yaml);
+          await activate(context);
+          await getCommandHandler(command)();
+          const warning = unused.get(yaml)![0];
+          const [, actions] = registerCodeActionsProvider.mock.calls.find(
+            ([selector]) => selector.pattern === "**/*.{yml,yaml}",
+          )!;
+          expect(
+            actions.provideCodeActions(document, warning.range, {
+              diagnostics: [warning],
+            }),
+          ).toEqual([]);
+          const hover = propertyHover(document, 0, 10);
+          expect(hover.contents[0].value).toContain("[Ignore]");
+          expect(hover.contents[0].value).not.toContain("[Delete]");
+        });
+      });
+
       it.each([
         ["MSG001", "`MSG001`"],
         ["order.\\u767B\\u9332", "`order.登録`"],

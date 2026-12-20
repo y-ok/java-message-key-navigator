@@ -1,9 +1,9 @@
 import * as vscode from "vscode";
 import { messageKeyAt } from "./inference";
 import { addPropertyKeyCommand } from "./messageFiles";
-import { undefinedKeyMessage } from "./PropertyValidator";
 import { outputChannel } from "./outputChannel";
-import { getCustomPatterns, getPropertyValue } from "./utils";
+import { undefinedKeyMessage } from "./PropertyValidator";
+import { getCustomPatterns, getPropertyValue, messageFileLabel } from "./utils";
 
 /**
  * Shows the resolved value or an action for a current undefined-key warning.
@@ -52,7 +52,7 @@ export class PropertiesHoverProvider implements vscode.HoverProvider {
         .replace(/\(/g, "%28")
         .replace(/\)/g, "%29");
       const link = new vscode.MarkdownString(
-        `[Add to properties file](command:${addPropertyKeyCommand}?${args})`,
+        `[Add to ${messageFileLabel}](command:${addPropertyKeyCommand}?${args})`,
       );
       Object.assign(link, {
         isTrusted: { enabledCommands: [addPropertyKeyCommand] },

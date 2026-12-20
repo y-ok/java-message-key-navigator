@@ -1,5 +1,4 @@
 import type { SyntaxNode } from "@lezer/common";
-import { bundleFormats, outputValues } from "./javaMessageApis";
 import {
   declarationOf,
   elements,
@@ -8,6 +7,7 @@ import {
   type JavaCall,
   type KeyLiteral,
 } from "./javaAst";
+import { bundleFormats, outputValues } from "./javaMessageApis";
 
 /**
  * A lookup may use a fixed number of values, a forwarded array parameter or

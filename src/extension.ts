@@ -5,22 +5,26 @@ import { PropertiesHoverProvider } from "./HoverProvider";
 import { PropertiesQuickFixProvider } from "./PropertiesQuickFixProvider";
 import { validateProperties } from "./PropertyValidator";
 import { validatePlaceholders } from "./diagnostic";
+import { LibraryIndex, libraryPaths } from "./javaLibraries";
 import {
   addPropertyKeyCommand,
   getPropertyFileGlobs,
   isPropertiesFile,
   registerMessageFiles,
+  yamlPattern,
 } from "./messageFiles";
-import { LibraryIndex, libraryPaths } from "./javaLibraries";
-import { projectFlow } from "./projectFlow";
 import { initializeOutputChannel, outputChannel } from "./outputChannel";
-import { UnusedMessageKeys } from "./unusedMessageKeys";
+import { projectFlow } from "./projectFlow";
 import { affectsUnusedKeys, manageIgnoredKeys } from "./unusedKeySettings";
+import { UnusedMessageKeys } from "./unusedMessageKeys";
 import {
   addPropertyKey,
   isExcludedFile,
+  isMessageFile,
   loadPropertyDefinitions,
+  messageFileLabel,
 } from "./utils";
+import { isYamlFile } from "./yamlMessages";
 
 /**
  * Include glob used when validating Java sources across the workspace.
@@ -173,6 +177,7 @@ export async function activate(
     scheme: "file",
     pattern: "**/*.properties",
   } as const;
+  const yamlSelector = { scheme: "file", pattern: yamlPattern };
   const propDiagnostics =
     vscode.languages.createDiagnosticCollection("messages");
   const phDiagnostics =
@@ -483,6 +488,7 @@ export async function activate(
       new FilteredHoverProvider(new PropertiesHoverProvider(propDiagnostics)),
     ),
     vscode.languages.registerHoverProvider(propertySelector, unused),
+    vscode.languages.registerHoverProvider(yamlSelector, unused),
     // Definition provider
     vscode.languages.registerDefinitionProvider(
       selector,
@@ -498,6 +504,9 @@ export async function activate(
       },
     ),
     vscode.languages.registerCodeActionsProvider(propertySelector, unused, {
+      providedCodeActionKinds: [vscode.CodeActionKind.QuickFix],
+    }),
+    vscode.languages.registerCodeActionsProvider(yamlSelector, unused, {
       providedCodeActionKinds: [vscode.CodeActionKind.QuickFix],
     }),
     // Completion item provider
@@ -537,7 +546,7 @@ export async function activate(
           uri,
         }));
         const selected = await vscode.window.showQuickPick(picks, {
-          placeHolder: `Select properties file to add the key "${key}"`,
+          placeHolder: `Select ${messageFileLabel} to add the key "${key}"`,
         });
         if (!selected) {
           vscode.window.showInformationMessage("Key addition canceled.");
@@ -611,7 +620,21 @@ export async function activate(
     vscode.workspace.onDidOpenTextDocument(checkDocument),
     vscode.workspace.onDidChangeTextDocument((e) => {
       if (e.contentChanges?.length && e.document.uri.scheme === "file") {
-        unused.updateProperties(e.document);
+        const { document } = e;
+        const { uri } = document;
+        if (isYamlFile(uri.fsPath) && isMessageFile(uri)) {
+          // Coalesce keystrokes before parsing a potentially large document.
+          clearValidationTimer(uri);
+          validationTimers.set(
+            uri.fsPath,
+            setTimeout(() => {
+              validationTimers.delete(uri.fsPath);
+              unused.updateProperties(document);
+            }, 500),
+          );
+          return;
+        }
+        unused.updateProperties(document);
       }
       scheduleAll(e.document);
     }),
@@ -622,8 +645,10 @@ export async function activate(
       }
       if (
         doc.languageId === "properties" ||
-        doc.uri.fsPath.endsWith(".properties")
+        doc.uri.fsPath.endsWith(".properties") ||
+        isMessageFile(doc.uri)
       ) {
+        clearValidationTimer(doc.uri);
         void revalidateOnPropChange();
       }
     }),

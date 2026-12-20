@@ -1,6 +1,6 @@
 import type { SyntaxNode } from "@lezer/common";
-import type { ArgumentCount } from "./javaFlow";
 import { declarationOf, elements, literal, type JavaCall } from "./javaAst";
+import type { ArgumentCount } from "./javaFlow";
 
 /**
  * Selects only arguments rendered as strings by a Java Formatter pattern.

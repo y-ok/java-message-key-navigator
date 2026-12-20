@@ -4,11 +4,7 @@ import * as vscode from "vscode";
 import { messageKeys } from "./inference";
 import { outputChannel } from "./outputChannel";
 import { ignoreUnusedKey, unusedKeySettings } from "./unusedKeySettings";
-import {
-  isExcludedFile,
-  propertyKeyRanges,
-  type PropertyRanges,
-} from "./utils";
+import { isExcludedFile, messageKeyRanges, type PropertyRanges } from "./utils";
 
 type MessageFile = { uri: vscode.Uri; keys: PropertyRanges };
 
@@ -138,7 +134,7 @@ export class UnusedMessageKeys
     for (const doc of openFiles()) {
       const file = this.definitions.get(doc.uri.fsPath);
       if (file) {
-        file.keys = propertyKeyRanges(doc.getText().split(/\r?\n/));
+        file.keys = messageKeyRanges(doc);
       }
     }
     this.publish();
@@ -155,7 +151,7 @@ export class UnusedMessageKeys
     if (!file || !this.settings.enabled) {
       return false;
     }
-    file.keys = propertyKeyRanges(document.getText().split(/\r?\n/));
+    file.keys = messageKeyRanges(document);
     this.publish(file);
     return true;
   }
@@ -366,20 +362,25 @@ export class UnusedMessageKeys
     if (!this.currentWarning(document.uri, warning.range, warning.message)) {
       return;
     }
-    const keys = propertyKeyRanges(document.getText().split(/\r?\n/));
+    const keys = messageKeyRanges(document);
     for (const [key, entry] of keys) {
       if (
+        !entry.readOnly &&
         entry.range.isEqual(warning.range) &&
         warning.message === unusedMessage(key)
       ) {
         const edit = new vscode.WorkspaceEdit();
-        edit.delete(
-          document.uri,
-          new vscode.Range(
-            document.lineAt(entry.range.start.line).range.start,
-            document.lineAt(entry.lastLine).rangeIncludingLineBreak.end,
-          ),
-        );
+        const range =
+          entry.commentStart === undefined
+            ? new vscode.Range(
+                document.lineAt(entry.range.start.line).range.start,
+                document.lineAt(entry.lastLine).rangeIncludingLineBreak.end,
+              )
+            : new vscode.Range(
+                entry.range.start,
+                new vscode.Position(entry.lastLine, entry.commentStart),
+              );
+        edit.delete(document.uri, range);
         return { key, edit };
       }
     }
@@ -397,7 +398,7 @@ export class UnusedMessageKeys
     if (!file || !this.ready) {
       return;
     }
-    for (const [key, { range }] of file.keys) {
+    for (const [key, { range, readOnly }] of file.keys) {
       if (!range.contains(position)) {
         continue;
       }
@@ -421,9 +422,12 @@ export class UnusedMessageKeys
       const link = new vscode.MarkdownString(
         [
           inlineKey(key),
-          `[Delete](command:${deleteCommand}?${encodeURIComponent(JSON.stringify([actions.delete]))})`,
+          !readOnly &&
+            `[Delete](command:${deleteCommand}?${encodeURIComponent(JSON.stringify([actions.delete]))})`,
           `[Ignore](command:${ignoreCommand}?${encodeURIComponent(JSON.stringify([actions.ignore]))})`,
-        ].join("\u2003"),
+        ]
+          .filter(Boolean)
+          .join("\u2003"),
       );
       // The bundled VS Code typings predate per-command Markdown trust.
       Object.assign(link, {

@@ -1,5 +1,5 @@
-import { projectFlow } from "./projectFlow";
 import { parseJava, type KeyLiteral } from "./javaAst";
+import { projectFlow } from "./projectFlow";
 
 /**
  * Matches standard Java console calls excluded from message key inference.

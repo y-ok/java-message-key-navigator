@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
+import type { JavaCall } from "./javaAst";
 import {
   javaFacts,
   lookup,
@@ -7,7 +8,6 @@ import {
   type Edge,
   type Reference,
 } from "./javaFlow";
-import type { JavaCall } from "./javaAst";
 
 type Summary = {
   edges: Edge[];

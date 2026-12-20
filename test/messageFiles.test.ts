@@ -460,4 +460,53 @@ describe("メッセージファイルの自動検索と登録", () => {
       expect.stringContaining("read only"),
     );
   });
+
+  it("YAMLを開くと案内し、管理画面で選んだYAMLとpropertiesだけを保存する", async () => {
+    mockWindow.activeTextEditor.document = {
+      languageId: "yaml",
+      uri: { scheme: "file", fsPath: "/project/custom/text.yml" },
+    };
+    mockWorkspace.findFiles.mockImplementation(async (pattern) =>
+      pattern === "**/*.properties"
+        ? [file]
+        : [
+            { fsPath: "/project/custom/text.yml" },
+            { fsPath: "/project/errors.yaml" },
+            { fsPath: "/project/application.yml" },
+          ],
+    );
+    mockWindow.showInformationMessage.mockResolvedValue("Select Files");
+    mockWindow.showQuickPick.mockImplementation(async (items) =>
+      items.slice(0, 3),
+    );
+    register();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(mockWorkspace.findFiles).toHaveBeenCalledWith(
+      "**/*.{yml,yaml}",
+      expect.stringContaining("target"),
+    );
+    expect(update).toHaveBeenCalledWith(
+      "propertyFileGlobs",
+      ["custom/ABC.properties", "custom/text.yml", "errors.yaml"],
+      2,
+    );
+  });
+
+  it("YAMLを含むフォルダでは種類を明示的に選択し、キャンセルなら無変更", async () => {
+    patterns = ["labels.properties"];
+    register();
+    mockWorkspace.findFiles.mockResolvedValue([
+      { fsPath: "/project/custom/ui.yml" },
+    ]);
+    const folder = { fsPath: "/project/custom" };
+    await command("addMessageFolder", folder);
+    expect(update).not.toHaveBeenCalled();
+    mockWindow.showQuickPick.mockImplementationOnce(async (items) => items[1]);
+    await command("addMessageFolder", folder);
+    expect(update).toHaveBeenCalledWith(
+      "propertyFileGlobs",
+      ["labels.properties", "custom/**/*.{yml,yaml}"],
+      2,
+    );
+  });
 });

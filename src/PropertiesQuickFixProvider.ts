@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import { decodeJavaString } from "./javaAst";
 import { addPropertyKeyCommand } from "./messageFiles";
 import { outputChannel } from "./outputChannel";
+import { messageFileLabel } from "./utils";
 
 /**
  * Offers quick fixes for diagnostics related to missing properties entries.
@@ -44,7 +45,7 @@ export class PropertiesQuickFixProvider implements vscode.CodeActionProvider {
 
     return Array.from(byKey, ([key, diagnostics]) => {
       outputChannel.appendLine(`🔍 Undefined key: ${key}`);
-      const title = `💾 Add "${key}" to properties file`;
+      const title = `💾 Add "${key}" to ${messageFileLabel}`;
       const action = new vscode.CodeAction(
         title,
         vscode.CodeActionKind.QuickFix,

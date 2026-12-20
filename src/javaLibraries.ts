@@ -1,4 +1,3 @@
-import { readFile, stat } from "node:fs/promises";
 import {
   ClassReader,
   ClassVisitor,
@@ -7,6 +6,7 @@ import {
   Type,
 } from "@xmcl/asm";
 import { unzipSync } from "fflate";
+import { readFile, stat } from "node:fs/promises";
 import * as vscode from "vscode";
 import { javaFacts, lookup, parameter, type Edge } from "./javaFlow";
 
