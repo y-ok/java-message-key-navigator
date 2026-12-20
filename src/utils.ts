@@ -1,13 +1,13 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
-import { isGeneratedSource } from "./source";
 import { messagePatterns, type MessagePattern } from "./inference";
 import { outputChannel } from "./outputChannel";
 import {
   invalidatePropertyKeyIndex,
   propertyKeyIndex,
 } from "./propertyKeyIndex";
+import { isGeneratedSource, sourcePath } from "./source";
 import {
   insertYamlMessage,
   isYamlFile,
@@ -589,28 +589,20 @@ export async function getMessageValueForKey(
   return undefined;
 }
 
+const excludedPath =
+  /(?:^|[\\/])(?:\.git|node_modules|target|build|out|dist|tmp|temp|src[\\/](?:test|generated))[\\/]/;
+
 /**
- * Returns whether the given file path should be excluded from validation.
+ * Checks workspace-relative paths so that parent folders cannot hide a
+ * project. Ordinary Java paths need no workspace lookup.
  *
  * @param filePath Absolute path or workspace-relative path.
  */
 export function isExcludedFile(filePath: string): boolean {
-  const excludedDirs = [
-    "/.git/",
-    "/node_modules/",
-    "/target/",
-    "/build/",
-    "/out/",
-    "/dist/",
-    "/tmp/",
-    "/temp/",
-    "/src/test/",
-    "/src/generated/",
-  ];
-  // Normalize path separators so the check works on Windows as well.
-  const normalized = filePath.replace(/\\/g, "/");
-  return (
-    excludedDirs.some((dir) => normalized.includes(dir)) ||
-    (normalized.endsWith(".kt") && isGeneratedSource(normalized))
-  );
+  const kotlin = filePath.endsWith(".kt");
+  if (!kotlin && !excludedPath.test(filePath)) {
+    return false;
+  }
+  const relative = sourcePath(filePath);
+  return excludedPath.test(relative) || (kotlin && isGeneratedSource(relative));
 }

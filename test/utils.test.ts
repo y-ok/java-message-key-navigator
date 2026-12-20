@@ -133,6 +133,24 @@ describe("utils.ts", () => {
     expect(getPropertyValue("EMOJI")).toBe("😀");
   });
 
+  it("親フォルダ名でプロジェクトを除外せず、その中の生成物とテストだけを除外する", () => {
+    const workspace = vscode.workspace as any;
+    const root = "/Users/dev/temp/build/project";
+    workspace.workspaceFolders = [{ uri: vscode.Uri.file(root) }];
+    workspace.asRelativePath = (uri: vscode.Uri) =>
+      path.relative(root, uri.fsPath);
+    try {
+      expect(isExcludedFile(root + "/src/main/java/App.java")).toBe(false);
+      expect(isExcludedFile(root + "/src/main/kotlin/App.kt")).toBe(false);
+      expect(isExcludedFile(root + "/target/classes/App.java")).toBe(true);
+      expect(isExcludedFile(root + "/build/App.kt")).toBe(true);
+      expect(isExcludedFile(root + "/src/test/java/App.java")).toBe(true);
+    } finally {
+      delete workspace.workspaceFolders;
+      delete workspace.asRelativePath;
+    }
+  });
+
   describe("loadPropertyDefinitions", () => {
     it("設定したファイルからコメントと空行を除いて読み込む", async () => {
       globs = ["app.properties"];

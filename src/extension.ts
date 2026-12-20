@@ -15,6 +15,13 @@ import {
 } from "./messageFiles";
 import { initializeOutputChannel, outputChannel } from "./outputChannel";
 import { projectFlow } from "./projectFlow";
+import {
+  isGeneratedSource,
+  isSource,
+  prepareKotlin,
+  sourceExcludes,
+  sourcePath,
+} from "./source";
 import { affectsUnusedKeys, manageIgnoredKeys } from "./unusedKeySettings";
 import { UnusedMessageKeys } from "./unusedMessageKeys";
 import {
@@ -24,12 +31,6 @@ import {
   loadPropertyDefinitions,
   messageFileLabel,
 } from "./utils";
-import {
-  isSource,
-  isGeneratedSource,
-  sourceExcludes,
-  prepareKotlin,
-} from "./source";
 import { isYamlFile } from "./yamlMessages";
 
 /**
@@ -751,7 +752,7 @@ export async function activate(
     const sourceFiles = vscode.workspace.createFileSystemWatcher(pattern);
     const refresh = (uri: vscode.Uri, created: boolean) => {
       if (pattern === KOTLIN_PATTERN) {
-        if (isGeneratedSource(uri.fsPath.replace(/\\/g, "/"))) {
+        if (isGeneratedSource(sourcePath(uri.fsPath))) {
           return;
         }
         unused.kotlinFiles.set(uri.fsPath, uri);

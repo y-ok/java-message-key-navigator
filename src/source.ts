@@ -1,4 +1,4 @@
-import type { TextDocument } from "vscode";
+import * as vscode from "vscode";
 import type { JavaCall, KeyLiteral } from "./javaAst";
 import type { ArgumentCount } from "./javaFlow";
 
@@ -17,7 +17,7 @@ export type SourceCall = JavaCall | KotlinCall;
  *
  * @param document Editor or workspace document.
  */
-export function isSource(document: TextDocument) {
+export function isSource(document: vscode.TextDocument) {
   return document.languageId === "java" || document.uri.fsPath.endsWith(".kt");
 }
 
@@ -28,6 +28,18 @@ export function isSource(document: TextDocument) {
 export function prepareKotlin(): Promise<void> {
   const kotlin: typeof import("./kotlin") = require("./kotlin");
   return kotlin.initialize();
+}
+
+/**
+ * Limits source exclusions to the workspace folder containing this file.
+ *
+ * @param filePath Source path on disk.
+ */
+export function sourcePath(filePath: string) {
+  const relative = vscode.workspace.workspaceFolders?.length
+    ? vscode.workspace.asRelativePath(vscode.Uri.file(filePath), false)
+    : filePath;
+  return relative.replace(/\\/g, "/");
 }
 
 const excludedDirectories = [
