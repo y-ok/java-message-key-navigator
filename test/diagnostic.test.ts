@@ -343,6 +343,21 @@ describe("validatePlaceholders", () => {
     assert.deepStrictEqual(seen, [[]]);
   });
 
+  it.each(["Service.java", "Page.kt"])(
+    "読込済みの定義が空なら %s のキーを再検索せず以前の引数診断を消す",
+    async (name) => {
+      text = 'messageSource.getMessage("MISSING", null, locale)';
+      const source = { ...doc, uri: { fsPath: name } } as TextDocument;
+      await validatePlaceholders(source, collection, {
+        text,
+        keys: new Set(),
+        targets: new Set(["messageSource.getMessage"]),
+      });
+      expect(getMessageValueForKey).not.toHaveBeenCalled();
+      expect(seen).toEqual([[]]);
+    },
+  );
+
   it("値が空のメッセージは引数診断を行わない", async () => {
     text = `foo("key")`;
     getMessageValueForKey.mockResolvedValue("");

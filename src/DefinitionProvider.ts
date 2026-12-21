@@ -13,8 +13,19 @@ import {
  */
 export class PropertiesDefinitionProvider implements vscode.DefinitionProvider {
   /**
-   * Refreshes the property cache and returns the first definition of the key
-   * under the cursor, or `null` if no definition is found.
+   * Uses the workspace index maintained by the extension's file watchers.
+   * Standalone callers without watchers must load the configured files.
+   *
+   * @param ensureDefinitions Waits for pending changes to the message index.
+   */
+  constructor(
+    private readonly ensureDefinitions: () => Promise<unknown> = () =>
+      loadPropertyDefinitions(),
+  ) {}
+
+  /**
+   * Returns the first definition of the key under the cursor, or `null`
+   * if no definition is found.
    *
    * @param document Source document containing the key reference.
    * @param position Cursor position where definition lookup was requested.
@@ -25,11 +36,7 @@ export class PropertiesDefinitionProvider implements vscode.DefinitionProvider {
   ): Promise<vscode.Location | null> {
     outputChannel.appendLine("🔍 Executing DefinitionProvider...");
 
-    // Refresh the cache using the configured propertyFileGlobs.
-    const customProps = vscode.workspace
-      .getConfiguration("java-message-key-navigator")
-      .get<string[]>("propertyFileGlobs", []);
-    await loadPropertyDefinitions(customProps);
+    await this.ensureDefinitions();
 
     const path = document.uri?.fsPath;
     if (path?.endsWith(".kt")) {

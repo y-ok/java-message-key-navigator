@@ -17,7 +17,8 @@ type YamlIndex = {
   step: number;
 };
 
-const cache = new Map<string, { text: string; index: YamlIndex }>();
+type YamlSnapshot = YamlIndex & { lines: string[] };
+const cache = new Map<string, { text: string; index: YamlSnapshot }>();
 
 /**
  * Identifies YAML independently of the editor's language mode.
@@ -52,9 +53,79 @@ export function yamlMessages(path: string, text: string) {
   if (previous?.text === text) {
     return previous.index;
   }
-  const index = parseYaml(text);
+  const lines = text.split(/\r?\n/);
+  const updated = previous && updateYamlValue(previous.index, lines);
+  const index = { ...(updated ?? parseYaml(text)), lines };
   cache.set(path, { text, index });
   return index;
+}
+
+/**
+ * Reparse a single scalar only when its block key, indentation and quoting
+ * stay the same. The containing groups and all other line numbers then stay
+ * valid. A directive can change how the parser resolves a standalone value.
+ *
+ * @param previous Last parsed document for this path.
+ * @param lines Current physical lines without line endings.
+ */
+function updateYamlValue(previous: YamlSnapshot, lines: string[]) {
+  if (previous.duplicates.length || previous.lines.length !== lines.length) {
+    return;
+  }
+  let changed = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].startsWith("%")) {
+      return;
+    }
+    if (previous.lines[i] !== lines[i]) {
+      if (changed !== -1) {
+        return;
+      }
+      changed = i;
+    }
+  }
+  if (changed === -1) {
+    return previous;
+  }
+
+  // An indented comment after the value can belong to this scalar. Keep
+  // its source position in sync with a full parse for deletion actions.
+  for (let i = changed + 1; i < lines.length; i++) {
+    const next = lines[i].trimStart();
+    if (next.startsWith("#")) {
+      return;
+    }
+    if (next) {
+      break;
+    }
+  }
+
+  // Exclude tags, anchors, aliases, block scalars and complex keys.
+  const prefix = /^ *([\w.-]+) *: +(?:['"]|(?=[^\s!&*|>'"]))/;
+  const match = prefix.exec(lines[changed]);
+  if (!match || prefix.exec(previous.lines[changed])?.[0] !== match[0]) {
+    return;
+  }
+  for (const entry of previous.entries.values()) {
+    if (
+      entry.line !== changed ||
+      entry.lastLine !== changed ||
+      entry.readOnly
+    ) {
+      continue;
+    }
+    const parsed = parseYaml(lines[changed]).entries.get(match[1]);
+    if (!parsed) {
+      return;
+    }
+    const entries = new Map(previous.entries);
+    entries.set(entry.key, {
+      ...entry,
+      value: parsed.value,
+      commentStart: parsed.commentStart,
+    });
+    return { ...previous, entries };
+  }
 }
 
 /**

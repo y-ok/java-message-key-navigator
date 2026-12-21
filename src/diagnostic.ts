@@ -2,43 +2,11 @@ import type { SyntaxNode } from "@lezer/common";
 import * as vscode from "vscode";
 import { inferMethodPatterns, type ValidationTargets } from "./inference";
 import { elements, parseJava, type JavaCall, type KeyLiteral } from "./javaAst";
+import { placeholderIndices } from "./placeholders";
 import { projectFlow, type PlaceholderUse } from "./projectFlow";
 import { propertyKeyIndex } from "./propertyKeyIndex";
 import { isSource, prepareKotlin } from "./source";
 import { getAllPropertyKeys, getMessageValueForKey } from "./utils";
-
-/**
- * Reads Java MessageFormat argument indices, ignoring quoted braces.
- * Two adjacent apostrophes represent one literal apostrophe.
- *
- * @param value Decoded message pattern.
- */
-function placeholderIndices(value: string) {
-  const indices = new Set<number>();
-  let quoted = false;
-  let depth = 0;
-  const tokens =
-    /''|'|(?<!\\)\{(?:(\d+)(?=\}|,\s*(?:number|date|time|choice)\s*[,}]))?|(?<!\\)\}/gi;
-  for (const [token, index] of value.matchAll(tokens)) {
-    if (token === "'") {
-      quoted = !quoted;
-    } else if (!quoted && token !== "''") {
-      if (token === "}") {
-        depth--;
-      } else if (index) {
-        indices.add(Number(index));
-        depth++;
-      } else {
-        // An incomplete or unsupported format has no reliable argument count.
-        return;
-      }
-    }
-  }
-  if (depth !== 0) {
-    return;
-  }
-  return [...indices].sort((a, b) => a - b);
-}
 
 /**
  * Checks placeholder indices and counts at individual key literals.
@@ -58,6 +26,12 @@ export async function validatePlaceholders(
     return;
   }
   const diagnostics: vscode.Diagnostic[] = [];
+  // Workspace validation already searched the selected files. A standalone
+  // check may still need to look up a key before the first load.
+  if (inference && !inference.keys.size) {
+    collection.set(document.uri, diagnostics);
+    return;
+  }
   const path = document.uri?.fsPath;
   if (path?.endsWith(".kt")) {
     await prepareKotlin();

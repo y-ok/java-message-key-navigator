@@ -59,6 +59,7 @@ import {
   loadPropertyDefinitions,
   readPropertiesFile,
 } from "../src/utils";
+import { yamlMessages } from "../src/yamlMessages";
 
 describe("utils.ts", () => {
   let directory: string;
@@ -631,6 +632,73 @@ describe("utils.ts", () => {
   });
 
   describe("YAMLメッセージファイル", () => {
+    it.each(["yml", "yaml"])(
+      "%s の階層内で文言を続けて更新し、他の定義と変更前の値を保持する",
+      (ext) => {
+        const file = path.join(directory, "messages." + ext);
+        const original =
+          'user:\r\n  title: Welcome # note\r\n  help: "Help"\r\nother: Other\r\n';
+        const before = yamlMessages(file, original);
+        const next = original.replace("Welcome", "ようこそ {0}");
+        const first = yamlMessages(file, next);
+        expect(first.entries.get("user.help")).toBe(
+          before.entries.get("user.help"),
+        );
+        expect(first.entries.get("user.title")).toMatchObject({
+          value: "ようこそ {0}",
+          line: 1,
+          start: 2,
+          commentStart: next.split("\r\n")[1].indexOf("#"),
+        });
+        expect(before.entries.get("user.title")?.value).toBe("Welcome");
+
+        const last = next.replace("Help", "Help\\n{1}");
+        const second = yamlMessages(file, last);
+        expect(second.entries.get("user.title")).toBe(
+          first.entries.get("user.title"),
+        );
+        expect(second.entries.get("user.help")?.value).toBe("Help\n{1}");
+        expect(second).toEqual(yamlMessages(file + ".fresh", last));
+        const lf = yamlMessages(file, last.replaceAll("\r\n", "\n"));
+        expect(lf.entries).toBe(second.entries);
+        expect(lf.lines).toEqual(last.split("\r\n"));
+      },
+    );
+
+    it.each([
+      ["キー変更", "a: First", "b: First"],
+      [
+        "次行のコメント",
+        "a: First\n   # note\nb: Last",
+        "a: Second\n   # note\nb: Last",
+      ],
+      ["インデント変更", "root:\n  a: First", "root:\na: First"],
+      ["複数箇所", "a: First\nb: Next", "a: Changed\nb: Last"],
+      ["行追加", "a: First", "a: First\nb: Next"],
+      ["単一引用符への変更", "a: First", "a: 'Second'"],
+      ["真偽値への変更", "a: First", "a: false"],
+      ["タグ付き文字列", "a: !!str true", "a: false"],
+      ["複数行の文言", "a: First\n  next", "a: Second\n  next"],
+      ["ブロック内のコロン", "a: |\n  b: First", "a: |\n  b: Changed"],
+      ["重複したキー", "a: First\na: Again", "a: First\na: Changed"],
+      ["構文エラー", "a: First", "a: [broken"],
+      ["構文エラーの修復", "a: [broken", "a: First"],
+      [
+        "YAML 1.1 の真偽値",
+        "%YAML 1.1\n---\na: First",
+        "%YAML 1.1\n---\na: yes",
+      ],
+    ])(
+      "%s はファイル全体の解析と同じ定義・警告・挿入位置になる",
+      (_, before, after) => {
+        const file = path.join(directory, "messages.yaml");
+        yamlMessages(file, before);
+        expect(yamlMessages(file, after)).toEqual(
+          yamlMessages(file + ".fresh", after),
+        );
+      },
+    );
+
     it("階層、ドット区切り、引用符、複数行、空文字を読み込み、定義の位置を保つ", async () => {
       const file = writeFile(
         "任意.yml",

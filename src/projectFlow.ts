@@ -183,13 +183,17 @@ export class ProjectFlow {
    * @param files Definition ranges grouped by properties file.
    */
   setDefinitions(files: Map<unknown, Map<string, unknown>>) {
-    this.definitions = new Set();
+    const next = new Set<string>();
     for (const file of files.values()) {
       for (const key of file.keys()) {
-        this.definitions.add(key);
+        next.add(key);
       }
     }
-    this.dirty = this.files.size > 0;
+    // Inference depends on the available keys, not their values or ranges.
+    if (!isDeepStrictEqual(this.definitions, next)) {
+      this.definitions = next;
+      this.dirty ||= this.files.size > 0;
+    }
   }
 
   /**

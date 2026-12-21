@@ -7,6 +7,7 @@ import {
   hasInvalidMessageFile,
   isPropertyDefined,
   loadPropertyDefinitions,
+  type messageSnapshot,
 } from "./utils";
 
 /**
@@ -25,6 +26,7 @@ export function undefinedKeyMessage(key: string) {
  * @param diagnostics Diagnostic collection receiving undefined key warnings.
  * @param customGlobs File patterns to use instead of the workspace settings.
  * @param options Reuse loaded definitions and inferred targets during validation.
+ * @returns Undefined-key warnings, including ones temporarily hidden by invalid YAML.
  */
 export async function validateProperties(
   document: vscode.TextDocument,
@@ -32,29 +34,32 @@ export async function validateProperties(
   customGlobs: string[] = [],
   options: {
     reloadPropertyDefinitions?: boolean;
+    batch?: boolean;
     inference?: ValidationTargets;
+    snapshot?: ReturnType<typeof messageSnapshot>;
   } = {},
-): Promise<void> {
-  outputChannel.appendLine(
-    `🔔 validateProperties start: ${JSON.stringify(customGlobs)}`,
-  );
+): Promise<vscode.Diagnostic[]> {
+  if (!options.batch) {
+    outputChannel.appendLine(
+      `🔔 validateProperties start: ${JSON.stringify(customGlobs)}`,
+    );
+  }
   if (options.reloadPropertyDefinitions !== false) {
     await loadPropertyDefinitions(customGlobs);
   }
 
-  // A missing key may be defined in a file that could not be parsed.
-  if (hasInvalidMessageFile) {
-    diagnostics.set(document.uri, []);
-    return;
-  }
   const path = document.uri?.fsPath;
   if (path?.endsWith(".kt")) {
     await prepareKotlin();
   }
   const text = options.inference?.text ?? document.getText();
   const patterns = options.inference?.targets ?? getCustomPatterns(text, path);
+  // Keep the candidates even while a malformed YAML file may contain the key.
+  const hidden = options.snapshot?.invalid ?? hasInvalidMessageFile;
   const errors: vscode.Diagnostic[] = [];
-  outputChannel.appendLine("🔍 Starting properties validation...");
+  if (!options.batch) {
+    outputChannel.appendLine("🔍 Starting properties validation...");
+  }
 
   for (const { value: key, start, end } of messageKeys(text, patterns, path)) {
     if (isPropertyDefined(key)) {
@@ -67,11 +72,17 @@ export async function validateProperties(
     );
     diag.code = "undefinedMessageKey";
     errors.push(diag);
-    outputChannel.appendLine(`❌ Undefined key detected: ${key}`);
+    if (!hidden) {
+      outputChannel.appendLine(`❌ Undefined key detected: ${key}`);
+    }
   }
 
-  diagnostics.set(document.uri, errors);
-  outputChannel.appendLine(
-    `✅ Properties validation completed: ${errors.length} errors`,
-  );
+  const visible = hidden ? [] : errors;
+  diagnostics.set(document.uri, visible);
+  if (!options.batch) {
+    outputChannel.appendLine(
+      `✅ Properties validation completed: ${visible.length} errors`,
+    );
+  }
+  return errors;
 }

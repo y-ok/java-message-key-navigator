@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import * as vscode from "vscode";
-import { messageKeys } from "./inference";
+import { referencedKeys } from "./inference";
 import { outputChannel } from "./outputChannel";
 import { projectFlow } from "./projectFlow";
 import {
@@ -83,7 +84,8 @@ export class UnusedMessageKeys
   private scanVersion = 0;
   readonly diagnostics =
     vscode.languages.createDiagnosticCollection("unusedMessageKeys");
-  private readonly definitions = new Map<string, MessageFile>();
+  private definitions = new Map<string, MessageFile>();
+  private readonly published = new Map<string, vscode.Diagnostic[]>();
   readonly kotlinFiles = new Map<string, vscode.Uri>();
   private readonly dynamic = new Map<
     string,
@@ -124,11 +126,22 @@ export class UnusedMessageKeys
    * @param files Effective definitions from the properties loader.
    */
   setDefinitions(files: Map<vscode.Uri, PropertyRanges>) {
-    this.definitions.clear();
+    const next = new Map<string, MessageFile>();
+    const changed = new Set<MessageFile>();
     for (const [uri, keys] of files) {
-      this.definitions.set(uri.fsPath, { uri, keys });
+      const file = { uri, keys };
+      next.set(uri.fsPath, file);
+      if (this.definitions.get(uri.fsPath)?.keys !== keys) {
+        changed.add(file);
+      }
     }
-    this.refreshOpenProperties();
+    for (const [path, file] of this.definitions) {
+      if (!next.has(path) && this.published.delete(path)) {
+        this.diagnostics.delete(file.uri);
+      }
+    }
+    this.definitions = next;
+    this.refreshOpenProperties(changed);
   }
 
   /**
@@ -154,18 +167,21 @@ export class UnusedMessageKeys
 
   /**
    * Overlays unsaved properties when files load or detection resumes.
+   *
+   * @param changed Files with new ranges from the property loader.
    */
-  private refreshOpenProperties() {
+  private refreshOpenProperties(changed = new Set<MessageFile>()) {
     if (!this.settings.enabled) {
       return;
     }
     for (const doc of openFiles()) {
       const file = this.definitions.get(doc.uri.fsPath);
-      if (file) {
+      if (file && (doc.isDirty || changed.has(file) || !this.ready)) {
         file.keys = messageKeyRanges(doc);
+        changed.add(file);
       }
     }
-    this.publish();
+    this.publish(changed);
   }
 
   /**
@@ -181,7 +197,7 @@ export class UnusedMessageKeys
       return false;
     }
     file.keys = ranges ?? messageKeyRanges(document);
-    this.publish(file);
+    this.publish([file]);
     return true;
   }
 
@@ -191,7 +207,7 @@ export class UnusedMessageKeys
   begin() {
     this.scanVersion++;
     this.ready = false;
-    this.diagnostics.clear();
+    this.clearWarnings();
     this.sources.clear();
     this.dynamic.clear();
     this.counts.clear();
@@ -221,32 +237,40 @@ export class UnusedMessageKeys
    *
    * @param path Source file path.
    * @param text Current source, or undefined for a deleted file.
+   * @param references Possible keys already collected by source validation.
    */
-  updateSource(path: string, text?: string) {
+  updateSource(path: string, text?: string, references?: Set<string>) {
     if (!this.settings.enabled) {
       return;
     }
     const wasEmpty = this.sources.size === 0;
     const previous = this.sources.get(path);
-    const next = new Set<string>();
-    let patternsChanged = this.dynamic.delete(path);
-    if (path.endsWith(".kt") && text !== undefined) {
-      const syntax = projectFlow.kotlinIndex.read(path, text);
-      if (syntax.dynamic.length) {
-        this.dynamic.set(path, syntax.dynamic);
-        patternsChanged = true;
+    const next =
+      references ??
+      (text === undefined ? new Set<string>() : referencedKeys(text, path));
+    let patternsChanged = false;
+    if (path.endsWith(".kt")) {
+      const patterns =
+        text === undefined
+          ? []
+          : projectFlow.kotlinIndex.read(path, text).dynamic;
+      if (patterns.length) {
+        patternsChanged = !isDeepStrictEqual(this.dynamic.get(path), patterns);
+        this.dynamic.set(path, patterns);
+      } else {
+        patternsChanged = this.dynamic.delete(path);
       }
     }
     if (text !== undefined) {
-      for (const key of messageKeys(text, undefined, path)) {
-        next.add(key.value);
-      }
       this.sources.set(path, next);
     } else {
       this.sources.delete(path);
     }
-    let changed =
-      this.failed.delete(path) || wasEmpty !== (this.sources.size === 0);
+    const refreshAll =
+      this.failed.delete(path) ||
+      wasEmpty !== (this.sources.size === 0) ||
+      patternsChanged;
+    const changed: string[] = [];
     for (const key of previous ?? []) {
       if (!next.has(key)) {
         const remaining = this.counts.get(key)! - 1;
@@ -254,7 +278,7 @@ export class UnusedMessageKeys
           this.counts.set(key, remaining);
         } else {
           this.counts.delete(key);
-          changed = true;
+          changed.push(key);
         }
       }
     }
@@ -262,11 +286,23 @@ export class UnusedMessageKeys
       if (!previous?.has(key)) {
         const count = this.counts.get(key) ?? 0;
         this.counts.set(key, count + 1);
-        changed ||= count === 0;
+        if (!count) {
+          changed.push(key);
+        }
       }
     }
-    if (this.ready && (changed || patternsChanged)) {
+    if (!this.ready) {
+      return;
+    }
+    if (refreshAll) {
       this.publish();
+    } else if (changed.length) {
+      // A key can occur in several message files, including fallback files.
+      this.publish(
+        [...this.definitions.values()].filter((file) =>
+          changed.some((key) => file.keys.has(key)),
+        ),
+      );
     }
   }
 
@@ -286,7 +322,7 @@ export class UnusedMessageKeys
       this.updateSource(uri.fsPath, text);
     } catch (error) {
       this.failed.add(uri.fsPath);
-      this.diagnostics.clear();
+      this.clearWarnings();
       outputChannel.appendLine(
         `[Error] Could not index ${uri.fsPath}: ${error}`,
       );
@@ -346,21 +382,31 @@ export class UnusedMessageKeys
   }
 
   /**
-   * Publishes warnings only for effective definitions with no references.
-   *
-   * @param file Refresh just this file when the source reference index is unchanged.
+   * Discards previously published ranges when the source index is incomplete.
    */
-  private publish(file?: MessageFile) {
-    if (file) {
-      this.diagnostics.delete(file.uri);
-    } else {
-      this.diagnostics.clear();
+  private clearWarnings() {
+    this.published.clear();
+    this.diagnostics.clear();
+  }
+
+  /**
+   * Updates the affected files, reusing diagnostics whose keys and ranges
+   * still match. VS Code replaces all diagnostics for a URI on each set.
+   *
+   * @param files Files affected by definition or reference changes.
+   */
+  private publish(files: Iterable<MessageFile> = this.definitions.values()) {
+    if (!this.ready || this.failed.size) {
+      return;
     }
-    if (!this.ready || !this.sources.size || this.failed.size) {
+    if (!this.sources.size) {
+      this.clearWarnings();
       return;
     }
     const patterns = [...this.dynamic.values()].flat();
-    for (const { uri, keys } of file ? [file] : this.definitions.values()) {
+    for (const { uri, keys } of files) {
+      const previous = this.published.get(uri.fsPath);
+      const reusable = previous && new Map(previous.map((d) => [d.message, d]));
       const warnings: vscode.Diagnostic[] = [];
       for (const [key, { range }] of keys) {
         if (
@@ -373,17 +419,34 @@ export class UnusedMessageKeys
         ) {
           continue;
         }
+        const message = unusedMessage(key);
+        const existing = reusable?.get(message);
+        if (existing?.range.isEqual(range)) {
+          warnings.push(existing);
+          continue;
+        }
         const warning = new vscode.Diagnostic(
           range,
-          unusedMessage(key),
+          message,
           vscode.DiagnosticSeverity.Warning,
         );
         warning.code = "unusedMessageKey";
         warning.source = "Java Message Key Navigator";
         warnings.push(warning);
       }
+      if (
+        previous &&
+        previous.length === warnings.length &&
+        warnings.every((warning, index) => warning === previous[index])
+      ) {
+        continue;
+      }
       if (warnings.length) {
+        this.published.set(uri.fsPath, warnings);
         this.diagnostics.set(uri, warnings);
+      } else if (previous) {
+        this.published.delete(uri.fsPath);
+        this.diagnostics.delete(uri);
       }
     }
   }

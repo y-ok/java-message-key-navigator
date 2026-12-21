@@ -5,7 +5,7 @@ import { PropertiesHoverProvider } from "./HoverProvider";
 import { PropertiesQuickFixProvider } from "./PropertiesQuickFixProvider";
 import { validateProperties } from "./PropertyValidator";
 import { validatePlaceholders } from "./diagnostic";
-import { inferValidationTargets } from "./inference";
+import { inferValidationTargets, referencedKeys } from "./inference";
 import { LibraryIndex, libraryPaths } from "./javaLibraries";
 import {
   addPropertyKeyCommand,
@@ -15,6 +15,7 @@ import {
   yamlPattern,
 } from "./messageFiles";
 import { initializeOutputChannel, outputChannel } from "./outputChannel";
+import { messageFormatComparison } from "./placeholders";
 import { projectFlow } from "./projectFlow";
 import { propertyKeyIndex } from "./propertyKeyIndex";
 import {
@@ -33,11 +34,15 @@ import { UnusedMessageKeys } from "./unusedMessageKeys";
 import {
   addPropertyKey,
   getAllPropertyKeys,
+  isCurrentMessageFile,
   isExcludedFile,
   isMessageFile,
   loadPropertyDefinitions,
   messageFileLabel,
+  messageChange,
+  messageSnapshot,
   updateMessageDocument,
+  updatePropertyValue,
 } from "./utils";
 import { isYamlFile } from "./yamlMessages";
 
@@ -225,7 +230,20 @@ export async function activate(
   let jars: string[] | undefined;
   outputChannel.appendLine("✅ Java Message Key Navigator is now active");
 
-  const sourceValidationCache = new Map<string, string>();
+  const sourceValidationCache = new Map<
+    string,
+    {
+      fingerprint: string;
+      messages: ReturnType<typeof messageSnapshot>;
+      warnings: vscode.Diagnostic[];
+    }
+  >();
+  // Editor changes update previews before the corresponding save arrives.
+  const editedMessages = new Set<string>();
+  const pendingEdits = new Map<string, vscode.TextDocument>();
+  let selectedFiles = new Map(
+    [...definitions.keys()].map((uri) => [uri.fsPath, uri]),
+  );
   let propertyCacheDirty = false;
   let propertyGlobSignature = toGlobSignature(initialPropertyFileGlobs);
   let validationQueue: Promise<void> = Promise.resolve();
@@ -264,20 +282,36 @@ export async function activate(
       return;
     }
     clearTimeout(timer);
+    pendingEdits.delete(cacheKey);
     validationTimers.delete(cacheKey);
   };
 
   /**
    * Reloads property definitions when a file or the configured patterns change
    * and returns the current patterns.
+   *
+   * @param paths Files changed without altering the workspace selection.
    */
-  const refreshProperties = async () => {
+  const refreshProperties = async (paths?: Set<string>) => {
     const propertyFileGlobs = getPropertyFileGlobs();
     const nextSignature = toGlobSignature(propertyFileGlobs);
     if (propertyCacheDirty || propertyGlobSignature !== nextSignature) {
-      const refreshed = await loadPropertyDefinitions(
-        propertyFileGlobs,
-        duplicateDiagnostics,
+      const refreshed =
+        paths && propertyGlobSignature === nextSignature
+          ? await loadPropertyDefinitions(
+              propertyFileGlobs,
+              duplicateDiagnostics,
+              {
+                files: selectedFiles,
+                paths,
+              },
+            )
+          : await loadPropertyDefinitions(
+              propertyFileGlobs,
+              duplicateDiagnostics,
+            );
+      selectedFiles = new Map(
+        [...refreshed.keys()].map((uri) => [uri.fsPath, uri]),
       );
       unused.setDefinitions(refreshed);
       projectFlow.setDefinitions(refreshed);
@@ -293,10 +327,12 @@ export async function activate(
    *
    * @param document Source document to validate.
    * @param force Whether to revalidate an unchanged document.
+   * @param batchGlobs Patterns already loaded for a workspace validation.
    */
   const validateSourceDocument = async (
     document: vscode.TextDocument,
     force = false,
+    batchGlobs?: string[],
   ): Promise<boolean> => {
     if (!isSource(document) || isExcludedFile(document.uri.fsPath)) {
       return false;
@@ -305,11 +341,14 @@ export async function activate(
     const cacheKey = document.uri.fsPath;
     const text = document.getText();
     const fingerprint = computeTextFingerprint(text);
-    if (!force && sourceValidationCache.get(cacheKey) === fingerprint) {
+    if (
+      !force &&
+      sourceValidationCache.get(cacheKey)?.fingerprint === fingerprint
+    ) {
       return false;
     }
 
-    const propertyFileGlobs = await refreshProperties();
+    const propertyFileGlobs = batchGlobs ?? (await refreshProperties());
 
     if (!propertyFileGlobs.length) {
       return false;
@@ -321,20 +360,29 @@ export async function activate(
     if (!force && projectFlow.pending) {
       await refreshFlows(cacheKey);
     }
+    const keys = referencedKeys(text, cacheKey);
+    const messages = messageSnapshot(keys);
     if (force || unused.tracksSource(document.uri)) {
-      unused.updateSource(cacheKey, text);
+      unused.updateSource(cacheKey, text, keys);
     }
     const inference = inferValidationTargets(
       text,
       propertyKeyIndex(getAllPropertyKeys),
       cacheKey,
     );
-    await validateProperties(document, propDiagnostics, propertyFileGlobs, {
-      reloadPropertyDefinitions: false,
-      inference,
-    });
+    const warnings = await validateProperties(
+      document,
+      propDiagnostics,
+      propertyFileGlobs,
+      {
+        reloadPropertyDefinitions: false,
+        batch: !!batchGlobs,
+        inference,
+        snapshot: messages,
+      },
+    );
     await validatePlaceholders(document, phDiagnostics, inference);
-    sourceValidationCache.set(cacheKey, fingerprint);
+    sourceValidationCache.set(cacheKey, { fingerprint, messages, warnings });
     return true;
   };
 
@@ -343,14 +391,19 @@ export async function activate(
    *
    * @param uri Source file to open.
    * @param force Whether to revalidate an unchanged document.
+   * @param batchGlobs Patterns shared by the workspace scan and its follow-up checks.
    */
-  const validateSourceUri = async (uri: vscode.Uri, force: boolean) => {
+  const validateSourceUri = async (
+    uri: vscode.Uri,
+    force: boolean,
+    batchGlobs?: string[],
+  ) => {
     if (!/\.(java|kt)$/.test(uri.fsPath) || isExcludedFile(uri.fsPath)) {
       return false;
     }
     try {
       const document = await vscode.workspace.openTextDocument(uri);
-      return await validateSourceDocument(document, force);
+      return await validateSourceDocument(document, force, batchGlobs);
     } catch (err) {
       outputChannel.appendLine(
         `[Error] Failed to validate ${uri.fsPath}: ${err}`,
@@ -360,31 +413,41 @@ export async function activate(
   };
 
   /**
+   * Resolves cross-file inference before choosing the sources to recheck.
+   *
+   * @param current Path currently being validated, if any.
+   */
+  const resolveFlows = (current?: string) =>
+    projectFlow.resolve(async (types) => {
+      const path = current ?? sourceValidationCache.keys().next().value!;
+      jars ??= await libraryPaths(vscode.Uri.file(path));
+      return libraries.read(jars, types);
+    });
+
+  /**
    * Updates the shared message targets after a scan or source edit. Recheck
    * only their callers, excluding the document already being validated.
    *
    * @param current Path currently being validated, if any.
    * @param opened Source documents already available during a batch scan.
+   * @param batchGlobs Patterns loaded before scanning the workspace.
    */
   const refreshFlows = async (
     current?: string,
     opened?: Map<string, vscode.TextDocument>,
+    batchGlobs?: string[],
   ): Promise<void> => {
     // A newly resolved Kotlin signature can change the bindings of a
     // forwarding call. Propagate those changes before publishing diagnostics.
     do {
-      const affected = await projectFlow.resolve(async (types) => {
-        const path = current ?? sourceValidationCache.keys().next().value!;
-        jars ??= await libraryPaths(vscode.Uri.file(path));
-        return libraries.read(jars, types);
-      });
+      const affected = await resolveFlows(current);
       for (const path of affected) {
         if (path !== current) {
           const document = opened?.get(path);
           if (document) {
-            await validateSourceDocument(document, true);
+            await validateSourceDocument(document, true, batchGlobs);
           } else {
-            await validateSourceUri(vscode.Uri.file(path), true);
+            await validateSourceUri(vscode.Uri.file(path), true, batchGlobs);
           }
         }
       }
@@ -454,7 +517,11 @@ export async function activate(
       found.add(file.fsPath);
       try {
         const document = await vscode.workspace.openTextDocument(file);
-        const updated = await validateSourceDocument(document, true);
+        const updated = await validateSourceDocument(
+          document,
+          true,
+          propertyFileGlobs,
+        );
         if (updated) {
           if (
             file.fsPath.endsWith(".kt") ||
@@ -484,7 +551,7 @@ export async function activate(
     }
 
     if (projectFlow.pending) {
-      await refreshFlows(undefined, opened);
+      await refreshFlows(undefined, opened, propertyFileGlobs);
     }
     await unused.finish(includeReferences ? files : undefined);
     outputChannel.appendLine(
@@ -493,18 +560,74 @@ export async function activate(
     return { checked, skipped, total: found.size };
   };
 
+  let pendingChanges: { paths: Set<string>; rescan: boolean } | undefined;
+
   /**
-   * Reloads property definitions and forces validation of cached source files.
+   * Batches save and watcher notifications. Compare effective values with
+   * the last validation so a later notification cannot repeat the work.
+   * Creation and deletion require rediscovering the ordered selection.
+   *
+   * @param uri Changed file, omitted when the selection may have changed.
    */
-  const revalidateOnPropChange = () => {
-    propertyCacheDirty = true;
+  const revalidateOnPropChange = (uri?: vscode.Uri) => {
+    const batch = pendingChanges ?? { paths: new Set<string>(), rescan: false };
+    if (uri && selectedFiles.has(uri.fsPath)) {
+      batch.paths.add(uri.fsPath);
+    } else {
+      batch.rescan = true;
+    }
+    if (pendingChanges) {
+      return validationQueue;
+    }
+    pendingChanges = batch;
     return queueValidation(async () => {
-      await refreshProperties();
-      for (const fsPath of sourceValidationCache.keys()) {
-        await validateSourceUri(vscode.Uri.file(fsPath), true);
+      pendingChanges = undefined;
+      // Check after earlier loads complete, including a save that was still
+      // being processed when the watcher fired.
+      if (!batch.rescan) {
+        for (const path of batch.paths) {
+          if (isCurrentMessageFile(path)) {
+            batch.paths.delete(path);
+          }
+        }
+        if (!batch.paths.size) {
+          return;
+        }
+      }
+      const hadFiles = selectedFiles.size > 0;
+      propertyCacheDirty = true;
+      const globs = await refreshProperties(
+        batch.rescan ? undefined : batch.paths,
+      );
+
+      const affected = new Set(projectFlow.pending ? await resolveFlows() : []);
+      // If neither search resolved the notified file, retain the conservative
+      // refresh for workspaces with no known selection.
+      const unresolved = !hadFiles && !selectedFiles.size;
+      const sameFormat = messageFormatComparison();
+      for (const [path, source] of sourceValidationCache) {
+        // Pending source edits can invalidate a cached warning's position.
+        const pending = validationTimers.has(path);
+        const change = unresolved
+          ? "revalidate"
+          : messageChange(source.messages, sameFormat, pending);
+        if (change === "revalidate" || (change === "restore" && pending)) {
+          affected.add(path);
+        } else if (change && !affected.has(path)) {
+          source.messages.invalid = change === "hide";
+          if (source.warnings.length) {
+            propDiagnostics.set(
+              vscode.Uri.file(path),
+              source.messages.invalid ? [] : source.warnings,
+            );
+          }
+        }
+      }
+      for (const fsPath of affected) {
+        await validateSourceUri(vscode.Uri.file(fsPath), true, globs);
       }
       if (projectFlow.pending) {
-        await refreshFlows();
+        await refreshFlows(undefined, undefined, globs);
       }
       await unused.finish();
     });
@@ -539,6 +662,33 @@ export async function activate(
     validationTimers.set(doc.uri.fsPath, timer);
   };
 
+  /**
+   * Shares freshly parsed key ranges with the unused-key check.
+   *
+   * @param document Local message file being edited.
+   */
+  const updateMessage = (document: vscode.TextDocument) => {
+    const ranges = updateMessageDocument(document);
+    if (ranges) {
+      editedMessages.add(document.uri.fsPath);
+      unused.updateProperties(document, ranges);
+    }
+  };
+
+  /**
+   * Applies outstanding edits before navigating, even during the typing
+   * delay. Wait for a queued workspace refresh only if definitions changed.
+   */
+  const prepareDefinitionLookup = async () => {
+    if (pendingChanges || propertyCacheDirty) {
+      await validationQueue;
+    }
+    for (const document of pendingEdits.values()) {
+      clearValidationTimer(document.uri);
+      updateMessage(document);
+    }
+  };
+
   context.subscriptions.push(
     // Hover provider
     vscode.languages.registerHoverProvider(
@@ -550,7 +700,9 @@ export async function activate(
     // Definition provider
     vscode.languages.registerDefinitionProvider(
       selector,
-      new FilteredDefinitionProvider(new PropertiesDefinitionProvider()),
+      new FilteredDefinitionProvider(
+        new PropertiesDefinitionProvider(prepareDefinitionLookup),
+      ),
     ),
     // Code action provider (Quick Fix)
     vscode.languages.registerCodeActionsProvider(
@@ -615,7 +767,7 @@ export async function activate(
 
         await addPropertyKey(key, selected.uri.fsPath);
 
-        await revalidateOnPropChange();
+        await revalidateOnPropChange(selected.uri);
       },
     ),
   );
@@ -678,22 +830,6 @@ export async function activate(
     scheduleAll(document);
   };
 
-  // Keep editor and disk versions separate until the user saves or discards.
-  const editedMessages = new Set<string>();
-
-  /**
-   * Shares freshly parsed key ranges with the unused-key check.
-   *
-   * @param document Local message file being edited.
-   */
-  const updateMessage = (document: vscode.TextDocument) => {
-    const ranges = updateMessageDocument(document);
-    if (ranges) {
-      editedMessages.add(document.uri.fsPath);
-      unused.updateProperties(document, ranges);
-    }
-  };
-
   // Trigger validation on open, change, save, and active-editor switches.
   context.subscriptions.push(
     vscode.workspace.onDidOpenTextDocument(checkDocument),
@@ -701,20 +837,39 @@ export async function activate(
       if (e.contentChanges?.length && e.document.uri.scheme === "file") {
         const { document } = e;
         const { uri } = document;
-        if (isYamlFile(uri.fsPath) && isMessageFile(uri)) {
-          // Coalesce keystrokes before parsing a potentially large document.
+        if (isPropertiesFile(uri) && isMessageFile(uri)) {
+          const yaml = isYamlFile(uri.fsPath);
+          const [change] = e.contentChanges;
+          if (!yaml && !change.range) {
+            // Whole-document replacements have no reliable edit offsets.
+            clearValidationTimer(uri);
+            updateMessage(document);
+            return;
+          }
+          if (
+            !yaml &&
+            !pendingEdits.has(uri.fsPath) &&
+            e.contentChanges.length === 1 &&
+            updatePropertyValue(document, change)
+          ) {
+            editedMessages.add(uri.fsPath);
+            return;
+          }
+          // Coalesce structural edits until the user pauses typing.
           clearValidationTimer(uri);
+          pendingEdits.set(uri.fsPath, document);
           validationTimers.set(
             uri.fsPath,
-            setTimeout(() => {
-              validationTimers.delete(uri.fsPath);
-              updateMessage(document);
-            }, 500),
+            setTimeout(
+              () => {
+                pendingEdits.delete(uri.fsPath);
+                validationTimers.delete(uri.fsPath);
+                updateMessage(document);
+              },
+              yaml ? 500 : 150,
+            ),
           );
           return;
-        }
-        if (isPropertiesFile(uri)) {
-          updateMessage(document);
         }
       }
       scheduleAll(e.document);
@@ -725,13 +880,16 @@ export async function activate(
         return;
       }
       if (
-        doc.languageId === "properties" ||
-        doc.uri.fsPath.endsWith(".properties") ||
-        isMessageFile(doc.uri)
+        selectedFiles.has(doc.uri.fsPath) ||
+        (!selectedFiles.size &&
+          !vscode.workspace.workspaceFolders?.length &&
+          getPropertyFileGlobs().some((glob) =>
+            doc.uri.fsPath.replace(/\\/g, "/").endsWith("/" + glob),
+          ))
       ) {
         clearValidationTimer(doc.uri);
         editedMessages.delete(doc.uri.fsPath);
-        void revalidateOnPropChange();
+        return revalidateOnPropChange(doc.uri);
       }
     }),
     vscode.window.onDidChangeActiveTextEditor(
@@ -740,7 +898,7 @@ export async function activate(
     vscode.workspace.onDidCloseTextDocument((doc) => {
       clearValidationTimer(doc.uri);
       if (editedMessages.delete(doc.uri.fsPath) && isMessageFile(doc.uri)) {
-        void revalidateOnPropChange();
+        return revalidateOnPropChange(doc.uri);
       }
     }),
   );
@@ -765,9 +923,9 @@ export async function activate(
       const w = vscode.workspace.createFileSystemWatcher(glob);
       propWatcherDisposables.push(
         w,
-        w.onDidCreate(revalidateOnPropChange),
+        w.onDidCreate(() => revalidateOnPropChange()),
         w.onDidChange(revalidateOnPropChange),
-        w.onDidDelete(revalidateOnPropChange),
+        w.onDidDelete(() => revalidateOnPropChange()),
       );
     }
     context.subscriptions.push(...propWatcherDisposables);

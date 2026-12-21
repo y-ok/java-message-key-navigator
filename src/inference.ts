@@ -393,6 +393,21 @@ export function* messageKeys(
 }
 
 /**
+ * Collects possible references, including literals that might become
+ * recognizable when a definition is added.
+ *
+ * @param text Current source text.
+ * @param path Source file path.
+ */
+export function referencedKeys(text: string, path: string) {
+  const keys = new Set<string>();
+  for (const key of messageKeys(text, undefined, path)) {
+    keys.add(key.value);
+  }
+  return keys;
+}
+
+/**
  * Returns the first key at the cursor, including the position just after its
  * last character, or `undefined` when no key matches.
  *

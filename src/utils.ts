@@ -20,6 +20,8 @@ import {
  */
 let propertyCache: Record<string, string> = Object.create(null);
 type MessageSnapshot = ReturnType<typeof parseMessageFile>;
+const cachedRanges = new WeakMap<MessageSnapshot, PropertyRanges>();
+const diskRevisions = new WeakMap<MessageSnapshot, string>();
 let loadedFiles = new Map<string, MessageSnapshot>();
 let latestLoad: Promise<Map<vscode.Uri, PropertyRanges>>;
 let pendingPatterns: string | undefined;
@@ -76,6 +78,9 @@ function decodeProperty(raw: string): string {
   );
 }
 
+// Only an odd number of trailing backslashes continues a logical line.
+const continuation = /(?<!\\)(?:\\\\)*\\$/;
+
 /**
  * Reads one file in source order. The last definition wins, while each
  * duplicate points back to the first definition in this file.
@@ -93,8 +98,7 @@ function parseProperties(lines: string[]) {
     }
     const start = lines[line].length - text.length;
 
-    // Only an odd number of trailing backslashes continues the logical line.
-    while (i + 1 < lines.length && /(?<!\\)(?:\\\\)*\\$/.test(text)) {
+    while (i + 1 < lines.length && continuation.test(text)) {
       text = text.slice(0, -1) + lines[++i].trimStart();
     }
     // The first unescaped equals sign, colon or whitespace terminates a key.
@@ -191,11 +195,14 @@ export function propertyKeyRanges(
  * @param text Current file contents.
  */
 function parseMessageFile(filePath: string, text: string) {
-  const lines = text.split(/\r?\n/);
   if (isYamlFile(filePath)) {
-    const { entries, duplicates, problem } = yamlMessages(filePath, text);
+    const { lines, entries, duplicates, problem } = yamlMessages(
+      filePath,
+      text,
+    );
     return { lines, entries, duplicates, problem };
   }
+  const lines = text.split(/\r?\n/);
   return { lines, ...parseProperties(lines), problem: undefined };
 }
 
@@ -211,6 +218,50 @@ function openMessages() {
     }
   }
   return open;
+}
+
+/**
+ * Applies a value edit without rebuilding key ranges or unused diagnostics.
+ * Key edits, continuations and changes spanning lines need a full parse.
+ *
+ * @param document Selected properties document after the edit.
+ * @param change Single change with positions in the previous version.
+ */
+export function updatePropertyValue(
+  document: vscode.TextDocument,
+  change: vscode.TextDocumentContentChangeEvent,
+) {
+  const { start, end } = change.range;
+  if (start.line !== end.line || /[\r\n]/.test(change.text)) {
+    return false;
+  }
+  const line = document.lineAt(start.line).text;
+  if (continuation.test(line)) {
+    return false;
+  }
+  const [next] = parseProperties([line]).entries.values();
+  const file = loadedFiles.get(document.uri.fsPath)!;
+  const entry = next && file.entries.get(next.key);
+  if (
+    !entry ||
+    entry.line !== start.line ||
+    entry.lastLine !== start.line ||
+    start.character <= entry.start + entry.keyLength
+  ) {
+    return false;
+  }
+  diskRevisions.delete(file);
+  file.lines[start.line] = line;
+  entry.value = next.value;
+  // A lower-priority file may define the same key.
+  for (const current of loadedFiles.values()) {
+    const effective = current.entries.get(entry.key);
+    if (effective) {
+      propertyCache[entry.key] = effective.value;
+      break;
+    }
+  }
+  return true;
 }
 
 /**
@@ -301,16 +352,47 @@ async function resolvePropertyFiles(globs: string[]): Promise<vscode.Uri[]> {
 }
 
 /**
+ * Identifies a local revision across in-place writes and atomic replacement.
+ *
+ * @param file Absolute path of a selected message file.
+ */
+function diskRevision(file: string) {
+  const info = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
+  if (info) {
+    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(
+      ":",
+    );
+  }
+}
+
+/**
+ * Recognizes a delayed notification for a revision already read from disk.
+ * Editor snapshots never carry a disk revision.
+ *
+ * @param file Absolute path reported by a save or a file watcher.
+ */
+export function isCurrentMessageFile(file: string) {
+  const snapshot = loadedFiles.get(file);
+  const revision = snapshot && diskRevisions.get(snapshot);
+  return revision !== undefined && revision === diskRevision(file);
+}
+
+/**
  * Loads each file once and publishes the values and paths together. For each
  * key the first file defining it takes priority. Returns the definition
  * ranges for workspace diagnostics alongside the duplicate check.
  *
  * @param customPropertyGlobs Optional patterns overriding workspace settings.
  * @param duplicateDiagnostics Collection to refresh when loading the workspace's message files.
+ * @param changes Known selection and paths to reread for content-only changes.
  */
 export async function loadPropertyDefinitions(
   customPropertyGlobs: string[] = [],
   duplicateDiagnostics?: vscode.DiagnosticCollection,
+  changes?: {
+    files: ReadonlyMap<string, vscode.Uri>;
+    paths: ReadonlySet<string>;
+  },
 ): Promise<Map<vscode.Uri, PropertyRanges>> {
   // Choose the glob list, falling back to workspace settings when needed.
   const config = vscode.workspace.getConfiguration(
@@ -328,14 +410,18 @@ export async function loadPropertyDefinitions(
     return latestLoad;
   }
   pendingPatterns = signature;
-  const request: Promise<Map<vscode.Uri, PropertyRanges>> =
-    resolvePropertyFiles(globs).then((matches) => {
+  const selection = changes
+    ? Promise.resolve([...changes.files.values()])
+    : resolvePropertyFiles(globs);
+  const request: Promise<Map<vscode.Uri, PropertyRanges>> = selection.then(
+    (matches) => {
       // Old callers follow the current request, including while it is pending.
       if (request !== latestLoad) {
         return latestLoad;
       }
-      return publishDefinitions(matches, duplicateDiagnostics);
-    });
+      return publishDefinitions(matches, duplicateDiagnostics, changes?.paths);
+    },
+  );
   latestLoad = request;
   try {
     return await request;
@@ -351,10 +437,12 @@ export async function loadPropertyDefinitions(
  *
  * @param matches Files in lookup order.
  * @param duplicateDiagnostics Collection refreshed by workspace scans.
+ * @param changed Paths invalidated by a save or file watcher, omitted on full reloads.
  */
 function publishDefinitions(
   matches: vscode.Uri[],
   duplicateDiagnostics?: vscode.DiagnosticCollection,
+  changed?: ReadonlySet<string>,
 ) {
   const definitions = new Map<vscode.Uri, PropertyRanges>();
   const files = new Map<string, MessageSnapshot>();
@@ -365,14 +453,21 @@ function publishDefinitions(
   const open = openMessages();
   for (const uri of matches) {
     const { fsPath } = uri;
-    if (!fs.existsSync(fsPath)) {
-      continue;
+    let snapshot = changed && !changed.has(fsPath) && loadedFiles.get(fsPath);
+    if (!snapshot) {
+      const revision = diskRevision(fsPath);
+      if (!revision) {
+        continue;
+      }
+      outputChannel.appendLine(`🔄 Loading properties: ${fsPath}`);
+      snapshot = parseMessageFile(
+        fsPath,
+        open.get(fsPath)?.getText() ?? fs.readFileSync(fsPath, "utf-8"),
+      );
+      if (!open.has(fsPath)) {
+        diskRevisions.set(snapshot, revision);
+      }
     }
-    outputChannel.appendLine(`🔄 Loading properties: ${fsPath}`);
-    const snapshot = parseMessageFile(
-      fsPath,
-      open.get(fsPath)?.getText() ?? fs.readFileSync(fsPath, "utf-8"),
-    );
     files.set(fsPath, snapshot);
     const { lines, entries, duplicates, problem } = snapshot;
     const yaml = isYamlFile(fsPath);
@@ -398,7 +493,10 @@ function publishDefinitions(
       values[key] ??= entry.value;
     }
     if (duplicateDiagnostics) {
-      definitions.set(uri, propertyKeyRanges(lines, entries));
+      const ranges =
+        cachedRanges.get(snapshot) ?? propertyKeyRanges(lines, entries);
+      cachedRanges.set(snapshot, ranges);
+      definitions.set(uri, ranges);
     }
     if (duplicateDiagnostics && duplicates.length) {
       warnings.set(
@@ -429,6 +527,51 @@ function publishDefinitions(
     }
   }
   return definitions;
+}
+
+/**
+ * Records the actual inputs to a source's diagnostics, including missing
+ * definitions and unsaved edits that might subsequently be discarded.
+ *
+ * @param keys All candidate keys in the source.
+ */
+export function messageSnapshot(keys: ReadonlySet<string>) {
+  const values = new Map<string, string | undefined>();
+  for (const key of keys) {
+    values.set(key, propertyCache[key]);
+  }
+  return { values, invalid: hasInvalidMessageFile };
+}
+
+/**
+ * Reuses diagnostics for wording edits only if their inputs and the
+ * referencing source still match. Invalid YAML affects visibility separately.
+ *
+ * @param snapshot Inputs used during the last successful validation.
+ * @param sameFormat Compares the effective placeholder indices.
+ * @param pending Whether the referencing source has an edit awaiting validation.
+ */
+export function messageChange(
+  snapshot: ReturnType<typeof messageSnapshot>,
+  sameFormat: (
+    before: string | undefined,
+    after: string | undefined,
+  ) => boolean,
+  pending: boolean,
+) {
+  for (const [key, value] of snapshot.values) {
+    const next = propertyCache[key];
+    if (value === next) {
+      continue;
+    }
+    if (pending || !sameFormat(value, next)) {
+      return "revalidate";
+    }
+    snapshot.values.set(key, next);
+  }
+  if (snapshot.invalid !== hasInvalidMessageFile) {
+    return hasInvalidMessageFile ? "hide" : "restore";
+  }
 }
 
 /**
