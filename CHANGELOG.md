@@ -7,6 +7,58 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [1.2.1] - 2026-12-21
+
+### Changed (1.2.1)
+
+- Reduced the VSIX size by bundling the extension and excluding unused files.
+- **Validate All Files** now shares file searches and key analysis, reuses
+  the Kotlin analyzer and reduces Java type and JAR lookups. The Output
+  panel shows fewer repetitive status messages.
+- Repeat scans reuse cached Java and Kotlin source text and analysis results
+  where possible. Unsaved edits take precedence over files on disk.
+- Simple single-line edits in `.properties` and YAML files can update previews
+  without reparsing the entire file. Wording changes skip rechecking unchanged
+  sources when both messages are nonempty and the placeholder indices match.
+- Changes to keys or placeholders trigger checks for affected sources.
+  Unused-key warnings can now update just the affected message files.
+- Go to Definition now uses the workspace index. Message file searches
+  reuse unchanged definitions and combine compatible patterns in
+  `propertyFileGlobs` order, including when choosing where to add a key.
+- Migrated the build script, Jest configuration and benchmark runner to ES
+  modules. The extension still ships as CommonJS for VS Code 1.85 and later.
+- Declared `minimatch` as a direct development dependency. Benchmarks now
+  load the bundled extension and verify that adding an unreferenced key
+  reopens no Java files.
+
+### Fixed (1.2.1)
+
+- Fixed false placeholder count warnings when Java or Kotlin code retrieves
+  a message through Spring or a custom method and supplies the arguments
+  later with `MessageFormat.format` ([#1](https://github.com/y-ok/java-message-key-navigator/issues/1)).
+- Fixed stale warnings after saving a changed key, discarding edits or
+  repairing YAML syntax errors. Discarding source edits also invalidates
+  stale **Delete** actions for keys that are still in use.
+- Fixed false unused-key warnings and unsafe deletion suggestions for keys
+  referenced through Java constants or Kotlin `val` declarations.
+- **Validate All Files** now picks up added, renamed and deleted message
+  files even if VS Code missed a file change notification.
+- Completion now replaces the entire key, even with the cursor in the
+  middle, so dotted prefixes are no longer duplicated. It escapes quotes,
+  backslashes and Kotlin dollar signs where required.
+- Fixed false undefined-key warnings for Kotlin raw strings that contain
+  interpolated variables.
+- Fixed missing duplicate-key warnings for YAML parent keys and keys with
+  non-string values.
+- Fixed duplicate key insertion and incorrect deletion ranges in
+  `.properties` files with CR-only line endings. New keys now use the
+  file's original line endings.
+- Fixed key ranges and whitespace handling in `.properties` files.
+  Hover previews and completions preserve full-width, trailing and escaped
+  spaces as Java's `Properties.load` does.
+
+---
+
 ## [1.2.0] - 2026-12-20
 
 ### Added (1.2.0)
