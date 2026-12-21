@@ -3064,6 +3064,58 @@ describe("activate cache/index behavior (additional cases)", () => {
           });
         });
 
+        it.each([
+          ["order:\n  sent: Sent\norder:\n  new: New", "order", 0, 2, 0, 5],
+          [
+            "order:\n  status: Ready\n  status: true",
+            "order.status",
+            1,
+            2,
+            2,
+            8,
+          ],
+          ["sent: false\nsent: Sent", "sent", 0, 1, 0, 4],
+          ["order:\n  id: 1\n  id: [2]", "order.id", 1, 2, 2, 4],
+          ['order:\n  sent: Yes\n"order": false', "order", 0, 2, 0, 7],
+          ["order: {sent: Sent, sent: false}", "order.sent", 0, 0, 20, 24],
+        ] as const)(
+          "YAML の親キーや非文字列の重複を正しい位置に一度だけ警告する（%s）",
+          async (text, key, first, line, start, end) => {
+            fs.writeFileSync(yaml, text);
+            await activate(context);
+            expect(warnings.get(yaml)).toMatchObject([
+              {
+                code: "duplicatePropertyKey",
+                message: expect.stringContaining(
+                  "'" + key + "'. First defined on line " + (first + 1) + ".",
+                ),
+                range: {
+                  start: { line, character: start },
+                  end: { line, character: end },
+                },
+              },
+            ]);
+          },
+        );
+
+        it("同じ親の重複と展開後の重複を区別し、修正後は別の親の同名キーを許可する", async () => {
+          fs.writeFileSync(
+            yaml,
+            "order:\n  sent: First\norder:\n  sent: Next\n  sent: Last",
+          );
+          await activate(context);
+          expect(warnings.get(yaml)?.map((d) => d.range.start.line)).toEqual([
+            2, 3, 4,
+          ]);
+          expect(actualUtils.getPropertyValue("order.sent")).toBe("Last");
+          fs.writeFileSync(yaml, "order:\n  sent: First\nmail:\n  sent: Next");
+          await onSaveDocCb!({
+            uri: { fsPath: yaml, scheme: "file" },
+            languageId: "yaml",
+          });
+          expect(warnings.has(yaml)).toBe(false);
+        });
+
         describe("補完したキーの参照", () => {
           const api = jest.requireMock("vscode");
           const { MessageKeyCompletionProvider } = jest.requireActual(

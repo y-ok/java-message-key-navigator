@@ -62,6 +62,14 @@ export type PropertyEntry = {
 };
 
 /**
+ * A repeated key may belong to a YAML group without a message value.
+ */
+export type DuplicateKey = Pick<
+  PropertyEntry,
+  "key" | "line" | "lastLine" | "start" | "keyLength" | "firstLine"
+>;
+
+/**
  * Decodes one layer of Java properties escapes in a key or value.
  *
  * @param raw Text before escape processing.
@@ -139,7 +147,7 @@ function parseProperties(lines: string[]) {
  * @param lines File contents before joining continuations.
  * @param entry Property whose key should be highlighted.
  */
-function propertyKeyRange(lines: string[], entry: PropertyEntry): vscode.Range {
+function propertyKeyRange(lines: string[], entry: DuplicateKey): vscode.Range {
   let line = entry.line;
   let end = entry.start + entry.keyLength;
   while (line < entry.lastLine && end >= lines[line].length) {

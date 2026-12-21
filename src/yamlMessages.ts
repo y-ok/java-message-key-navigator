@@ -1,5 +1,5 @@
 import type { YAMLMap } from "yaml";
-import type { PropertyEntry } from "./utils";
+import type { DuplicateKey, PropertyEntry } from "./utils";
 
 type Group = {
   indent: number;
@@ -10,7 +10,7 @@ type Group = {
 
 type YamlIndex = {
   entries: Map<string, PropertyEntry>;
-  duplicates: PropertyEntry[];
+  duplicates: DuplicateKey[];
   problem?: { line: number; start: number; message: string };
   groups: Map<string, Group>;
   occupied: Set<string>;
@@ -187,6 +187,7 @@ function parseYaml(text: string): YamlIndex {
         index.step = indent - parentIndent;
       }
     }
+    const firstLines = new Map<string, number>();
     for (const { key, value } of map.items) {
       if (!isScalar(key) || !key.source || key.anchor) {
         continue;
@@ -196,6 +197,21 @@ function parseYaml(text: string): YamlIndex {
       const path = prefix + name;
       const [from, to] = key.range;
       const { line, col } = counter.linePos(from);
+      // YAML requires unique names within a mapping, including groups,
+      // nulls and non-string values that are not indexed as messages.
+      const first = firstLines.get(name);
+      if (first === undefined) {
+        firstLines.set(name, line - 1);
+      } else {
+        index.duplicates.push({
+          key: path,
+          line: line - 1,
+          lastLine: line - 1,
+          start: col - 1,
+          keyLength: to - from,
+          firstLine: first,
+        });
+      }
       group.children.push({ name, line: line - 1 });
       index.occupied.add(path);
       if (!value || value.anchor) {
@@ -236,7 +252,7 @@ function parseYaml(text: string): YamlIndex {
         value: value.value,
         line: line - 1,
         start: col - 1,
-        firstLine: previous?.firstLine ?? line - 1,
+        firstLine: previous?.firstLine ?? first ?? line - 1,
         keyLength: to - from,
         lastLine,
         hasSeparator: true,
@@ -244,12 +260,14 @@ function parseYaml(text: string): YamlIndex {
         readOnly:
           !!map.flow ||
           !!previous ||
+          first !== undefined ||
           col - 1 !== indent ||
           (!!value.comment && commentStart === undefined) ||
           !!value.commentBefore ||
           text.slice(from, to).includes("\n"),
       };
-      if (previous) {
+      // A dotted name can also collide with a nested message.
+      if (previous && first === undefined) {
         index.duplicates.push(entry);
       }
       index.entries.set(path, entry);
