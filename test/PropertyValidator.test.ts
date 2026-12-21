@@ -545,6 +545,81 @@ QgAZ
       ]);
     });
 
+    it("参照型の追加時は該当する JAR だけを読み、削除・再追加時は解析済みの結果を使う", async () => {
+      const first = path.join(dir, "audit.jar");
+      const second = path.join(dir, "labels.jar");
+      fs.writeFileSync(
+        first,
+        zipSync({
+          "demo/Audit.class": auditClass,
+          "META-INF/MANIFEST.MF": Buffer.from("Manifest-Version: 1.0\n"),
+        }),
+      );
+      fs.writeFileSync(
+        second,
+        zipSync({
+          "demo/Labels.java": Buffer.from(
+            "package demo; class Labels {void label(String key){messageSource.getMessage(key,null,null);} }",
+          ),
+          "demo/TraceAspect.java": Buffer.from(
+            "package demo; class TraceAspect {void run(Trace t){messageSource.getMessage(t.code(),null,null);} }",
+          ),
+        }),
+      );
+      const libraries = new LibraryIndex();
+      const files = [first, second];
+      const types = new Set(["demo.Audit"]);
+      const audit = ["MessageSource.getMessage", "demo.Audit#label/3:2"];
+      const label = ["MessageSource.getMessage", "demo.Labels#label/1:0"];
+      const aspect = ["MessageSource.getMessage", "demo.Trace#code"];
+      const initial = await libraries.read(files, types);
+      expect(initial).toContainEqual(audit);
+      expect(initial).toContainEqual(aspect);
+      expect(initial).not.toContainEqual(label);
+
+      const read = jest.spyOn(fs.promises, "readFile");
+      try {
+        types.add("demo.Missing");
+        expect(await libraries.read(files, types)).toEqual(initial);
+        expect(read).not.toHaveBeenCalled();
+
+        types.add("demo.Labels");
+        const both = await libraries.read(files, types);
+        expect(both).toEqual(expect.arrayContaining([audit, label, aspect]));
+        expect(read.mock.calls.map(([file]) => file)).toEqual([second]);
+
+        read.mockClear();
+        types.delete("demo.Audit");
+        expect(await libraries.read(files, types)).toEqual([label, aspect]);
+        types.add("demo.Audit");
+        expect(await libraries.read(files, types)).toEqual(both);
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        read.mockRestore();
+      }
+    });
+
+    it("参照型の増減に応じて展開サイズの上限を再評価し、上限外になった解析結果を除く", async () => {
+      const jar = path.join(dir, "limited.jar");
+      fs.writeFileSync(
+        jar,
+        zipSync({
+          "demo/Large.java": new Uint8Array(4 * 1024 * 1024 + 1),
+          "demo/Audit.class": auditClass,
+        }),
+      );
+      const libraries = new LibraryIndex();
+      const types = new Set(["demo.Large", "demo.Audit"]);
+      expect(await libraries.read([jar], types)).toEqual([]);
+      types.delete("demo.Large");
+      expect(await libraries.read([jar], types)).toContainEqual([
+        "MessageSource.getMessage",
+        "demo.Audit#label/3:2",
+      ]);
+      types.add("demo.Large");
+      expect(await libraries.read([jar], types)).toEqual([]);
+    });
+
     it("ソース JAR を優先し、更新されたソースの解析結果でキャッシュを置き換える", async () => {
       const jar = path.join(dir, "audit.jar");
       const source = path.join(dir, "audit-sources.jar");

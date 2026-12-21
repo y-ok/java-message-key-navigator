@@ -136,14 +136,92 @@ export async function libraryPaths(uri: vscode.Uri) {
   return [...new Set(paths)];
 }
 
+type LibraryMember = {
+  type: string;
+  size: number;
+  edges?: Edge[];
+};
+
+type LibraryDirectory = Map<string, LibraryMember>;
+
 /**
- * Caches only flow summaries. Archive contents, bytecode and syntax trees
- * are released after matching imported classes and their annotation handlers.
+ * Selects members in archive order, including implicit annotation handlers.
+ * Replay the expansion limit even for cached members, since removing a type
+ * can bring a later member within budget.
+ *
+ * @param file Local archive to read if any required summaries are missing.
+ * @param types Qualified types referenced by the current sources.
+ * @param directory Known Java members of an unchanged archive.
+ */
+async function selectMembers(
+  file: string,
+  types: Set<string>,
+  directory?: LibraryDirectory,
+) {
+  const members = directory ?? new Map<string, LibraryMember>();
+  const selected = new Map<string, LibraryMember>();
+  const missing = new Set<string>();
+  let remaining = 4 * 1024 * 1024;
+
+  const select = (member: LibraryMember) => {
+    if (
+      !types.has(member.type) &&
+      !/(Aspect|Interceptor|Advice)$/.test(member.type)
+    ) {
+      return false;
+    }
+    remaining -= member.size;
+    if (remaining < 0) {
+      return false;
+    }
+    selected.set(member.type, member);
+    return !member.edges;
+  };
+
+  for (const [filename, member] of members) {
+    if (select(member)) {
+      missing.add(filename);
+    }
+  }
+  if (!directory || missing.size) {
+    const contents = unzipSync(await readFile(file), {
+      filter({ name, originalSize }) {
+        if (directory) {
+          return missing.has(name);
+        }
+        if (!/\.(java|class)$/.test(name)) {
+          return false;
+        }
+        const member = {
+          type: name.slice(0, name.lastIndexOf(".")).replaceAll("/", "."),
+          size: originalSize,
+        };
+        members.set(name, member);
+        return select(member);
+      },
+    });
+    for (const [filename, bytes] of Object.entries(contents)) {
+      members.get(filename)!.edges = filename.endsWith(".java")
+        ? javaFacts(Buffer.from(bytes).toString("utf8")).edges
+        : classEdges(bytes);
+    }
+  }
+  return { members, selected };
+}
+
+/**
+ * Keeps a directory of Java members and their computed flow summaries.
+ * Archive contents, bytecode and syntax trees are released after each read.
  */
 export class LibraryIndex {
   private cache = new Map<
     string,
-    { stamp: string; edges: Map<string, Edge[]> }
+    {
+      stamp: string;
+      signature: string;
+      members: LibraryDirectory;
+      selected: Map<string, LibraryMember>;
+    }
   >();
 
   /**
@@ -158,48 +236,24 @@ export class LibraryIndex {
     const sources = files.map((file) =>
       file.replace(/(?:-sources)?\.jar$/, "-sources.jar"),
     );
-    const selected = [...types].sort().join(",");
+    const signature = [...types].sort().join(",");
     for (const file of new Set([...sources, ...files])) {
       try {
         const info = await stat(file);
         if (info.size > 16 * 1024 * 1024) {
           continue;
         }
-        const stamp = info.mtimeMs + ":" + info.size + ":" + selected;
+        const stamp = info.mtimeMs + ":" + info.ctimeMs + ":" + info.size;
         let item = this.cache.get(file);
-        if (item?.stamp !== stamp) {
-          const entries = new Map<string, Edge[]>();
-          let remaining = 4 * 1024 * 1024;
-          const contents = unzipSync(await readFile(file), {
-            filter(entry) {
-              const name = entry.name
-                .replace(/\.(java|class)$/, "")
-                .replaceAll("/", ".");
-              if (
-                !types.has(name) &&
-                !/(Aspect|Interceptor|Advice)\.(java|class)$/.test(entry.name)
-              ) {
-                return false;
-              }
-              remaining -= entry.originalSize;
-              return remaining >= 0;
-            },
-          });
-          for (const [filename, bytes] of Object.entries(contents)) {
-            const name = filename
-              .replace(/\.(java|class)$/, "")
-              .replaceAll("/", ".");
-            const results = filename.endsWith(".java")
-              ? javaFacts(Buffer.from(bytes).toString("utf8")).edges
-              : classEdges(bytes);
-            entries.set(name, results);
-          }
-          item = { stamp, edges: entries };
+        if (item?.stamp !== stamp || item.signature !== signature) {
+          const directory = item?.stamp === stamp ? item.members : undefined;
+          const result = await selectMembers(file, types, directory);
+          item = { stamp, signature, ...result };
           this.cache.set(file, item);
         }
-        for (const [name, links] of item.edges) {
+        for (const [name, member] of item.selected) {
           if (!edges.has(name)) {
-            edges.set(name, links);
+            edges.set(name, member.edges!);
           }
         }
       } catch {

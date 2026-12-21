@@ -520,6 +520,101 @@ describe("validatePlaceholders", () => {
     assert.strictEqual(seen[0].length, 0);
   });
 
+  it("同じ引数の型は検証ごとに一度だけ調べ、次の検証で型の変更を反映する", async () => {
+    text =
+      'class A { void f(Failure ex) { log("MSG1", a, b, ex); log("MSG2", c, d, ex); } }';
+    getMessageValueForKey.mockResolvedValue("A {0}, B {1}");
+    await validatePlaceholders(doc, collection);
+    expect(seen).toEqual([[]]);
+    expect(executeCommand).toHaveBeenCalledTimes(1);
+    expect(openTextDocument).toHaveBeenCalledTimes(1);
+
+    openTextDocument.mockResolvedValue({
+      lineCount: 1,
+      lineAt: () => ({ text: "class Failure {}" }),
+    });
+    await validatePlaceholders(doc, collection);
+    expect(executeCommand).toHaveBeenCalledTimes(2);
+    expect(openTextDocument).toHaveBeenCalledTimes(2);
+    expect(seen[1].map((d) => d.range.start.character)).toEqual([
+      text.indexOf("MSG1"),
+      text.indexOf("MSG2"),
+    ]);
+  });
+
+  it("同名のフィールド、ローカル変数、別メソッドの引数を混同しない", async () => {
+    text = [
+      "class A { Failure cause;",
+      'void f() { log("MSG1", a, b, cause);',
+      'String cause = "ok"; log("MSG2", a, b, cause); }',
+      'void g(Failure cause) { log("MSG", a, b, cause); } }',
+    ].join("\n");
+    getMessageValueForKey.mockResolvedValue("A {0}, B {1}");
+    const failure = makeLocationLink("/fake/Failure.java");
+    executeCommand
+      .mockResolvedValueOnce([failure])
+      .mockResolvedValueOnce([makeLocation("/fake/Status.java")])
+      .mockResolvedValueOnce([failure]);
+    openTextDocument.mockImplementation(async (uri) => ({
+      uri,
+      lineCount: 1,
+      lineAt: () => ({
+        text:
+          uri.fsPath === "/fake/Status.java"
+            ? "class Status {}"
+            : "class Failure extends Exception {}",
+      }),
+    }));
+    await validatePlaceholders(doc, collection);
+    expect(executeCommand).toHaveBeenCalledTimes(3);
+    expect(openTextDocument).toHaveBeenCalledTimes(2);
+    expect(seen[0].map((d) => d.range.start.character)).toEqual([
+      text.indexOf("MSG2"),
+    ]);
+  });
+
+  it("別々の引数が同じ型を指すときは基底型の検索と定義の読み込みを共有する", async () => {
+    text =
+      'class A { void f(Failure left, Failure right) { log("MSG", a, b, left); log("MSG", a, b, right); } }';
+    getMessageValueForKey.mockResolvedValue("A {0}, B {1}");
+    executeCommand
+      .mockResolvedValueOnce([makeLocationLink("/fake/Failure.java")])
+      .mockResolvedValueOnce([makeLocation("/fake/Base.java")])
+      .mockResolvedValueOnce([makeLocation("/fake/Failure.java")]);
+    openTextDocument.mockImplementation(async (uri) => ({
+      uri,
+      lineCount: 1,
+      lineAt: () => ({
+        text:
+          uri.fsPath === "/fake/Failure.java"
+            ? "class Failure extends Base {}"
+            : "class Base extends Exception {}",
+      }),
+    }));
+    await validatePlaceholders(doc, collection);
+    expect(seen).toEqual([[]]);
+    expect(executeCommand).toHaveBeenCalledTimes(3);
+    expect(openTextDocument.mock.calls.map(([uri]) => uri.fsPath)).toEqual([
+      "/fake/Failure.java",
+      "/fake/Base.java",
+    ]);
+  });
+
+  it("同じ変数でも型検索や定義の読み込みが失敗したら次の呼び出しで再試行する", async () => {
+    text =
+      'class A { void f(Exception ex) { log("MSG1", a, b, ex); log("MSG2", a, b, ex); log("MSG", a, b, ex); } }';
+    getMessageValueForKey.mockResolvedValue("A {0}, B {1}");
+    executeCommand.mockRejectedValueOnce(new Error("Provider starting"));
+    openTextDocument.mockRejectedValueOnce(new Error("Loading source"));
+    await validatePlaceholders(doc, collection);
+    expect(seen[0].map((d) => d.range.start.character)).toEqual([
+      text.indexOf("MSG1"),
+      text.indexOf("MSG2"),
+    ]);
+    expect(executeCommand).toHaveBeenCalledTimes(2);
+    expect(openTextDocument).toHaveBeenCalledTimes(2);
+  });
+
   it("型定義が同じ位置を参照し続けても再帰を終了して余分な引数を診断すること", async () => {
     text = `log("MSG", customerId, orderId, status)`;
     getMessageValueForKey.mockResolvedValue("A {0}, B {1}");
