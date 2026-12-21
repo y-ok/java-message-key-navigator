@@ -1,5 +1,5 @@
 import * as vscode from "vscode";
-import { messageKeys } from "./inference";
+import { messageKeys, type ValidationTargets } from "./inference";
 import { outputChannel } from "./outputChannel";
 import { prepareKotlin } from "./source";
 import {
@@ -24,13 +24,16 @@ export function undefinedKeyMessage(key: string) {
  * @param document Source document to validate.
  * @param diagnostics Diagnostic collection receiving undefined key warnings.
  * @param customGlobs File patterns to use instead of the workspace settings.
- * @param options Set `reloadPropertyDefinitions` to false to reuse the cache.
+ * @param options Reuse loaded definitions and inferred targets during validation.
  */
 export async function validateProperties(
   document: vscode.TextDocument,
   diagnostics: vscode.DiagnosticCollection,
   customGlobs: string[] = [],
-  options: { reloadPropertyDefinitions?: boolean } = {},
+  options: {
+    reloadPropertyDefinitions?: boolean;
+    inference?: ValidationTargets;
+  } = {},
 ): Promise<void> {
   outputChannel.appendLine(
     `🔔 validateProperties start: ${JSON.stringify(customGlobs)}`,
@@ -48,8 +51,8 @@ export async function validateProperties(
   if (path?.endsWith(".kt")) {
     await prepareKotlin();
   }
-  const text = document.getText();
-  const patterns = getCustomPatterns(text, path);
+  const text = options.inference?.text ?? document.getText();
+  const patterns = options.inference?.targets ?? getCustomPatterns(text, path);
   const errors: vscode.Diagnostic[] = [];
   outputChannel.appendLine("🔍 Starting properties validation...");
 

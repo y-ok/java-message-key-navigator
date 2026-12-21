@@ -5,6 +5,7 @@ import { PropertiesHoverProvider } from "./HoverProvider";
 import { PropertiesQuickFixProvider } from "./PropertiesQuickFixProvider";
 import { validateProperties } from "./PropertyValidator";
 import { validatePlaceholders } from "./diagnostic";
+import { inferValidationTargets } from "./inference";
 import { LibraryIndex, libraryPaths } from "./javaLibraries";
 import {
   addPropertyKeyCommand,
@@ -15,11 +16,15 @@ import {
 } from "./messageFiles";
 import { initializeOutputChannel, outputChannel } from "./outputChannel";
 import { projectFlow } from "./projectFlow";
+import { propertyKeyIndex } from "./propertyKeyIndex";
 import {
+  isApplicationJava,
   isGeneratedSource,
   isMessagePath,
   isSource,
+  javaScanExcludes,
   prepareKotlin,
+  relativeSourcePath,
   sourceExcludes,
   sourcePath,
 } from "./source";
@@ -27,6 +32,7 @@ import { affectsUnusedKeys, manageIgnoredKeys } from "./unusedKeySettings";
 import { UnusedMessageKeys } from "./unusedMessageKeys";
 import {
   addPropertyKey,
+  getAllPropertyKeys,
   isExcludedFile,
   isMessageFile,
   loadPropertyDefinitions,
@@ -318,10 +324,16 @@ export async function activate(
     if (force || unused.tracksSource(document.uri)) {
       unused.updateSource(cacheKey, text);
     }
+    const inference = inferValidationTargets(
+      text,
+      propertyKeyIndex(getAllPropertyKeys),
+      cacheKey,
+    );
     await validateProperties(document, propDiagnostics, propertyFileGlobs, {
       reloadPropertyDefinitions: false,
+      inference,
     });
-    await validatePlaceholders(document, phDiagnostics);
+    await validatePlaceholders(document, phDiagnostics, inference);
     sourceValidationCache.set(cacheKey, fingerprint);
     return true;
   };
@@ -402,10 +414,16 @@ export async function activate(
       sourceValidationCache.clear();
       return { checked: 0, skipped: 0, total: 0 };
     }
-    // Search for Kotlin only once, including test references for the unused
-    // check. Workspaces without Kotlin never initialize the WASM parser.
+    // The reference search includes tests and nonstandard source directories.
+    // Keep the narrower search when no unused-key scan is needed.
+    const includeReferences = unused.needsScan;
     const [files, kotlin] = await Promise.all([
-      vscode.workspace.findFiles(JAVA_INCLUDE_PATTERN, JAVA_EXCLUDE_PATTERN),
+      includeReferences
+        ? vscode.workspace.findFiles("**/*.java", javaScanExcludes)
+        : vscode.workspace.findFiles(
+            JAVA_INCLUDE_PATTERN,
+            JAVA_EXCLUDE_PATTERN,
+          ),
       vscode.workspace.workspaceFolders
         ? vscode.workspace.findFiles(KOTLIN_PATTERN, sourceExcludes)
         : [],
@@ -423,6 +441,13 @@ export async function activate(
     let skipped = 0;
 
     for (const file of [...files, ...unused.kotlinFiles.values()]) {
+      if (
+        includeReferences &&
+        file.fsPath.endsWith(".java") &&
+        !isApplicationJava(relativeSourcePath(file))
+      ) {
+        continue;
+      }
       if (isExcludedFile(file.fsPath)) {
         continue;
       }
@@ -461,7 +486,7 @@ export async function activate(
     if (projectFlow.pending) {
       await refreshFlows(undefined, opened);
     }
-    await unused.finish();
+    await unused.finish(includeReferences ? files : undefined);
     outputChannel.appendLine(
       `✅ Validation completed: ${checked} updated, ${skipped} unchanged (${found.size} source files).`,
     );

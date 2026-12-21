@@ -4,7 +4,13 @@ import * as vscode from "vscode";
 import { messageKeys } from "./inference";
 import { outputChannel } from "./outputChannel";
 import { projectFlow } from "./projectFlow";
-import { isGeneratedSource, prepareKotlin, sourceExcludes } from "./source";
+import {
+  isApplicationJava,
+  isGeneratedSource,
+  prepareKotlin,
+  relativeSourcePath,
+  sourceExcludes,
+} from "./source";
 import { ignoreUnusedKey, unusedKeySettings } from "./unusedKeySettings";
 import { isExcludedFile, messageKeyRanges, type PropertyRanges } from "./utils";
 
@@ -193,6 +199,14 @@ export class UnusedMessageKeys
   }
 
   /**
+   * Indicates whether a workspace search must include references outside
+   * the application source directories.
+   */
+  get needsScan() {
+    return this.settings.enabled && !this.ready && this.definitions.size > 0;
+  }
+
+  /**
    * Checks whether edits belong to an indexed workspace source.
    *
    * @param uri Editor URI, excluding historical revisions.
@@ -282,19 +296,26 @@ export class UnusedMessageKeys
   /**
    * Completes a full scan with test sources and nonstandard layouts.
    * Files already parsed by normal validation are never reopened here.
+   *
+   * @param javaFiles Java files discovered by the current workspace scan.
    */
-  async finish() {
-    if (!this.settings.enabled || this.ready || !this.definitions.size) {
+  async finish(javaFiles?: readonly vscode.Uri[]) {
+    if (!this.needsScan) {
       return;
     }
     const version = this.scanVersion;
-    const files = await vscode.workspace.findFiles("**/*.java", sourceExcludes);
+    const files =
+      javaFiles ??
+      (await vscode.workspace.findFiles("**/*.java", sourceExcludes));
     if (version !== this.scanVersion) {
       return;
     }
     const open = new Map(openFiles().map((doc) => [doc.uri.fsPath, doc]));
     for (const uri of [...files, ...this.kotlinFiles.values()]) {
-      if (!this.sources.has(uri.fsPath)) {
+      if (
+        !this.sources.has(uri.fsPath) &&
+        !isGeneratedSource(relativeSourcePath(uri))
+      ) {
         await this.readSource(uri, open.get(uri.fsPath));
         if (version !== this.scanVersion) {
           return;
@@ -312,13 +333,10 @@ export class UnusedMessageKeys
    * @param uri Created or changed source file.
    */
   async refreshSource(uri: vscode.Uri) {
-    const relative = vscode.workspace
-      .asRelativePath(uri, false)
-      .replace(/\\/g, "/");
+    const relative = relativeSourcePath(uri);
     if (
       !this.ready ||
-      (/(^|\/)src\/main\/java\//.test(relative) &&
-        !isExcludedFile(uri.fsPath)) ||
+      (isApplicationJava(relative) && !isExcludedFile(uri.fsPath)) ||
       isGeneratedSource(relative)
     ) {
       return;

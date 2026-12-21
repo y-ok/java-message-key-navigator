@@ -46,26 +46,55 @@ export function isMessagePath(filePath: string) {
  * @param filePath Source path on disk.
  */
 export function sourcePath(filePath: string) {
-  const relative = vscode.workspace.workspaceFolders?.length
-    ? vscode.workspace.asRelativePath(vscode.Uri.file(filePath), false)
-    : filePath;
-  return relative.replace(/\\/g, "/");
+  return vscode.workspace.workspaceFolders?.length
+    ? relativeSourcePath(vscode.Uri.file(filePath))
+    : filePath.replace(/\\/g, "/");
 }
 
-const excludedDirectories = [
+/**
+ * Normalizes a source search result relative to its own workspace folder.
+ *
+ * @param uri Source file found by a workspace search or watcher.
+ */
+export function relativeSourcePath(uri: vscode.Uri) {
+  return vscode.workspace.asRelativePath(uri, false).replace(/\\/g, "/");
+}
+
+const buildDirectories = [
   ".git",
-  ".gradle",
   "node_modules",
   "build",
   "target",
   "out",
   "dist",
+];
+const excludedDirectories = [
+  ...buildDirectories,
+  ".gradle",
   "generated",
   "generated-sources",
   "generated-test-sources",
 ];
 
+// A package named "generated" under src/main/java is still eligible for
+// diagnostics. Apply the broader generated directory exclusions only to
+// files that are read exclusively for unused-key detection.
+export const javaScanExcludes =
+  "**/{" + buildDirectories.join(",") + ",src/generated}/**";
 export const sourceExcludes = "**/{" + excludedDirectories.join(",") + "}/**";
+
+/**
+ * Matches application sources from the wider Java reference search.
+ * Test directories may also appear inside a module or Java package.
+ *
+ * @param relative Workspace-relative path with forward slashes.
+ */
+export function isApplicationJava(relative: string) {
+  return (
+    /(?:^|\/)src\/main\/java\//.test(relative) &&
+    !/(?:^|\/)tests?\//.test(relative)
+  );
+}
 
 /**
  * Applies the same exclusions to individual file events as the workspace scan.

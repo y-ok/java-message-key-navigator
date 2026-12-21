@@ -1,6 +1,6 @@
 import type { SyntaxNode } from "@lezer/common";
 import * as vscode from "vscode";
-import { inferMethodPatterns } from "./inference";
+import { inferMethodPatterns, type ValidationTargets } from "./inference";
 import { elements, parseJava, type JavaCall, type KeyLiteral } from "./javaAst";
 import { projectFlow, type PlaceholderUse } from "./projectFlow";
 import { propertyKeyIndex } from "./propertyKeyIndex";
@@ -47,10 +47,12 @@ function placeholderIndices(value: string) {
  *
  * @param document Source document to validate.
  * @param collection Diagnostic collection receiving placeholder diagnostics.
+ * @param inference Targets already inferred for this document and key index.
  */
 export async function validatePlaceholders(
   document: vscode.TextDocument,
   collection: vscode.DiagnosticCollection,
+  inference?: ValidationTargets,
 ) {
   if (!isSource(document)) {
     return;
@@ -60,9 +62,10 @@ export async function validatePlaceholders(
   if (path?.endsWith(".kt")) {
     await prepareKotlin();
   }
-  const text = document.getText();
-  const keys = propertyKeyIndex(getAllPropertyKeys);
-  const methods = new Set(inferMethodPatterns(text, keys, path));
+  const text = inference?.text ?? document.getText();
+  const keys = inference?.keys ?? propertyKeyIndex(getAllPropertyKeys);
+  const methods =
+    inference?.targets ?? new Set(inferMethodPatterns(text, keys, path));
   const ast = projectFlow.syntax(text, path);
 
   const flow = projectFlow.forSource(text, path);
