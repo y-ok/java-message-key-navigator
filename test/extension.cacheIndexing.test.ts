@@ -743,6 +743,58 @@ describe("activate cache/index behavior (additional cases)", () => {
             ]);
           });
 
+          function messageSearch(pattern: string, paths: string[]) {
+            const find = findFiles.getMockImplementation()!;
+            getConfiguration.mockReturnValue({
+              get: (key: string, fallback: unknown) =>
+                key === "propertyFileGlobs" ? [pattern] : fallback,
+            });
+            findFiles.mockImplementation(async (glob: string) => {
+              if (glob === pattern) {
+                return paths.filter((name) => fs.existsSync(name)).map(uri);
+              }
+              if (glob === "**/*.{java,kt}") {
+                return [
+                  ...code.keys(),
+                  path.join(directory, "generated/Extra.kt"),
+                ].map(uri);
+              }
+              return find(glob);
+            });
+          }
+
+          it.each(["properties", "yml", "yaml"])(
+            "監視通知のない %s の追加・改名・削除を一括検証で反映して未変更ソースを再利用する",
+            async (ext) => {
+              const { keys } = await start();
+              const pattern = "**/*." + ext;
+              const first = path.join(directory, "first." + ext);
+              const second = path.join(directory, "second." + ext);
+              messageSearch(pattern, [first, second]);
+              await scan();
+              expect(keys.get(uri(main))?.[0].message).toContain("MSG001");
+              fs.writeFileSync(first, "MSG001: First\n");
+              findFiles.mockClear();
+              await scan();
+              expect(findFiles).toHaveBeenCalledTimes(2);
+              expect(keys.get(uri(main))).toEqual([]);
+              expect(keys.get(uri(page))).toEqual([]);
+              expect(actualUtils.getPropertyValue("MSG001")).toBe("First");
+              fs.renameSync(first, second);
+              fs.writeFileSync(second, "MSG001: Second\n");
+              await scan();
+              expect(
+                (await actualUtils.findPropertyLocation("MSG001", true))
+                  ?.filePath,
+              ).toBe(second);
+              expect(actualUtils.getPropertyValue("MSG001")).toBe("Second");
+              fs.unlinkSync(second);
+              await scan();
+              expect(keys.get(uri(main))?.[0].message).toContain("MSG001");
+              expect(opened()).toEqual([]);
+            },
+          );
+
           it("未保存のまま閉じた場合はディスクの参照を復元し、通常の保存後は再検証を繰り返さない", async () => {
             code.delete(page);
             const { keys } = await start();
@@ -889,6 +941,19 @@ describe("activate cache/index behavior (additional cases)", () => {
             ]);
           });
 
+          it("明示したパスのファイルが未作成なら、作成通知がなくても一括検証で回収する", async () => {
+            const { keys } = await start();
+            const labels = path.join(directory, "new.properties");
+            messageSearch("new.properties", [labels]);
+            await scan();
+            expect(keys.get(uri(page))?.[0].message).toContain("MSG001");
+            fs.writeFileSync(labels, "MSG001=New\n");
+            await scan();
+            expect(keys.get(uri(page))).toEqual([]);
+            expect(actualUtils.getPropertyValue("MSG001")).toBe("New");
+            expect(opened()).toEqual([]);
+          });
+
           it.each([
             'const val id = "MSG002"\nfun show() { val id = "MSG001"; messageSource.getMessage(id, null, locale) }',
             'fun show() { var id = "MSG001"; messageSource.getMessage(id, null, locale); id = "MSG002"; println(id) }',
@@ -904,6 +969,39 @@ describe("activate cache/index behavior (additional cases)", () => {
               ]);
             },
           );
+
+          it("手動の再検索は一致するファイルが同じなら未保存の文言を維持し、優先度の高い追加ファイルだけを読む", async () => {
+            const { keys } = await start();
+            const pattern = "**/*.properties";
+            const first = path.join(directory, "first.properties");
+            messageSearch(pattern, [file, first]);
+            await scan();
+            const props = {
+              ...propertiesDoc("MSG001=Unsaved\n"),
+              isDirty: true,
+            };
+            mockWorkspace.textDocuments = [props];
+            onChangeDocCb!({
+              document: props,
+              contentChanges: [{ text: props.getText() }],
+            });
+            jest.mocked(utils.loadPropertyDefinitions).mockClear();
+            await scan();
+            expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+            expect(actualUtils.getPropertyValue("MSG001")).toBe("Unsaved");
+            fs.writeFileSync(first, "MSG001=New\n");
+            await scan();
+            expect(actualUtils.getPropertyValue("MSG001")).toBe("New");
+            expect(
+              (await actualUtils.findPropertyLocation("MSG001", true))
+                ?.filePath,
+            ).toBe(first);
+            fs.unlinkSync(first);
+            await scan();
+            expect(actualUtils.getPropertyValue("MSG001")).toBe("Unsaved");
+            expect(keys.get(uri(main))).toEqual([]);
+            expect(opened()).toEqual([]);
+          });
 
           it("未変更の Java を再解析せず、両言語の警告と未使用判定は再構築する", async () => {
             const { parser } =

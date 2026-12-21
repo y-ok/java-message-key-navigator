@@ -332,7 +332,9 @@ export function messageKeyRanges(document: vscode.TextDocument) {
  *
  * @param globs File patterns in order of priority.
  */
-async function resolvePropertyFiles(globs: string[]): Promise<vscode.Uri[]> {
+export async function resolvePropertyFiles(
+  globs: string[],
+): Promise<vscode.Uri[]> {
   const files = new Map<string, vscode.Uri>();
   for (const [pattern, uris] of await searchMessageFiles(globs)) {
     outputChannel.appendLine(`🔍 findFiles pattern: ${pattern}`);

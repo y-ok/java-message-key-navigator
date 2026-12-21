@@ -44,6 +44,7 @@ import {
   messageChange,
   messageFileLabel,
   messageSnapshot,
+  resolvePropertyFiles,
   updateMessageDocument,
   updatePropertyValue,
 } from "./utils";
@@ -295,25 +296,37 @@ export async function activate(
    * Reloads property definitions when a file or the configured patterns change
    * and returns the current patterns.
    *
-   * @param paths Files changed without altering the workspace selection.
+   * @param paths Files whose cached content may be stale.
+   * @param propertyFileGlobs Workspace patterns, shared during a full scan.
+   * @param rescan Check glob membership on an explicit workspace validation.
    */
-  const refreshProperties = async (paths?: Set<string>) => {
-    const propertyFileGlobs = getPropertyFileGlobs();
+  const refreshProperties = async (
+    paths?: Set<string>,
+    propertyFileGlobs = getPropertyFileGlobs(),
+    rescan = false,
+  ) => {
     const nextSignature = toGlobSignature(propertyFileGlobs);
-    if (
-      propertyCacheDirty ||
-      paths?.size ||
-      propertyGlobSignature !== nextSignature
-    ) {
+    const sameSelection = propertyGlobSignature === nextSignature;
+    const reload = propertyCacheDirty || !sameSelection;
+    let files = selectedFiles;
+    if (!reload && rescan) {
+      const matches = await resolvePropertyFiles(propertyFileGlobs);
+      const pathsInOrder = [...selectedFiles.keys()];
+      if (
+        matches.length !== pathsInOrder.length ||
+        matches.some((uri, i) => uri.fsPath !== pathsInOrder[i])
+      ) {
+        files = new Map(matches.map((uri) => [uri.fsPath, uri]));
+      }
+    }
+    const changed = paths && (paths.size || files !== selectedFiles);
+    if (reload || changed) {
       const refreshed =
-        paths?.size && propertyGlobSignature === nextSignature
+        changed && sameSelection
           ? await loadPropertyDefinitions(
               propertyFileGlobs,
               duplicateDiagnostics,
-              {
-                files: selectedFiles,
-                paths,
-              },
+              { files, paths },
             )
           : await loadPropertyDefinitions(
               propertyFileGlobs,
@@ -473,8 +486,12 @@ export async function activate(
   /**
    * Rebuilds diagnostics for eligible source files and returns the counts of
    * checked, skipped, and discovered files.
+   *
+   * @param rescan Recover missed message file events during manual validation.
    */
-  const validateWorkspaceFiles = async (): Promise<{
+  const validateWorkspaceFiles = async (
+    rescan = false,
+  ): Promise<{
     checked: number;
     skipped: number;
     total: number;
@@ -497,7 +514,13 @@ export async function activate(
         }
       }
     }
-    const propertyFileGlobs = await refreshProperties(changed);
+    const propertyFileGlobs = getPropertyFileGlobs();
+    const manual = rescan && !!vscode.workspace.workspaceFolders;
+    const wildcard =
+      manual && propertyFileGlobs.some((glob) => /[*?{[]/.test(glob));
+    const discover =
+      wildcard || (manual && selectedFiles.size < propertyFileGlobs.length);
+    await refreshProperties(changed, propertyFileGlobs, discover);
 
     if (!propertyFileGlobs.length) {
       sources.clear();
@@ -507,20 +530,34 @@ export async function activate(
     // The reference search includes tests and nonstandard source directories.
     // Keep the narrower search when no unused-key scan is needed.
     const includeReferences = unused.needsScan;
-    const [files, kotlin] = await Promise.all([
+    // When matching message globs again, combine the two source searches
+    // to avoid a third workspace traversal. Kotlin excludes more directories.
+    const combined = wildcard && includeReferences;
+    const [matches, kotlin] = await Promise.all([
       includeReferences
-        ? vscode.workspace.findFiles("**/*.java", javaScanExcludes)
+        ? vscode.workspace.findFiles(
+            combined ? "**/*.{java,kt}" : "**/*.java",
+            javaScanExcludes,
+          )
         : vscode.workspace.findFiles(
             JAVA_INCLUDE_PATTERN,
             JAVA_EXCLUDE_PATTERN,
           ),
-      vscode.workspace.workspaceFolders
+      vscode.workspace.workspaceFolders && !combined
         ? vscode.workspace.findFiles(KOTLIN_PATTERN, sourceExcludes)
         : [],
     ]);
+    const files = combined
+      ? matches.filter((uri) => uri.fsPath.endsWith(".java"))
+      : matches;
     unused.kotlinFiles.clear();
-    for (const uri of kotlin ?? []) {
-      if (uri.fsPath.endsWith(".kt")) {
+    for (const uri of combined ? matches : (kotlin ?? [])) {
+      if (
+        uri.fsPath.endsWith(".kt") &&
+        (!combined ||
+          !isGeneratedSource(uri.fsPath) ||
+          !isGeneratedSource(relativeSourcePath(uri)))
+      ) {
         unused.kotlinFiles.set(uri.fsPath, uri);
       }
     }
@@ -839,7 +876,7 @@ export async function activate(
       "java-message-key-navigator.validateAll",
       async () => {
         await queueValidation(async () => {
-          const { checked } = await validateWorkspaceFiles();
+          const { checked } = await validateWorkspaceFiles(true);
           const unit = unused.kotlinFiles.size
             ? checked === 1
               ? "source file"
