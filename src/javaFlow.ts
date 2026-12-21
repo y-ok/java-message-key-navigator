@@ -7,7 +7,7 @@ import {
   type JavaCall,
   type KeyLiteral,
 } from "./javaAst";
-import { bundleFormats, outputValues } from "./javaMessageApis";
+import { messageFormats, outputValues } from "./javaMessageApis";
 import type { SourceCall } from "./source";
 
 /**
@@ -32,7 +32,14 @@ export type Reference = {
   slot: string;
   key: KeyLiteral;
   call?: SourceCall;
+  /**
+   * Argument count known at a standard lookup without resolving a wrapper.
+   */
   localCount?: number | "unknown";
+  /**
+   * Arguments used by MessageFormat on the result of a potential wrapper.
+   */
+  formatCount?: ArgumentCount;
 };
 export type JavaFacts = {
   edges: Edge[];
@@ -334,19 +341,53 @@ export function javaFacts(source: string): JavaFacts {
       return type + "#" + method;
     }
   };
-  const formats =
-    source.includes("getString") && source.includes("MessageFormat")
-      ? bundleFormats(ast.calls, text, qualify, resolveAlias, argumentCount)
-      : undefined;
+  const formats = source.includes("MessageFormat")
+    ? messageFormats(ast.calls, text, qualify, resolveAlias, argumentCount)
+    : undefined;
+  const recordLookup = (call: JavaCall, count: ArgumentCount) => {
+    if (call.key) {
+      facts.references.push({
+        slot: lookup,
+        key: call.key,
+        call,
+        localCount: typeof count === "number" ? count : "unknown",
+      });
+    } else {
+      const origin = fromExpression(call.args[0]);
+      if (origin) {
+        facts.edges.push(
+          count === 0 ? [lookup, origin] : [lookup, origin, count],
+        );
+      }
+    }
+  };
   for (const call of ast.calls) {
     if (!call.args.length) {
       continue;
     }
+    const formatCount = formats?.get(call.node.to);
+    if (call.spring) {
+      // Direct Spring literals already have a call-site check. Only a later
+      // formatting step can change the count for an unformatted lookup.
+      if (call.key && formatCount === undefined) {
+        continue;
+      }
+      let count: ArgumentCount = "unknown";
+      if (call.args.length === 1) {
+        count = 0;
+      } else if (call.args.length === 3 || call.args.length === 4) {
+        count = argumentCount(call.args[1]);
+      }
+      if (count === 0) {
+        recordLookup(call, formatCount ?? 0);
+      } else if (!call.key) {
+        recordLookup(call, count);
+      }
+      continue;
+    }
     const split = call.target.lastIndexOf(".");
     const name = call.target.slice(split + 1);
-    const owner = call.spring
-      ? ""
-      : receiverType(call.node, call.target.substring(0, split));
+    const owner = receiverType(call.node, call.target.substring(0, split));
     if (name === "getString" && call.args.length === 1) {
       const factory = /^([\w$.]+)\.getBundle\(/.exec(
         text(resolveAlias(call.node.firstChild!)),
@@ -355,24 +396,11 @@ export function javaFacts(source: string): JavaFacts {
         owner === "java.util.ResourceBundle" ||
         (factory && qualify(factory[1]) === "java.util.ResourceBundle")
       ) {
-        const count = formats?.get(call.node.to) ?? "unknown";
-        if (call.key) {
-          facts.references.push({
-            slot: lookup,
-            key: call.key,
-            call,
-            localCount: typeof count === "number" ? count : "unknown",
-          });
-        } else {
-          const origin = fromExpression(call.args[0]);
-          if (origin) {
-            facts.edges.push([lookup, origin, count]);
-          }
-        }
+        recordLookup(call, formatCount ?? "unknown");
         continue;
       }
     }
-    if (!call.spring && !owner) {
+    if (!owner) {
       continue;
     }
     const output = outputValues(source, call, owner, name);
@@ -387,35 +415,17 @@ export function javaFacts(source: string): JavaFacts {
     }
     let bindings: ArgumentCount[] | undefined;
     for (const [index, arg] of call.args.entries()) {
-      if (call.spring && index > 0) {
-        break;
-      }
-      const slot = call.spring
-        ? lookup
-        : parameter(owner, name, call.args.length, index);
+      const slot = parameter(owner, name, call.args.length, index);
       const key = index === 0 ? call.key : literal(source, arg);
       if (key) {
-        if (!call.spring) {
-          facts.references.push({ slot, key, call });
-        }
+        facts.references.push({ slot, key, call, formatCount });
         continue;
       }
       const origin = fromExpression(arg);
-      if (!origin) {
-        continue;
-      }
-      if (!call.spring) {
+      if (origin) {
         bindings ??= facts.argumentsOf(call);
         facts.edges.push([slot, origin, ...bindings]);
-        continue;
       }
-      let count: ArgumentCount = "unknown";
-      if (call.args.length === 1) {
-        count = 0;
-      } else if (call.args.length === 3 || call.args.length === 4) {
-        count = argumentCount(call.args[1]);
-      }
-      facts.edges.push(count === 0 ? [slot, origin] : [slot, origin, count]);
     }
   }
   for (const { target, key, name } of ast.attributes) {

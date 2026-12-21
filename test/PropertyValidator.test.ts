@@ -921,6 +921,135 @@ QgAZ
       );
     });
 
+    it.each(["null", "new Object[]{}"])(
+      "Issue #1: 独自メソッドで取得した文言を後から整形する場合、取得時の %s を引数不足としない",
+      async (args) => {
+        const use = `import java.text.MessageFormat;
+          class App { void run() {
+            String msgTemplate = LabelUtils.getLabel("REPEAT", localeContext.getLocale());
+            jsfUtils.addWarnMessage(MessageFormat.format(msgTemplate, licensedUsersCount, currentUserNumber));
+          }}`;
+        await index(
+          use,
+          `class LabelUtils { static MessageSource messages;
+            static String getLabel(String key, Locale locale) {
+              return messages.getMessage(key, ${args}, locale);
+            }
+          }`,
+        );
+        expect(await diagnose(use)).toEqual([]);
+      },
+    );
+
+    it("同じキーの取得元ごとに後続の整形引数を判定し、過不足をキーの位置に一度だけ報告する", async () => {
+      const use = `import java.text.MessageFormat;
+        class App { void run(Texts t) {
+          MessageFormat.format(t.load("PLF2065"), x, y);
+          String pattern = t.load("PLF2065");
+          MessageFormat fmt = new MessageFormat(pattern);
+          fmt.format(new Object[]{x,y,z});
+          java.text.MessageFormat.format(t.load("PLF2065"), x, y, z, extra);
+          t.load("PLF2065");
+        }}`;
+      await index(
+        use,
+        `class Texts { String load(String id) {
+          return messageSource.getMessage(id, null, locale);
+        }}`,
+      );
+      expect(await diagnose(use)).toMatchObject([
+        { message: mismatch(2), range: { start: { line: 2 } } },
+        { message: mismatch(4), range: { start: { line: 6 } } },
+        { message: mismatch(0), range: { start: { line: 7 } } },
+      ]);
+    });
+
+    it("整形引数が動的または複数の利用箇所で異なる場合は個数を断定しない", async () => {
+      const use = `import java.text.MessageFormat;
+        class App { void run(Texts t, Object[] args) {
+          String pattern = t.load("PLF2065");
+          MessageFormat.format(pattern, x, y);
+          MessageFormat.format(pattern, x, y, z);
+          MessageFormat.format(t.load("PLF2065"), args);
+        }}`;
+      await index(
+        use,
+        `class Texts { String load(String id) {
+          return messageSource.getMessage(id, null, locale);
+        }}`,
+      );
+      expect(await diagnose(use)).toEqual([]);
+    });
+
+    it("取得時に渡した配列が空の場合だけ後続の MessageFormat の引数を使う", async () => {
+      const use = `import java.text.MessageFormat;
+        class App { void run(Texts t) {
+          MessageFormat.format(t.load("PLF2065", new Object[0]), x, y, z);
+          MessageFormat.format(t.load("PLF2065", new Object[]{x}), x, y, z);
+        }}`;
+      await index(
+        use,
+        `class Texts { String load(String id, Object[] args) {
+          return messageSource.getMessage(id, args, locale);
+        }}`,
+      );
+      expect(await diagnose(use)).toMatchObject([
+        { message: mismatch(1), range: { start: { line: 3 } } },
+      ]);
+    });
+
+    const templateLookup = `class Texts { String load(String id) {
+      return messageSource.getMessage(id, null, locale);
+    }}`;
+
+    it("Spring から直接取得した文言でも整形を行う段階の引数を検証する", async () => {
+      const use = `import java.text.MessageFormat;
+        class App { void run(MessageSource ms, Locale locale) {
+          String pattern = ms.getMessage("PLF2065", (Object[]) null, locale);
+          MessageFormat.format(pattern, x, y, z);
+          MessageFormat.format(ms.getMessage("PLF2065", null, locale), x, y);
+          MessageFormat.format(ms.getMessage("PLF2065", new Object[]{x}, locale), x, y, z);
+        }}`;
+      await index(use);
+      expect(await diagnose(use)).toMatchObject([
+        { message: mismatch(2), range: { start: { line: 4 } } },
+        { message: mismatch(1), range: { start: { line: 5 } } },
+      ]);
+    });
+
+    it("文言の再代入後や同名の独自フォーマッターの引数を取得元に適用しない", async () => {
+      const use = `import java.text.MessageFormat;
+        class App { void run(Texts t) {
+          String pattern = t.load("PLF2065");
+          pattern = otherTemplate;
+          MessageFormat.format(pattern, x, y, z);
+          custom.MessageFormat.format(t.load("PLF2065"), x, y, z);
+        }}`;
+      await index(use, templateLookup);
+      expect(await diagnose(use)).toMatchObject([
+        { message: mismatch(0), range: { start: { line: 2 } } },
+        { message: mismatch(0), range: { start: { line: 5 } } },
+      ]);
+    });
+
+    it("独自メソッド内で取得後に整形する場合は転送された引数を呼び出し元で数える", async () => {
+      const use = `class App { void run(Texts t) {
+        t.render("PLF2065", x, y, z);
+        t.render("PLF2065", x, y);
+      }}`;
+      await index(
+        use,
+        `import java.text.MessageFormat;
+        class Texts { String render(String id, Object... values) {
+          String pattern = messageSource.getMessage(id, null, locale);
+          return MessageFormat.format(pattern, values);
+        }}`,
+      );
+      expect(await diagnose(use)).toMatchObject([
+        { message: mismatch(2), range: { start: { line: 2 } } },
+      ]);
+    });
+
     it("固定の引数を補うラッパーは呼び出し時の引数数で誤判定しない", async () => {
       const use =
         '@Label("PLF2065") class App {void show(Logger l){l.log("PLF2065");l.print("PLF2065",1,2,3);}}';

@@ -102,9 +102,9 @@ function isLocale(source: string, first: SyntaxNode): boolean {
 }
 
 /**
- * Links a ResourceBundle lookup to its MessageFormat consumers, including
- * a pattern or formatter held in a local variable. A lookup can have several
- * consumers. Only a consistent count is safe to propagate to the key.
+ * Indexes MessageFormat argument counts by the end offset of the call
+ * producing each template. Follow local aliases of the template and formatter.
+ * If consumers disagree, the lookup has no single reliable count.
  *
  * @param calls Invocations in the shared Java syntax tree.
  * @param text Source text of a syntax node.
@@ -112,7 +112,7 @@ function isLocale(source: string, first: SyntaxNode): boolean {
  * @param resolve Follows stable local aliases and casts.
  * @param count Resolves a single array or vararg expression.
  */
-export function bundleFormats(
+export function messageFormats(
   calls: JavaCall[],
   text: (node: SyntaxNode | null) => string,
   qualify: (name: string) => string,
@@ -151,7 +151,7 @@ export function bundleFormats(
       supplied = count(args[0]);
     }
     const pattern = resolve(template);
-    if (text(pattern.getChild("MethodName")) !== "getString") {
+    if (pattern.name !== "MethodInvocation") {
       continue;
     }
     const previous = formats.get(pattern.to);

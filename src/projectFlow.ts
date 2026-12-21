@@ -325,7 +325,8 @@ export class ProjectFlow {
     if (
       !this.rules.size &&
       !this.outputs.size &&
-      !source.includes("getString")
+      !source.includes("getString") &&
+      !source.includes("MessageFormat")
     ) {
       return;
     }
@@ -364,6 +365,11 @@ export class ProjectFlow {
                 ? ref.call.bindings
                 : javaFacts(source).argumentsOf(ref.call),
             );
+          }
+          // A wrapper can return a template. Only defer to MessageFormat
+          // when the lookup itself is known to supply no arguments.
+          if (count === 0 && ref.formatCount !== undefined) {
+            count = ref.formatCount;
           }
           result.counts.set(
             ref.key.start,
