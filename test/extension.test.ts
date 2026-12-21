@@ -111,6 +111,31 @@ describe("activate", () => {
     (diagnostic.validatePlaceholders as jest.Mock).mockResolvedValue(undefined);
   });
 
+  it("キー追加の候補も一括検索し、重複した指定を除いて設定順に表示する", async () => {
+    const first = { fsPath: "src/messages.properties" };
+    const last = { fsPath: "src/labels.yml" };
+    mockWorkspace.getConfiguration.mockReturnValue({
+      get: () => [first.fsPath, last.fsPath, first.fsPath],
+    });
+    findFiles.mockResolvedValue([last, first]);
+    await activate(context);
+    const handler = registerCommand.mock.calls.find(([name]) =>
+      name.endsWith(".addPropertyKey"),
+    )[1];
+    await handler("NEWKEY");
+    expect(findFiles).toHaveBeenCalledTimes(1);
+    expect(findFiles).toHaveBeenCalledWith(
+      "{src/messages.properties,src/labels.yml}",
+    );
+    expect(showQuickPick).toHaveBeenCalledWith(
+      [
+        { label: first.fsPath, uri: first },
+        { label: last.fsPath, uri: last },
+      ],
+      expect.anything(),
+    );
+  });
+
   it("複数のパターンに一致したファイルを選択肢に一度だけ表示する", async () => {
     const uri = { fsPath: "/dir/bar.properties" };
     mockWorkspace.getConfiguration.mockReturnValue({

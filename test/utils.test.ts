@@ -256,6 +256,114 @@ describe("utils.ts", () => {
   });
 
   describe("loadPropertyDefinitions", () => {
+    it("別ディレクトリの明示パスをまとめ、検索結果が逆順でも設定順を優先する", async () => {
+      const workspace = vscode.workspace as any;
+      workspace.asRelativePath = (uri: vscode.Uri) =>
+        path.relative(directory, uri.fsPath).replace(/\//g, "\\");
+      try {
+        const first = "web/src/main/resources/messages.yml";
+        const second = "api/src/main/resources/messages.properties";
+        const third = "api/src/main/resources/extra.yaml";
+        for (const name of [first, second]) {
+          fs.mkdirSync(path.dirname(path.join(directory, name)), {
+            recursive: true,
+          });
+        }
+        const yaml = writeFile(first, "KEY: Preferred\n");
+        const props = writeFile(second, "KEY=Base\nOTHER=More\n");
+        findFiles(props, yaml);
+        globs = [first, second, first, third];
+        await loadPropertyDefinitions();
+        expect(vscode.workspace.findFiles).toHaveBeenCalledTimes(1);
+        expect(vscode.workspace.findFiles).toHaveBeenCalledWith(
+          "{" + [first, second, third].join(",") + "}",
+        );
+        expect(getPropertyValue("KEY")).toBe("Preferred");
+        expect(getPropertyValue("OTHER")).toBe("More");
+        expect((await findPropertyLocation("KEY"))?.filePath).toBe(yaml);
+        globs = [second, first];
+        await loadPropertyDefinitions();
+        expect((await findPropertyLocation("KEY", true))?.filePath).toBe(props);
+        expect(getPropertyValue("KEY")).toBe("Base");
+        expect((await findPropertyLocation("KEY"))?.filePath).toBe(props);
+      } finally {
+        delete workspace.asRelativePath;
+      }
+    });
+
+    it("拡張子だけ異なる glob を一括検索し、間にある別の条件と各条件内のパス順を保つ", async () => {
+      const [props, yaml, yml, other, preferred] = [
+        "defaults.properties",
+        "main.yaml",
+        "a.yml",
+        "b.yml",
+        "local.properties",
+      ].map((name) => vscode.Uri.file(writeFile(name, "KEY: Value\n")));
+      globs = [
+        "**/*.yml",
+        "local*.properties",
+        "**/*.properties",
+        "**/*.yaml",
+        "local*.properties",
+      ];
+      (vscode.workspace.findFiles as jest.Mock)
+        .mockResolvedValueOnce([yaml, props, other, preferred, yml])
+        .mockResolvedValueOnce([preferred]);
+      expect(await findPropertiesFiles()).toEqual([
+        yml,
+        other,
+        preferred,
+        props,
+        yaml,
+      ]);
+      expect((vscode.workspace.findFiles as jest.Mock).mock.calls).toEqual([
+        ["**/*.{yml,properties,yaml}"],
+        ["local*.properties"],
+      ]);
+    });
+
+    it("検索結果の大文字小文字が設定と異なる場合は個別の検索に戻して優先順位を守る", async () => {
+      const workspace = vscode.workspace as any;
+      workspace.asRelativePath = (uri: vscode.Uri) =>
+        path.relative(directory, uri.fsPath);
+      try {
+        globs = ["src/Labels.properties", "src/base.yaml"];
+        fs.mkdirSync(path.join(directory, "src"));
+        const labels = vscode.Uri.file(
+          writeFile("src/labels.properties", "KEY=First\n"),
+        );
+        const base = vscode.Uri.file(
+          writeFile("src/base.yaml", "KEY: Second\n"),
+        );
+        (vscode.workspace.findFiles as jest.Mock)
+          .mockResolvedValueOnce([base, labels])
+          .mockResolvedValueOnce([labels])
+          .mockResolvedValueOnce([base]);
+        await loadPropertyDefinitions();
+        expect(getPropertyValue("KEY")).toBe("First");
+        expect((vscode.workspace.findFiles as jest.Mock).mock.calls).toEqual([
+          ["{src/Labels.properties,src/base.yaml}"],
+          [globs[0]],
+          [globs[1]],
+        ]);
+      } finally {
+        delete workspace.asRelativePath;
+      }
+    });
+
+    it("カンマ、エスケープ、複合 glob のある設定を結合して検索範囲を広げない", async () => {
+      globs = [
+        "src/one,two.properties",
+        "src/[[]draft[]].yaml",
+        "src/**/msg*.yml",
+        "src/**/*.{properties,yaml}",
+      ];
+      await loadPropertyDefinitions();
+      expect((vscode.workspace.findFiles as jest.Mock).mock.calls).toEqual(
+        globs.map((pattern) => [pattern]),
+      );
+    });
+
     it("設定したファイルからコメントと空行を除いて読み込む", async () => {
       globs = ["app.properties"];
       findFiles(

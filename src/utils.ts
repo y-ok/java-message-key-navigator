@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 import { messagePatterns, type MessagePattern } from "./inference";
+import { searchMessageFiles } from "./messageSearch";
 import { outputChannel } from "./outputChannel";
 import {
   invalidatePropertyKeyIndex,
@@ -329,9 +330,8 @@ export function messageKeyRanges(document: vscode.TextDocument) {
  */
 async function resolvePropertyFiles(globs: string[]): Promise<vscode.Uri[]> {
   const files = new Map<string, vscode.Uri>();
-  for (const pattern of globs) {
+  for (const [pattern, uris] of await searchMessageFiles(globs)) {
     outputChannel.appendLine(`🔍 findFiles pattern: ${pattern}`);
-    const uris = await vscode.workspace.findFiles(pattern);
     outputChannel.appendLine(
       `  → found: ${uris.map((u) => u.fsPath).join(", ") || "none"}`,
     );
@@ -453,19 +453,24 @@ function publishDefinitions(
   const open = openMessages();
   for (const uri of matches) {
     const { fsPath } = uri;
-    let snapshot = changed && !changed.has(fsPath) && loadedFiles.get(fsPath);
-    if (!snapshot) {
+    let snapshot = loadedFiles.get(fsPath);
+    if (!snapshot || !changed || changed.has(fsPath)) {
       const revision = diskRevision(fsPath);
       if (!revision) {
         continue;
       }
-      outputChannel.appendLine(`🔄 Loading properties: ${fsPath}`);
-      snapshot = parseMessageFile(
-        fsPath,
-        open.get(fsPath)?.getText() ?? fs.readFileSync(fsPath, "utf-8"),
-      );
-      if (!open.has(fsPath)) {
-        diskRevisions.set(snapshot, revision);
+      // A new selection changes priority, but unaffected files retain their
+      // parsed entries and ranges. Unsaved buffers take precedence over disk.
+      const editor = open.get(fsPath);
+      if (!snapshot || editor || diskRevisions.get(snapshot) !== revision) {
+        outputChannel.appendLine(`🔄 Loading properties: ${fsPath}`);
+        snapshot = parseMessageFile(
+          fsPath,
+          editor?.getText() ?? fs.readFileSync(fsPath, "utf-8"),
+        );
+        if (!editor) {
+          diskRevisions.set(snapshot, revision);
+        }
       }
     }
     files.set(fsPath, snapshot);

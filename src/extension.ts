@@ -14,6 +14,7 @@ import {
   registerMessageFiles,
   yamlPattern,
 } from "./messageFiles";
+import { searchMessageFiles } from "./messageSearch";
 import { initializeOutputChannel, outputChannel } from "./outputChannel";
 import { messageFormatComparison } from "./placeholders";
 import { projectFlow } from "./projectFlow";
@@ -38,8 +39,8 @@ import {
   isExcludedFile,
   isMessageFile,
   loadPropertyDefinitions,
-  messageFileLabel,
   messageChange,
+  messageFileLabel,
   messageSnapshot,
   updateMessageDocument,
   updatePropertyValue,
@@ -738,8 +739,7 @@ export async function activate(
         }
 
         const uris = new Map<string, vscode.Uri>();
-        for (const glob of globs) {
-          const found = await vscode.workspace.findFiles(glob);
+        for (const found of (await searchMessageFiles(globs)).values()) {
           for (const uri of found) {
             if (isMessagePath(uri.fsPath)) {
               uris.set(uri.fsPath, uri);

@@ -798,6 +798,75 @@ describe("activate cache/index behavior (additional cases)", () => {
           }
         });
 
+        it.each(["properties", "yml", "yaml"])(
+          "優先する %s の追加と削除では新規ファイルだけを読み、Java と Kotlin の診断を切り替える",
+          async (ext) => {
+            const preferred = path.join(directory, "preferred." + ext);
+            const fallback = path.join(directory, "fallback.yaml");
+            fs.writeFileSync(fallback, "OTHER: Stable\n");
+            const { counts } = await index([preferred, file, fallback]);
+            const read = jest.spyOn(require("fs"), "readFileSync");
+            const filesRead = () =>
+              read.mock.calls
+                .map(([name]) => name)
+                .filter((name) =>
+                  [preferred, file, fallback].includes(String(name)),
+                );
+            try {
+              fs.writeFileSync(preferred, "MSG001: Hello {0}\nNEW: New\n");
+              await watcher(preferred).onDidCreate.mock.calls[0][0]({
+                fsPath: preferred,
+              });
+              expect(filesRead()).toEqual([preferred]);
+              expect(actualUtils.getPropertyValue("MSG001")).toBe("Hello {0}");
+              expect(unused.get(preferred)![0].message).toContain("'NEW'");
+              expect(opened()).toEqual([main, page]);
+              for (const fsPath of [main, page]) {
+                expect(counts.get({ fsPath } as Uri)?.[0].message).toContain(
+                  "Placeholder count (1)",
+                );
+              }
+              read.mockClear();
+              openTextDocument.mockClear();
+              fs.unlinkSync(preferred);
+              await watcher(preferred).onDidDelete.mock.calls[0][0]({
+                fsPath: preferred,
+              });
+              expect(filesRead()).toEqual([]);
+              expect(actualUtils.getPropertyValue("MSG001")).toBe("Message");
+              expect(unused.has(preferred)).toBe(false);
+              expect(opened()).toEqual([main, page]);
+              for (const fsPath of [main, page]) {
+                expect(counts.get({ fsPath } as Uri)).toEqual([]);
+              }
+            } finally {
+              read.mockRestore();
+            }
+          },
+        );
+
+        it("再検索で未保存の内容と同時に差し替えたファイルを反映し、編集破棄後はディスクの値に戻す", async () => {
+          const yaml = path.join(directory, "labels.yml");
+          const added = path.join(directory, "new.properties");
+          fs.writeFileSync(yaml, "OTHER: First\n");
+          const { counts } = await index([file, yaml, added]);
+          mockWorkspace.textDocuments = [
+            { ...propertiesDoc("MSG001=Editing {0}\n"), isDirty: true },
+          ];
+          fs.writeFileSync(yaml + ".tmp", "OTHER: Later\n");
+          fs.renameSync(yaml + ".tmp", yaml);
+          fs.writeFileSync(added, "EXTRA=Extra\n");
+          await watcher(added).onDidCreate.mock.calls[0][0]({ fsPath: added });
+          expect(actualUtils.getPropertyValue("OTHER")).toBe("Later");
+          expect(actualUtils.getPropertyValue("MSG001")).toBe("Editing {0}");
+          expect(counts.get({ fsPath: main } as Uri)).toHaveLength(1);
+          mockWorkspace.textDocuments = [];
+          fs.unlinkSync(added);
+          await watcher(added).onDidDelete.mock.calls[0][0]({ fsPath: added });
+          expect(actualUtils.getPropertyValue("MSG001")).toBe("Message");
+          expect(counts.get({ fsPath: main } as Uri)).toEqual([]);
+        });
+
         it("警告付きの定義ファイルを削除しても別のファイルの未使用警告を保持する", async () => {
           const yaml = path.join(directory, "archive.yaml");
           fs.writeFileSync(file, "MSG001=Message\nKEEP=Keep\n");
