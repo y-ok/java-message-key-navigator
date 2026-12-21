@@ -3064,6 +3064,89 @@ describe("activate cache/index behavior (additional cases)", () => {
           });
         });
 
+        describe("補完したキーの参照", () => {
+          const api = jest.requireMock("vscode");
+          const { MessageKeyCompletionProvider } = jest.requireActual(
+            "../src/CompletionProvider",
+          );
+          const { PropertiesHoverProvider } = jest.requireActual(
+            "../src/HoverProvider",
+          );
+          const { PropertiesDefinitionProvider } = jest.requireActual(
+            "../src/DefinitionProvider",
+          );
+          beforeEach(() => {
+            api.CompletionItemKind = { Value: 1 };
+            api.CompletionItem = class {
+              constructor(public label: string) {}
+            };
+            api.Location = class {
+              constructor(
+                public uri: Uri,
+                public range: Range,
+              ) {}
+            };
+          });
+          afterEach(() => {
+            delete api.CompletionItem;
+            delete api.CompletionItemKind;
+            delete api.Location;
+          });
+
+          it.each([
+            ["kt", '"""', "path\\$price", "path\\$" + "{'$'}price"],
+            ["kt", '"""', 'item"user', "item$" + "{'\\\"'}user"],
+            ["kt", '"""', "one\nline", "one$" + "{'\\n'}line"],
+            ["kt", '"', "page\fbreak", "page\\u000cbreak"],
+            ["java", '"', 'item"user', 'item\\"user'],
+            ["kt", '"', 'item"user', 'item\\"user'],
+            ["java", '"', "err\\path", "err\\\\path"],
+            ["kt", '"', "err\\path", "err\\\\path"],
+            ["kt", '"', "price.$amount", "price.\\$amount"],
+            ["kt", '"""', "price.$amount", "price.$" + "{'$'}amount"],
+            ["kt", '"""', "err\\path", "err\\path"],
+            ["java", '"', "price.$amount", "price.$amount"],
+          ])(
+            "%s の %s 内で %s を安全に挿入し、ホバーと F12 から元の定義に戻れる",
+            async (ext, quote, key, expected) => {
+              fs.writeFileSync(yaml, JSON.stringify(key) + ": Found");
+              await activate(context);
+              const prefix = "messageSource.getMessage(" + quote;
+              const suffix = quote + ", null, locale)";
+              let text = prefix + suffix;
+              const document = {
+                uri: { fsPath: "/src/App." + ext, scheme: "file" },
+                getText: () => text,
+                lineAt: () => ({ text }),
+                offsetAt: (p: Position) => p.character,
+              };
+              const pos = new api.Position(0, prefix.length);
+              const items =
+                await new MessageKeyCompletionProvider().provideCompletionItems(
+                  document,
+                  pos,
+                );
+              const choice = items.find(
+                (item: { label: string }) => item.label === key + " - Found",
+              );
+              expect(choice.insertText).toBe(expected);
+              text = prefix + choice.insertText + suffix;
+              expect(
+                await new PropertiesHoverProvider().provideHover(document, pos),
+              ).toMatchObject({ contents: [{ value: "Found" }] });
+              const location =
+                await new PropertiesDefinitionProvider().provideDefinition(
+                  document,
+                  pos,
+                );
+              expect(location).toMatchObject({
+                uri: { fsPath: yaml },
+                range: { start: { line: 0, character: 0 } },
+              });
+            },
+          );
+        });
+
         it("同一ファイル内で階層表現とドット表現の重複だけを警告し、最終値を使用する", async () => {
           fs.writeFileSync(
             yaml,

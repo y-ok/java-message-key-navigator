@@ -2198,6 +2198,12 @@ describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診
       ).toEqual([]);
     });
 
+    it("複数行文字列のバックスラッシュは変数展開を無効にしない", async () => {
+      expect(
+        await check('ms.getMessage("""prefix.\\$amount""", null, locale)'),
+      ).toEqual([]);
+    });
+
     it("整形より後の再代入や別のオブジェクトへの代入は引数の判定に影響しない", async () => {
       expect(
         await check(
@@ -2211,6 +2217,12 @@ describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診
       ).toEqual([
         ["welcome", 0, expect.stringContaining("provided argument count (2)")],
       ]);
+    });
+
+    it("Kotlin の複数行文字列で実行時に展開する変数は固定キーと判定しない", async () => {
+      expect(
+        await check('ms.getMessage("""welcome.$user""", null, locale)'),
+      ).toEqual([]);
     });
 
     it("取得時点で渡した配列があればその要素数を優先する", async () => {

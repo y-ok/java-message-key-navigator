@@ -248,15 +248,23 @@ function expressions(source: string) {
       return;
     }
     const raw = text(node);
-    if (
-      raw.includes("$") &&
-      node.namedChildren.some((n) => n.type.startsWith("interpolated_"))
-    ) {
-      return;
+    const triple = raw.startsWith('"""');
+    const value = triple ? raw.slice(3, -3) : raw.slice(1, -1);
+    if (!raw.includes("$")) {
+      return triple ? value : decodeJavaString(value);
     }
-    return raw.startsWith('"""')
-      ? raw.slice(3, -3)
-      : decodeJavaString(raw.slice(1, -1));
+    if (triple) {
+      // Backslashes in a raw string do not escape a following dollar sign.
+      // Only constant character templates emitted by completion are static.
+      const characters = /\$\{'(\$|\\["nr])'\}/g;
+      if (/\$[{_\x60\p{L}]/u.test(value.replace(characters, ""))) {
+        return;
+      }
+      return value.replace(characters, (_, ch: string) => decodeJavaString(ch));
+    }
+    return node.namedChildren.some((n) => n.type.startsWith("interpolated_"))
+      ? undefined
+      : decodeJavaString(value);
   };
 
   const varargCount = (args: Argument[]): ArgumentCount => {

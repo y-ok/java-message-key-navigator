@@ -211,6 +211,7 @@ function annotationPattern(target: string): string {
  * @param context Full document with the edited key cleared, including later declarations.
  * @param path Source file path.
  * @param definedKeys Loaded keys for matching the typed prefix or a sibling attribute.
+ * @param quote Last opening delimiter character when the caller has identified the literal.
  */
 export function matchesInferredCompletionContext(
   lineUntilPosition: string,
@@ -219,11 +220,11 @@ export function matchesInferredCompletionContext(
   context?: string,
   definedKeys: ReadonlySet<string> = new Set(),
   path?: string,
-): boolean {
-  const quote = Math.max(
+  quote = Math.max(
     lineUntilPosition.lastIndexOf('"'),
     lineUntilPosition.lastIndexOf("'"),
-  );
+  ),
+): boolean {
   if (quote < 0) {
     return false;
   }
