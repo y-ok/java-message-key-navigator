@@ -1003,6 +1003,51 @@ describe("activate cache/index behavior (additional cases)", () => {
             expect(opened()).toEqual([]);
           });
 
+          it.each(["java", "kt"])(
+            "%s の保存で長さと旧ハッシュが同じ別キーに変えても診断と参照を更新する",
+            async (ext) => {
+              const target = ext === "java" ? main : page;
+              const saved = code.get(target)!.replace("MSG001", "order.Aa");
+              code.clear();
+              code.set(target, saved);
+              fs.writeFileSync(file, "order.Aa=Done {0}\n");
+              const { keys, counts } = await start();
+              expect(keys.get(uri(target))).toEqual([]);
+              expect(counts.get(uri(target))).toHaveLength(1);
+              const update = async (text: string) => {
+                fs.writeFileSync(target, text);
+                const doc = {
+                  ...makeJavaDoc(target, () => text),
+                  languageId: ext === "java" ? "java" : "kotlin",
+                  version: 1,
+                  positionAt: (character: number) => ({ line: 0, character }),
+                };
+                mockWorkspace.textDocuments = [doc];
+                onChangeDocCb!({ document: doc, contentChanges: [{ text }] });
+                await onSaveDocCb!(doc);
+                await jest.advanceTimersByTimeAsync(500);
+              };
+              jest.useFakeTimers();
+              try {
+                await update(saved.replace("order.Aa", "order.BB"));
+                expect(keys.get(uri(target))).toMatchObject([
+                  { message: expect.stringContaining("order.BB") },
+                ]);
+                expect(counts.get(uri(target))).toEqual([]);
+                expect(unused.get(file)).toMatchObject([
+                  { message: expect.stringContaining("order.Aa") },
+                ]);
+                await update(saved);
+                expect(keys.get(uri(target))).toEqual([]);
+                expect(counts.get(uri(target))).toHaveLength(1);
+                expect(unused.get(file) ?? []).toEqual([]);
+                expect(opened()).toEqual([]);
+              } finally {
+                jest.useRealTimers();
+              }
+            },
+          );
+
           it("未変更の Java を再解析せず、両言語の警告と未使用判定は再構築する", async () => {
             const { parser } =
               jest.requireActual<typeof import("@lezer/java")>("@lezer/java");

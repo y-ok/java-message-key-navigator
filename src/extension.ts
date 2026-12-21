@@ -183,19 +183,6 @@ export async function activate(
    */
   const toGlobSignature = (globs: string[]): string => globs.join("\u0000");
 
-  /**
-   * Computes a fingerprint used to skip validation of unchanged source documents.
-   *
-   * @param text Current source text.
-   */
-  const computeTextFingerprint = (text: string): string => {
-    let hash = 0;
-    for (let i = 0; i < text.length; i++) {
-      hash = (hash * 31 + text.charCodeAt(i)) | 0;
-    }
-    return `${text.length}:${hash}`;
-  };
-
   const initialPropertyFileGlobs = getPropertyFileGlobs();
   const selector: vscode.DocumentSelector = [
     { language: "java", scheme: "file" },
@@ -235,12 +222,19 @@ export async function activate(
   outputChannel.appendLine("✅ Java Message Key Navigator is now active");
 
   const sources = new SourceCache();
-  const sourceValidationCache = new Map<
-    string,
+  type Validation = {
+    text?: string;
+    messages: ReturnType<typeof messageSnapshot>;
+    warnings: vscode.Diagnostic[];
+  };
+  const sourceValidationCache = new Map<string, Validation>();
+  // Snapshots already have a bounded cache. Remember other contents only
+  // while the corresponding editor is alive and its result is still current.
+  const validatedEditors = new WeakMap<
+    SourceDocument,
     {
-      fingerprint: string;
-      messages: ReturnType<typeof messageSnapshot>;
-      warnings: vscode.Diagnostic[];
+      result: Validation;
+      text: string;
     }
   >();
   // Editor changes update previews before the corresponding save arrives.
@@ -366,12 +360,16 @@ export async function activate(
 
     const cacheKey = document.uri.fsPath;
     const text = document.getText();
-    const fingerprint = computeTextFingerprint(text);
-    if (
-      !force &&
-      sourceValidationCache.get(cacheKey)?.fingerprint === fingerprint
-    ) {
-      return false;
+    if (!force) {
+      const previous = sourceValidationCache.get(cacheKey);
+      const editor = validatedEditors.get(document);
+      if (
+        previous &&
+        (previous.text === text ||
+          (editor?.result === previous && editor.text === text))
+      ) {
+        return false;
+      }
     }
 
     const propertyFileGlobs = batchGlobs ?? (await refreshProperties());
@@ -411,7 +409,14 @@ export async function activate(
       },
     );
     await validatePlaceholders(document, phDiagnostics, inference);
-    sourceValidationCache.set(cacheKey, { fingerprint, messages, warnings });
+    const result: Validation = { messages, warnings };
+    if (document instanceof SourceSnapshot || validationTimers.has(cacheKey)) {
+      // A message save can validate the pending edit through a second document.
+      result.text = text;
+    } else {
+      validatedEditors.set(document, { result, text });
+    }
+    sourceValidationCache.set(cacheKey, result);
     return true;
   };
 
