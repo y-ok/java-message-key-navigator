@@ -16,6 +16,8 @@ import {
   yamlMessages,
 } from "./yamlMessages";
 
+const propertyLineBreak = /\r\n?|\n/;
+
 /**
  * In-memory cache of resolved message keys and property values.
  */
@@ -91,6 +93,11 @@ function decodeProperty(raw: string): string {
   );
 }
 
+// java.util.Properties skips only spaces, tabs and form feeds before keys
+// and around separators. Whitespace after the value starts is significant.
+const propertyIndent = /^[ \t\f]+/;
+const propertySeparator = /^[ \t\f]*(?:[:=][ \t\f]*)?/;
+
 // Only an odd number of trailing backslashes continues a logical line.
 const continuation = /(?<!\\)(?:\\\\)*\\$/;
 
@@ -105,23 +112,23 @@ function parseProperties(lines: string[]) {
   const duplicates: PropertyEntry[] = [];
   for (let i = 0; i < lines.length; i++) {
     const line = i;
-    let text = lines[line].trimStart();
+    let text = lines[line].replace(propertyIndent, "");
     if (!text || /^[#!]/.test(text)) {
       continue;
     }
     const start = lines[line].length - text.length;
 
-    while (i + 1 < lines.length && continuation.test(text)) {
-      text = text.slice(0, -1) + lines[++i].trimStart();
+    while (continuation.test(text)) {
+      text = text.slice(0, -1);
+      if (i + 1 === lines.length) {
+        break;
+      }
+      text += lines[++i].replace(propertyIndent, "");
     }
     // The first unescaped equals sign, colon or whitespace terminates a key.
     const [rawKey] = /^(?:\\.|[^\\=:\t\f ])*/s.exec(text)!;
     const key = decodeProperty(rawKey);
-    const value = text
-      .slice(rawKey.length)
-      .trimStart()
-      .replace(/^[:=]/, "")
-      .trim();
+    const value = text.slice(rawKey.length).replace(propertySeparator, "");
     const firstLine = entries.get(key)?.firstLine ?? line;
     const entry = {
       key,
@@ -153,7 +160,7 @@ function propertyKeyRange(lines: string[], entry: DuplicateKey): vscode.Range {
   while (line < entry.lastLine && end >= lines[line].length) {
     end -= lines[line].length - 1;
     line++;
-    end += lines[line].length - lines[line].trimStart().length;
+    end += lines[line].length - lines[line].replace(propertyIndent, "").length;
   }
   return new vscode.Range(
     new vscode.Position(entry.line, entry.start),
@@ -215,7 +222,7 @@ function parseMessageFile(filePath: string, text: string) {
     );
     return { lines, entries, duplicates, problem };
   }
-  const lines = text.split(/\r?\n/);
+  const lines = text.split(propertyLineBreak);
   return { lines, ...parseProperties(lines), problem: undefined };
 }
 
@@ -329,7 +336,7 @@ export function messageKeyRanges(document: vscode.TextDocument) {
   const text = document.getText();
   const path = document.uri.fsPath;
   return propertyKeyRanges(
-    text.split(/\r?\n/),
+    text.split(propertyLineBreak),
     isYamlFile(path) ? yamlMessages(path, text).entries : undefined,
   );
 }
@@ -703,7 +710,7 @@ function insertPropertyMessage(
   entries: Map<string, PropertyEntry>,
   key: string,
 ) {
-  const eol = raw.includes("\r\n") ? "\r\n" : "\n";
+  const eol = propertyLineBreak.exec(raw)?.[0] ?? "\n";
   // Preserve standalone lines without a separator when choosing where to insert.
   const sorted = [...entries.keys(), key].sort((a, b) => a.localeCompare(b));
   const next = entries.get(sorted[sorted.indexOf(key) + 1]);
@@ -720,13 +727,14 @@ function insertPropertyMessage(
   if (!append) {
     offset = 0;
     for (let i = 0; i < line; i++) {
-      offset = raw.indexOf("\n", offset) + 1;
+      offset += allLines[i].length;
+      offset += raw.startsWith("\r\n", offset) ? 2 : 1;
     }
   }
   const addition = append ? eol + entry : entry + eol;
   const text = raw.slice(0, offset) + addition + raw.slice(offset);
   // A final continuation can swallow the new line even though the write succeeds.
-  const updated = parseProperties(text.split(/\r?\n/)).entries;
+  const updated = parseProperties(text.split(propertyLineBreak)).entries;
   if (
     updated.get(key)?.value !== "" ||
     !Array.from(entries).every(
@@ -775,7 +783,7 @@ export async function addPropertyKey(key: string, fileToUse: string) {
   const yaml = isYamlFile(targetPath)
     ? yamlMessages(targetPath, raw)
     : undefined;
-  const allLines = raw.split(/\r?\n/);
+  const allLines = raw.split(propertyLineBreak);
   const { entries } = yaml ?? parseProperties(allLines);
   if (entries.has(key)) {
     vscode.window.showWarningMessage(`⚠️ "${key}" already exists in ${label}.`);
@@ -874,7 +882,7 @@ export async function readPropertiesFile(
   uri: vscode.Uri,
 ): Promise<{ lines: string[] }> {
   const doc = await vscode.workspace.openTextDocument(uri);
-  return { lines: doc.getText().split(/\r?\n/) };
+  return { lines: doc.getText().split(propertyLineBreak) };
 }
 
 /**

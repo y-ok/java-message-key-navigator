@@ -970,6 +970,28 @@ describe("activate cache/index behavior (additional cases)", () => {
             },
           );
 
+          it("CR 改行の未使用キーは継続行を含めてその定義だけを削除する", async () => {
+            const raw = "MSG001=First\rOLD=Line\\\r  Two\rOTHER=Third\r";
+            fs.writeFileSync(file, raw);
+            await start();
+            const document = {
+              ...propertiesDoc(raw.replaceAll("\r", "\n")),
+              getText: () => raw,
+            };
+            mockWorkspace.textDocuments = [document];
+            expect(unused.get(file)).toMatchObject([
+              { message: expect.stringContaining("OLD") },
+            ]);
+            await hoverLinks(document, 1).click();
+            expect(applyEdit.mock.calls[0][0].delete).toHaveBeenCalledWith(
+              document.uri,
+              {
+                start: { line: 1, character: 0 },
+                end: { line: 3, character: 0 },
+              },
+            );
+          });
+
           it("手動の再検索は一致するファイルが同じなら未保存の文言を維持し、優先度の高い追加ファイルだけを読む", async () => {
             const { keys } = await start();
             const pattern = "**/*.properties";
@@ -2136,6 +2158,18 @@ describe("activate cache/index behavior (additional cases)", () => {
           onChangeDocCb!({ document, contentChanges: [change] });
         }
 
+        it("properties の値を編集して破棄したときも、編集中と保存済みの末尾空白を保持する", async () => {
+          fs.writeFileSync(file, "MSG001=Message  \n");
+          await index();
+          const draft = propertiesDoc("MSG001=Message  \\ \n");
+          editLine(draft, 0, 16, "\\ ");
+          expect(actualUtils.getPropertyValue("MSG001")).toBe("Message   ");
+          await onCloseDocCb!(draft);
+          expect(actualUtils.getPropertyValue("MSG001")).toBe("Message  ");
+          expect(opened()).toEqual([]);
+          expect(findFiles).not.toHaveBeenCalled();
+        });
+
         it("値だけの連続入力は変更行だけを読み、未使用警告の再生成も全体検索もしない", async () => {
           const text = "MSG001=Message\nUNUSED=Initial\n";
           fs.writeFileSync(file, text);
@@ -3144,6 +3178,41 @@ describe("activate cache/index behavior (additional cases)", () => {
             delete api.CompletionItemKind;
             delete api.Location;
           });
+
+          it.each(["java", "kt"])(
+            "%s で YAML と properties を併用しても補完とホバーに properties の前後の空白を残す",
+            async (ext) => {
+              fs.writeFileSync(yaml, "OTHER: Other");
+              fs.writeFileSync(file, "MSG001=　注文しました\\ \n");
+              await activate(context);
+              const text = 'messageSource.getMessage("MSG001", null, locale)';
+              const document = {
+                uri: { fsPath: "/src/App." + ext, scheme: "file" },
+                getText: () => text,
+                lineAt: () => ({ text }),
+                offsetAt: (p: Position) => p.character,
+              };
+              const pos = new api.Position(0, text.indexOf("MSG001") + 3);
+              const items =
+                await new MessageKeyCompletionProvider().provideCompletionItems(
+                  document,
+                  pos,
+                );
+              const hover = await new PropertiesHoverProvider().provideHover(
+                document,
+                pos,
+              );
+              expect(items).toMatchObject([
+                {
+                  label: "MSG001 - 　注文しました ",
+                  documentation: { value: "**MSG001**\n\n　注文しました " },
+                },
+              ]);
+              expect(hover).toMatchObject({
+                contents: [{ value: "　注文しました " }],
+              });
+            },
+          );
 
           it.each([
             ["kt", '"""', "path\\$price", "path\\$" + "{'$'}price"],

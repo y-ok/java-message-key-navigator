@@ -214,6 +214,38 @@ describe("utils.ts", () => {
     });
   });
 
+  it.each([
+    ["先頭の全角空白", "TEXT=　注文しました", "　注文しました"],
+    ["末尾の半角空白", "TEXT=Hello   ", "Hello   "],
+    ["エスケープした末尾の空白", "TEXT: Hello\\ ", "Hello "],
+    [
+      "区切り直後の改行しない空白と末尾のタブ・改ページ",
+      "TEXT \t\f: \t\f\u00a0Hi\t\f",
+      "\u00a0Hi\t\f",
+    ],
+    ["継続行の全角空白", "TEXT=first\\\r\n \t\f　続き", "first　続き"],
+    ["区切り直後の空白のみの値", "TEXT=  \t\f", ""],
+    ["値に含まれる等号", "TEXT \t= =value", "=value"],
+    ["ファイル終端の未完の継続記号", "TEXT=Hello\\", "Hello"],
+  ])("properties の%sを Java と同じ値で読み込む", async (_, text, expected) => {
+    globs = ["messages.properties"];
+    findFiles(writeFile("messages.properties", text));
+    const uncached = await getMessageValueForKey("TEXT");
+    await loadPropertyDefinitions();
+    expect([uncached, getPropertyValue("TEXT")]).toEqual([expected, expected]);
+  });
+
+  it("キーの先頭と継続行の全角空白をキーに含め、定義範囲を元の位置に合わせる", async () => {
+    globs = ["messages.properties"];
+    findFiles(writeFile("messages.properties", " \t\f　part\\\n 　key=Found"));
+    await loadPropertyDefinitions();
+    const key = "　part　key";
+    expect(getPropertyValue(key)).toBe("Found");
+    expect((await findPropertyLocation(key, true))?.range).toEqual(
+      new vscode.Range(new vscode.Position(0, 3), new vscode.Position(1, 5)),
+    );
+  });
+
   it("properties の値を一度だけ復号し、Unicode 表記の引数とバックスラッシュを区別する", async () => {
     globs = ["messages.properties"];
     findFiles(
@@ -639,6 +671,51 @@ describe("utils.ts", () => {
       );
       expect(fs.readFileSync(file, "utf8")).toBe("aaa=1\nccc=3");
     });
+
+    it("CR 改行にある既存キーの重複追加を拒否して値を保持する", async () => {
+      const text = "FIRST=One\rSECOND=Two\r";
+      fs.writeFileSync(file, text);
+      await addPropertyKey("SECOND", file);
+      expect(fs.readFileSync(file, "utf8")).toBe(text);
+      expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
+        expect.stringContaining("already exists"),
+      );
+    });
+
+    it.each(["bbb", "zzz"])(
+      "CR 改行を保って %s を挿入し、行番号と継続行を正しく扱う",
+      async (key) => {
+        const text = "aaa=First\\\r  Line\rccc=Third";
+        fs.writeFileSync(file, text);
+        globs = ["*.properties"];
+        (vscode.workspace.openTextDocument as jest.Mock).mockImplementation(
+          async () => {
+            const raw = fs.readFileSync(file, "utf8");
+            return {
+              getText: () => raw,
+              lineAt: (n: number) => ({ text: raw.split(/\r\n|\r|\n/)[n] }),
+            };
+          },
+        );
+        await addPropertyKey(key, file);
+        const lines = ["aaa=First\\", "  Line", "ccc=Third"];
+        const where = key === "bbb" ? 2 : 3;
+        lines.splice(where, 0, key + "=");
+        expect(fs.readFileSync(file, "utf8")).toBe(lines.join("\r"));
+        expect(editor.selection).toMatchObject({
+          start: { line: where, character: 4 },
+        });
+        await loadPropertyDefinitions();
+        expect(getPropertyValue("aaa")).toBe("FirstLine");
+        expect(getPropertyValue("ccc")).toBe("Third");
+        expect((await findPropertyLocation(key, true))?.range.start.line).toBe(
+          where,
+        );
+        expect(await readPropertiesFile(vscode.Uri.file(file))).toEqual({
+          lines,
+        });
+      },
+    );
 
     it("キー重複なら警告を表示しファイルを変更しない", async () => {
       await addPropertyKey("aaa", file);
