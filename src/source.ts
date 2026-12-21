@@ -3,14 +3,31 @@ import type { JavaCall, KeyLiteral } from "./javaAst";
 import type { ArgumentCount } from "./javaFlow";
 import { isYamlFile } from "./yamlMessages";
 
-export type KotlinCall = {
+export { prepareKotlin } from "./kotlinRuntime";
+
+/**
+ * A lookup that can be validated without retaining syntax nodes.
+ * An unknown count must not be treated as an empty argument list.
+ */
+export type ResolvedCall = {
   target: string;
   spring: boolean;
   key?: KeyLiteral;
   supplied: number | "unknown";
+};
+
+export type KotlinCall = ResolvedCall & {
   bindings: ArgumentCount[];
 };
 export type SourceCall = JavaCall | KotlinCall;
+
+/**
+ * Only the document operations needed to validate a source snapshot.
+ */
+export type SourceDocument = Pick<
+  vscode.TextDocument,
+  "uri" | "languageId" | "getText" | "positionAt"
+>;
 
 /**
  * Recognizes Kotlin by extension, including files opened as plain text.
@@ -18,17 +35,8 @@ export type SourceCall = JavaCall | KotlinCall;
  *
  * @param document Editor or workspace document.
  */
-export function isSource(document: vscode.TextDocument) {
+export function isSource(document: SourceDocument) {
   return document.languageId === "java" || document.uri.fsPath.endsWith(".kt");
-}
-
-/**
- * Loads the grammar only when the first Kotlin source is encountered.
- * The runtime and grammar are both local to the extension.
- */
-export function prepareKotlin(): Promise<void> {
-  const kotlin: typeof import("./kotlin") = require("./kotlin");
-  return kotlin.initialize();
 }
 
 /**
@@ -83,6 +91,13 @@ export const javaScanExcludes =
   "**/{" + buildDirectories.join(",") + ",src/generated}/**";
 export const sourceExcludes = "**/{" + excludedDirectories.join(",") + "}/**";
 
+// Check either path separator without allocating a list of path components.
+const generatedPath = new RegExp(
+  String.raw`(?:^|[\\/])(?:${excludedDirectories
+    .map((name) => name.replaceAll(".", "\\."))
+    .join("|")})(?:[\\/]|$)`,
+);
+
 /**
  * Matches application sources from the wider Java reference search.
  * Test directories may also appear inside a module or Java package.
@@ -99,8 +114,8 @@ export function isApplicationJava(relative: string) {
 /**
  * Applies the same exclusions to individual file events as the workspace scan.
  *
- * @param path Source path with forward slashes.
+ * @param path Source path using either directory separator.
  */
 export function isGeneratedSource(path: string) {
-  return path.split("/").some((part) => excludedDirectories.includes(part));
+  return generatedPath.test(path);
 }

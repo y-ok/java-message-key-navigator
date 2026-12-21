@@ -591,6 +591,426 @@ describe("activate cache/index behavior (additional cases)", () => {
           return openTextDocument.mock.calls.map(([uri]) => uri.fsPath);
         }
 
+        describe("一括検証でのソースの再利用", () => {
+          const uri = (fsPath: string) => ({ fsPath, scheme: "file" }) as Uri;
+          const scan = () => getCommandHandler(command)();
+
+          async function start() {
+            for (const [name, text] of code) {
+              fs.mkdirSync(path.dirname(name), { recursive: true });
+              fs.writeFileSync(name, text);
+            }
+            findFiles.mockImplementation(async (glob: string) => {
+              if (glob === "messages.properties") {
+                return [uri(file)];
+              }
+              return [...code.keys()]
+                .filter((name) => glob.endsWith(path.extname(name)))
+                .map(uri);
+            });
+            openTextDocument.mockImplementation(async ({ fsPath }) => {
+              const text = fs.readFileSync(fsPath, "utf8");
+              return {
+                ...makeJavaDoc(fsPath, () => text),
+                languageId: fsPath.endsWith(".kt") ? "kotlin" : "java",
+                positionAt: (offset: number) => {
+                  const lines = text.slice(0, offset).split(/\r\n|\n|\r/);
+                  return {
+                    line: lines.length - 1,
+                    character: lines.at(-1)!.length,
+                  };
+                },
+              };
+            });
+            await activate(context);
+            mockWorkspace.workspaceFolders = [{ uri: uri(directory) }];
+            await scan();
+            openTextDocument.mockClear();
+            return {
+              keys: validate.mock.calls[0][1],
+              counts: placeholders.mock.calls[0][1],
+            };
+          }
+
+          it("未変更の Java を再解析せず、両言語の警告と未使用判定は再構築する", async () => {
+            const { parser } =
+              jest.requireActual<typeof import("@lezer/java")>("@lezer/java");
+            const parse = jest.spyOn(parser, "parse");
+            try {
+              const { keys, counts } = await start();
+              expect(parse).toHaveBeenCalledTimes(2);
+              expect(keys.get(uri(other))?.[0].message).toContain("OTHER");
+              const original = keys.get(uri(other));
+              parse.mockClear();
+              validate.mockClear();
+              placeholders.mockClear();
+              await scan();
+              expect(opened()).toEqual([]);
+              expect(parse).not.toHaveBeenCalled();
+              expect(validate).toHaveBeenCalledTimes(3);
+              expect(placeholders).toHaveBeenCalledTimes(3);
+              expect(keys.get(uri(other))).toEqual(original);
+              expect(keys.get(uri(other))).not.toBe(original);
+              expect(counts.get(uri(page))).toEqual([]);
+              expect(unused.get(file) ?? []).toEqual([]);
+            } finally {
+              parse.mockRestore();
+            }
+          });
+
+          it("他のファイルを参照しない Kotlin は再解析せず、編集したら解析し直す", async () => {
+            const { Parser } =
+              jest.requireActual<typeof import("web-tree-sitter")>(
+                "web-tree-sitter",
+              );
+            const parse = jest.spyOn(Parser.prototype, "parse");
+            try {
+              const { keys } = await start();
+              expect(parse).toHaveBeenCalledTimes(1);
+              parse.mockClear();
+              await scan();
+              expect(parse).not.toHaveBeenCalled();
+              fs.writeFileSync(
+                page,
+                code.get(page)!.replace("MSG001", "UNKNOWN"),
+              );
+              await scan();
+              expect(parse).toHaveBeenCalledTimes(1);
+              expect(keys.get(uri(page))?.[0].message).toContain("UNKNOWN");
+            } finally {
+              parse.mockRestore();
+            }
+          });
+
+          it.each([
+            "files.encoding",
+            "files.autoGuessEncoding",
+            "files.associations",
+          ])(
+            "%s の変更後は同じファイルでも VS Code の読み込み結果を使う",
+            async (setting) => {
+              const { keys } = await start();
+              onConfigChangeCb!({
+                affectsConfiguration: (name) => name === setting,
+              });
+              openTextDocument.mockImplementationOnce(async () =>
+                makeJavaDoc(
+                  main,
+                  () => 'messageSource.getMessage("NEW", null, locale);',
+                ),
+              );
+              await scan();
+              expect(opened()).toEqual([main, other, page]);
+              expect(keys.get(uri(main))?.[0].message).toContain("NEW");
+            },
+          );
+
+          it("定義ファイルを切り替えると再利用した Java と Kotlin の警告も更新する", async () => {
+            const { keys, counts } = await start();
+            const yaml = path.join(directory, "replacement.yaml");
+            fs.writeFileSync(
+              yaml,
+              "MSG001: Updated {0}\nOTHER: Other\nFREE: Free\n",
+            );
+            getConfiguration.mockReturnValue({
+              get: (name: string, fallback: unknown) =>
+                name === "propertyFileGlobs" ? ["replacement.yaml"] : fallback,
+            });
+            const find = findFiles.getMockImplementation()!;
+            findFiles.mockImplementation((glob) =>
+              glob === "replacement.yaml" ? [uri(yaml)] : find(glob),
+            );
+            await scan();
+            expect(opened()).toEqual([]);
+            expect(keys.get(uri(other))).toEqual([]);
+            for (const name of [main, page]) {
+              expect(counts.get(uri(name))?.[0].message).toContain(
+                "Placeholder count (1)",
+              );
+            }
+            expect(unused.get(yaml)?.map((d) => d.message)).toEqual([
+              expect.stringContaining("FREE"),
+            ]);
+          });
+
+          it.each(["java", "kt"])(
+            "監視通知のない同サイズの %s ファイル差し替えも検出し、変更分だけ読み直す",
+            async (ext) => {
+              const { keys } = await start();
+              const target = ext === "java" ? main : page;
+              const changed = code.get(target)!.replace("MSG001", "MSG002");
+              fs.writeFileSync(target + ".tmp", changed);
+              fs.renameSync(target + ".tmp", target);
+              await scan();
+              expect(opened()).toEqual([target]);
+              expect(keys.get(uri(target))?.[0].message).toContain("MSG002");
+              openTextDocument.mockClear();
+              await scan();
+              expect(opened()).toEqual([]);
+              expect(keys.get(uri(target))?.[0].message).toContain("MSG002");
+            },
+          );
+
+          it("未保存の編集を優先し、破棄後はディスクの本文に戻す", async () => {
+            const { keys } = await start();
+            const draft = {
+              ...makeJavaDoc(main, () =>
+                code.get(main)!.replace("MSG001", "DRAFT"),
+              ),
+              isDirty: true,
+              isClosed: false,
+            };
+            mockWorkspace.textDocuments = [draft];
+            await scan();
+            expect(opened()).toEqual([]);
+            expect(keys.get(uri(main))?.[0].message).toContain("DRAFT");
+            draft.isClosed = true;
+            await scan();
+            expect(opened()).toEqual([main]);
+            expect(keys.get(uri(main))).toEqual([]);
+          });
+
+          it("読み込み中に編集された文書はディスクの版として扱わない", async () => {
+            openTextDocument.mockImplementationOnce(async () => ({
+              ...makeJavaDoc(
+                main,
+                () => 'messageSource.getMessage("DRAFT", null, locale);',
+              ),
+              isDirty: true,
+            }));
+            const { keys } = await start();
+            expect(keys.get(uri(main))?.[0].message).toContain("DRAFT");
+            await scan();
+            expect(opened()).toEqual([main]);
+            expect(keys.get(uri(main))).toEqual([]);
+          });
+
+          it("Java の言語モードが変わると古い警告を外し、元に戻すと再検証する", async () => {
+            const { keys } = await start();
+            mockWorkspace.textDocuments = [
+              {
+                ...makeJavaDoc(other, () => code.get(other)!),
+                languageId: "plaintext",
+              },
+            ];
+            await scan();
+            expect(keys.get(uri(other))).toBeUndefined();
+            mockWorkspace.textDocuments = [];
+            await scan();
+            expect(opened()).toEqual([other]);
+            expect(keys.get(uri(other))?.[0].message).toContain("OTHER");
+          });
+
+          it("複数の改行形式とサロゲートペアを含む行でキーの警告範囲を保つ", async () => {
+            const prefix = '/* 🌸 */ messageSource.getMessage("';
+            code.set(
+              main,
+              "class A {\r\n  void f() {\r" +
+                prefix +
+                'BAD", null, locale);\n  }\n}',
+            );
+            const { keys } = await start();
+            await scan();
+            expect(keys.get(uri(main))?.[0].range).toMatchObject({
+              start: { line: 2, character: prefix.length },
+              end: { line: 2, character: prefix.length + 3 },
+            });
+          });
+
+          it("Kotlin の外部定数を追加・変更・削除すると未変更の参照元にも反映する", async () => {
+            const constants = path.join(path.dirname(page), "Keys.kt");
+            code.set(
+              page,
+              "package api\nfun show() = messageSource.getMessage(Keys.TITLE, null, locale)",
+            );
+            const { keys } = await start();
+            const declaration =
+              'package api\nobject Keys { const val TITLE = "MISSING" }';
+            code.set(constants, declaration);
+            fs.writeFileSync(constants, declaration);
+            await scan();
+            expect(opened()).toEqual([constants]);
+            expect(keys.get(uri(page))?.[0].message).toContain("MISSING");
+            fs.writeFileSync(
+              constants,
+              declaration.replace("MISSING", "OTHER_KEY"),
+            );
+            await scan();
+            expect(keys.get(uri(page))?.[0].message).toContain("OTHER_KEY");
+            code.delete(constants);
+            fs.unlinkSync(constants);
+            await scan();
+            expect(keys.get(uri(page))).toEqual([]);
+          });
+
+          it("推論に使う Java の呼び出し例が消えたら別ファイルの警告を取り消す", async () => {
+            code.set(main, 'class A { void f(Audit a){ a.write("MSG001"); } }');
+            code.set(
+              other,
+              'class B { void f(Audit a){ a.write("MSG999"); } }',
+            );
+            const { keys } = await start();
+            expect(keys.get(uri(other))?.[0].message).toContain("MSG999");
+            fs.writeFileSync(main, "class A {}");
+            await scan();
+            expect(opened()).toEqual([main]);
+            expect(keys.get(uri(other))).toEqual([]);
+          });
+
+          it("検索対象から外れた Java を再度検出したらディスクから読み直す", async () => {
+            const { keys } = await start();
+            const prior = code.get(other)!;
+            code.delete(other);
+            await scan();
+            expect(keys.get(uri(other))).toBeUndefined();
+            code.set(other, prior);
+            await scan();
+            expect(opened()).toEqual([other]);
+            expect(keys.get(uri(other))?.[0].message).toContain("OTHER");
+          });
+
+          it("ファイル情報の取得に失敗しても VS Code 経由で再検証する", async () => {
+            const { keys } = await start();
+            const stat = jest
+              .spyOn(utils, "diskRevision")
+              .mockImplementationOnce(() => {
+                throw new Error("EACCES");
+              });
+            try {
+              await scan();
+              expect(opened()).toEqual([main]);
+              expect(keys.get(uri(main))).toEqual([]);
+            } finally {
+              stat.mockRestore();
+            }
+          });
+
+          it.each(["java", "kt"])(
+            "同じサイズで上書きして更新時刻を戻した %s も変更分だけ再検証する",
+            async (ext) => {
+              const target = ext === "java" ? main : page;
+              const time = new Date("2024-01-01T00:00:00Z");
+              const { keys } = await start();
+              fs.utimesSync(target, time, time);
+              await scan();
+              openTextDocument.mockClear();
+              fs.writeFileSync(
+                target,
+                code.get(target)!.replace("MSG001", "NEW001"),
+              );
+              fs.utimesSync(target, time, time);
+              await scan();
+              expect(opened()).toEqual([target]);
+              expect(keys.get(uri(target))?.[0].message).toContain("NEW001");
+              openTextDocument.mockClear();
+              await scan();
+              expect(opened()).toEqual([]);
+              expect(keys.get(uri(target))?.[0].message).toContain("NEW001");
+            },
+          );
+
+          it("同一キーの配列・キャストした null・長さが不明な引数を Java の呼び出しごとに再検証する", async () => {
+            code.set(
+              main,
+              [
+                "class A { void show(Object[] args) {",
+                '  messageSource.getMessage("MSG001", new Object[]{a, b}, Locale.getDefault());',
+                '  messageSource.getMessage("MSG001", (Object[]) null, "default", locale);',
+                '  messageSource.getMessage("MSG001", args, locale);',
+                "}}",
+              ].join("\n"),
+            );
+            const { counts } = await start();
+            expect(counts.get(uri(main))).toMatchObject([
+              {
+                range: { start: { line: 1 } },
+                message: expect.stringContaining("provided argument count (2)"),
+              },
+            ]);
+            fs.writeFileSync(file, "MSG001=Message {0} {1}\n");
+            await scan();
+            expect(opened()).toEqual([]);
+            expect(counts.get(uri(main))).toMatchObject([
+              {
+                range: { start: { line: 2 } },
+                message: expect.stringContaining("provided argument count (0)"),
+              },
+            ]);
+          });
+
+          it("Java で直接取得と取得後に整形する呼び出しが混在しても引数の数を区別する", async () => {
+            code.set(
+              main,
+              [
+                "import java.text.MessageFormat;",
+                "class A { void run() {",
+                '  messageSource.getMessage("MSG001", null, locale);',
+                '  String template = messageSource.getMessage("MSG001", null, locale);',
+                "  MessageFormat.format(template, value);",
+                "}}",
+              ].join("\n"),
+            );
+            fs.writeFileSync(file, "MSG001=Message {0}\n");
+            const { counts } = await start();
+            await scan();
+            expect(opened()).toEqual([]);
+            expect(counts.get(uri(main))).toMatchObject([
+              {
+                range: { start: { line: 2 } },
+                message: expect.stringContaining("provided argument count (0)"),
+              },
+            ]);
+          });
+
+          it("Kotlin で名前付き引数の順序が異なってもキーの位置と引数の数を保持する", async () => {
+            code.set(
+              page,
+              [
+                "fun show() {",
+                '  messageSource.getMessage(locale = locale, /* values */ args = arrayOf(1), code = "MSG001")',
+                '  messageSource.getMessage(args = null, code = "UNKNOWN", locale = locale)',
+                "}",
+              ].join("\n"),
+            );
+            const { counts, keys } = await start();
+            expect(counts.get(uri(page))?.[0].message).toContain(
+              "provided argument count (1)",
+            );
+            fs.writeFileSync(file, "MSG001=Message {0}\n");
+            await scan();
+            expect(opened()).toEqual([]);
+            expect(counts.get(uri(page))).toEqual([]);
+            expect(keys.get(uri(page))).toMatchObject([
+              {
+                range: {
+                  start: {
+                    line: 2,
+                    character: code
+                      .get(page)!
+                      .split("\n")[2]
+                      .indexOf("UNKNOWN"),
+                  },
+                },
+                message: expect.stringContaining("UNKNOWN"),
+              },
+            ]);
+          });
+
+          it("保持上限を超えたファイルも検証し、他のソースの再利用を妨げない", async () => {
+            code.set(
+              main,
+              "/*" +
+                " ".repeat(4 * 1024 * 1024) +
+                "*/\n" +
+                'messageSource.getMessage("LARGE", null, locale);',
+            );
+            const { keys } = await start();
+            await scan();
+            expect(opened()).toEqual([main]);
+            expect(keys.get(uri(main))?.[0].message).toContain("LARGE");
+          });
+        });
+
         it.each(["properties", "yml", "yaml"])(
           "%s の文言だけを変更したときは Java と Kotlin を開き直さず、番号が変われば両方の診断を更新する",
           async (ext) => {
@@ -977,6 +1397,35 @@ describe("activate cache/index behavior (additional cases)", () => {
             expect.stringContaining("Undefined key detected: AUDIT999"),
             expect.stringContaining("Validation completed: 3 updated"),
           ]);
+        });
+
+        it("一括検証は通知前の YAML の変更だけを読み込み、編集中の properties は保持する", async () => {
+          const yaml = path.join(directory, "labels.yaml");
+          fs.writeFileSync(yaml, "OTHER: Text\n");
+          const { counts } = await index([file, yaml]);
+          const draft = propertiesDoc("MSG001=Preview {0}\n");
+          onChangeDocCb!({
+            document: draft,
+            contentChanges: [{ text: draft.getText() }],
+          });
+          fs.writeFileSync(yaml, "OTHER: Text {0} {1}\n");
+          await getCommandHandler(command)();
+          expect(utils.loadPropertyDefinitions).toHaveBeenCalledTimes(1);
+          expect(utils.loadPropertyDefinitions).toHaveBeenCalledWith(
+            expect.any(Array),
+            expect.anything(),
+            expect.objectContaining({ paths: new Set([yaml]) }),
+          );
+          expect(actualUtils.getPropertyValue("MSG001")).toBe("Preview {0}");
+          expect(counts.get({ fsPath: main } as Uri)?.[0].message).toContain(
+            "Placeholder count (1)",
+          );
+          expect(counts.get({ fsPath: other } as Uri)?.[0].message).toContain(
+            "Placeholder count (2)",
+          );
+          await watcher(yaml).onDidChange.mock.calls[0][0]({ fsPath: yaml });
+          await getCommandHandler(command)();
+          expect(utils.loadPropertyDefinitions).toHaveBeenCalledTimes(1);
         });
 
         it("次の一括検証で選択ファイルを取得し直し、Java と Kotlin の診断を更新する", async () => {

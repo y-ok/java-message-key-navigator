@@ -22,7 +22,11 @@ import {
 let propertyCache: Record<string, string> = Object.create(null);
 type MessageSnapshot = ReturnType<typeof parseMessageFile>;
 const cachedRanges = new WeakMap<MessageSnapshot, PropertyRanges>();
-const diskRevisions = new WeakMap<MessageSnapshot, string>();
+type DiskRevision = Pick<
+  fs.BigIntStats,
+  "dev" | "ino" | "size" | "mtimeNs" | "ctimeNs"
+>;
+const diskRevisions = new WeakMap<MessageSnapshot, DiskRevision>();
 let loadedFiles = new Map<string, MessageSnapshot>();
 let latestLoad: Promise<Map<vscode.Uri, PropertyRanges>>;
 let pendingPatterns: string | undefined;
@@ -354,15 +358,29 @@ async function resolvePropertyFiles(globs: string[]): Promise<vscode.Uri[]> {
 /**
  * Identifies a local revision across in-place writes and atomic replacement.
  *
- * @param file Absolute path of a selected message file.
+ * Reuses the previous identity on a match without formatting big integers
+ * or retaining the full Stats object for each source file.
+ *
+ * @param file Absolute path of a local file.
+ * @param previous Last revision read from this path, if available.
  */
-function diskRevision(file: string) {
+export function diskRevision(file: string, previous?: DiskRevision) {
   const info = fs.statSync(file, { bigint: true, throwIfNoEntry: false });
-  if (info) {
-    return [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(
-      ":",
-    );
+  if (!info) {
+    return;
   }
+  const { dev, ino, size, mtimeNs, ctimeNs } = info;
+  if (
+    previous &&
+    previous.mtimeNs === mtimeNs &&
+    previous.ctimeNs === ctimeNs &&
+    previous.size === size &&
+    previous.ino === ino &&
+    previous.dev === dev
+  ) {
+    return previous;
+  }
+  return { dev, ino, size, mtimeNs, ctimeNs };
 }
 
 /**
@@ -374,7 +392,7 @@ function diskRevision(file: string) {
 export function isCurrentMessageFile(file: string) {
   const snapshot = loadedFiles.get(file);
   const revision = snapshot && diskRevisions.get(snapshot);
-  return revision !== undefined && revision === diskRevision(file);
+  return revision !== undefined && revision === diskRevision(file, revision);
 }
 
 /**
@@ -455,14 +473,15 @@ function publishDefinitions(
     const { fsPath } = uri;
     let snapshot = loadedFiles.get(fsPath);
     if (!snapshot || !changed || changed.has(fsPath)) {
-      const revision = diskRevision(fsPath);
+      const previous = snapshot && diskRevisions.get(snapshot);
+      const revision = diskRevision(fsPath, previous);
       if (!revision) {
         continue;
       }
       // A new selection changes priority, but unaffected files retain their
       // parsed entries and ranges. Unsaved buffers take precedence over disk.
       const editor = open.get(fsPath);
-      if (!snapshot || editor || diskRevisions.get(snapshot) !== revision) {
+      if (!snapshot || editor || previous !== revision) {
         outputChannel.appendLine(`🔄 Loading properties: ${fsPath}`);
         snapshot = parseMessageFile(
           fsPath,
@@ -882,13 +901,16 @@ const excludedPath =
 
 /**
  * Checks workspace-relative paths so that parent folders cannot hide a
- * project. Ordinary Java paths need no workspace lookup.
+ * project. Ordinary source paths need no workspace lookup.
  *
  * @param filePath Absolute path or workspace-relative path.
  */
 export function isExcludedFile(filePath: string): boolean {
   const kotlin = filePath.endsWith(".kt");
-  if (!kotlin && !excludedPath.test(filePath)) {
+  if (
+    !excludedPath.test(filePath) &&
+    (!kotlin || !isGeneratedSource(filePath))
+  ) {
     return false;
   }
   const relative = sourcePath(filePath);

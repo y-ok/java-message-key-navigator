@@ -269,6 +269,21 @@ describe("validatePlaceholders", () => {
     assert.strictEqual(seen[0].length, 0);
   });
 
+  it("独自の2引数の getMessage と要素数が不明な配列を空配列と混同しない", async () => {
+    text = [
+      'messageSource.getMessage("MSG", locale);',
+      'messageSource.getMessage("UNKNOWN_SIZE", values, locale);',
+      'messageSource.getMessage("EMPTY", null, locale);',
+    ].join(" ");
+    getMessageValueForKey.mockResolvedValue("Hello {0}");
+
+    await validatePlaceholders(doc, collection);
+
+    expect(seen[0]).toHaveLength(1);
+    expect(seen[0][0].range.start.character).toBe(text.indexOf("EMPTY"));
+    expect(seen[0][0].message).toContain("provided argument count (0)");
+  });
+
   it("末尾の locale 引数はプレースホルダー引数として数えないこと", async () => {
     text = `messageSource.getMessage("MSG", new Object[] { "A", "B" }, Locale.JAPAN)`;
     getMessageValueForKey.mockResolvedValue("Hi {0} {1}");

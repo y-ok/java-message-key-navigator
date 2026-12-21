@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Node, Parser } from "web-tree-sitter";
 import { decodeJavaString, type KeyLiteral } from "./javaAst";
 import {
+  localFacts,
   lookup,
   parameter,
   textOutput,
@@ -10,26 +11,23 @@ import {
   type JavaFacts,
 } from "./javaFlow";
 import { stringArguments } from "./javaMessageApis";
-import type { KotlinCall } from "./source";
+import type { KotlinCall, ResolvedCall } from "./source";
 
 let parser: Parser;
-let loading: Promise<void> | undefined;
 
 /**
- * Instantiates the bundled Tree-sitter runtime once. Explicitly loading bytes
+ * Instantiates the bundled Tree-sitter runtime. Explicitly loading bytes
  * also works in extension hosts without a browser or network connection.
  */
-export function initialize() {
-  return (loading ??= (async () => {
-    const ts: typeof import("web-tree-sitter") = require("web-tree-sitter");
-    await ts.Parser.init();
-    const grammar = await readFile(
-      require.resolve("@lumis-sh/wasm-kotlin/tree-sitter-kotlin.wasm"),
-    );
-    const language = await ts.Language.load(grammar);
-    parser = new ts.Parser();
-    parser.setLanguage(language);
-  })());
+export async function initialize() {
+  const ts: typeof import("web-tree-sitter") = require("web-tree-sitter");
+  await ts.Parser.init();
+  const grammar = await readFile(
+    require.resolve("@lumis-sh/wasm-kotlin/tree-sitter-kotlin.wasm"),
+  );
+  const language = await ts.Language.load(grammar);
+  parser = new ts.Parser();
+  parser.setLanguage(language);
 }
 
 type Param = { name: string; rest: boolean; fallback: ArgumentCount };
@@ -52,7 +50,7 @@ type Attribute = {
 };
 type Argument = { label: string; expr: Node };
 type KotlinSyntax = {
-  calls: KotlinCall[];
+  calls: ResolvedCall[];
   attributes: Attribute[];
   dynamic: { prefix: string; suffix: string }[];
   facts: Omit<JavaFacts, "argumentsOf">;
@@ -71,6 +69,23 @@ export class KotlinIndex {
   private symbols = new Map<string, Map<string, SymbolValue>>();
   private readers = new Map<string, Set<string>>();
   private last?: { path: string; source: string; result: KotlinSyntax };
+
+  /**
+   * Primes the scan with facts from the same immutable source. An external
+   * lookup, even an unsuccessful one, must be resolved against the new index.
+   *
+   * @param path Source path for the current validation.
+   * @param source Text of the snapshot being validated.
+   * @param local Previous self-contained result for this snapshot.
+   */
+  localSyntax(path: string, source: string, local?: KotlinSyntax) {
+    if (local) {
+      this.last = { path, source, result: local };
+      return local;
+    }
+    const result = this.read(path, source);
+    return result.reads.size ? undefined : result;
+  }
 
   /**
    * Parses an editor snapshot without publishing incomplete completion text.
@@ -118,11 +133,15 @@ export class KotlinIndex {
       }
       this.files.delete(path);
     }
-    const names = new Set(previous?.exports.keys());
+    // The first visit can iterate exports directly. Only edits need the
+    // union of previous and current names to discover removals.
+    const names = previous && new Set(previous.exports.keys());
     if (next) {
       this.files.set(path, { exports: next.exports, reads: next.reads });
-      for (const name of next.exports.keys()) {
-        names.add(name);
+      if (names) {
+        for (const name of next.exports.keys()) {
+          names.add(name);
+        }
       }
       for (const symbol of next.reads) {
         const readers = this.readers.get(symbol) ?? new Set();
@@ -130,9 +149,9 @@ export class KotlinIndex {
         this.readers.set(symbol, readers);
       }
     }
-    for (const name of names) {
+    for (const name of names ?? (next ? next.exports.keys() : [])) {
       const value = next ? next.exports.get(name) : undefined;
-      if (isDeepStrictEqual(previous?.exports.get(name), value)) {
+      if (previous && isDeepStrictEqual(previous.exports.get(name), value)) {
         continue;
       }
       const definitions = this.symbols.get(name) ?? new Map();
@@ -173,13 +192,22 @@ function expressions(source: string) {
   };
   const variable = (name: string, pos: number) =>
     names.get(name)?.find((b) => b.start <= pos && pos < b.end);
-  const argsOf = (list: Node) =>
-    list.namedChildren
-      .filter((c) => c.type === "value_argument" && c.childCount)
-      .map((n) => {
-        const label = n.children.find((c) => c.type === "=");
-        return { label: label ? text(n.firstChild!) : "", expr: n.lastChild! };
+  const argsOf = (list: Node) => {
+    const args: Argument[] = [];
+    for (const node of list.namedChildren) {
+      // Tree-sitter caches the child list, including for incomplete arguments.
+      if (node.type !== "value_argument" || !node.children.length) {
+        continue;
+      }
+      const parts = node.children;
+      const named = parts.length > 1 && parts.some((c) => c.type === "=");
+      args.push({
+        label: named ? text(parts[0]) : "",
+        expr: parts[parts.length - 1],
       });
+    }
+    return args;
+  };
   const extent = (expr: Node): ArgumentCount => {
     if (expr.type === "null") {
       return 0;
@@ -212,13 +240,16 @@ function expressions(source: string) {
         return left + right;
       }
     }
+    if (node.type !== "string_literal") {
+      return;
+    }
+    const raw = text(node);
     if (
-      node.type !== "string_literal" ||
+      raw.includes("$") &&
       node.namedChildren.some((n) => n.type.startsWith("interpolated_"))
     ) {
       return;
     }
-    const raw = text(node);
     return raw.startsWith('"""')
       ? raw.slice(3, -3)
       : decodeJavaString(raw.slice(1, -1));
@@ -601,7 +632,6 @@ function analyze(
       continue;
     }
     const bundle = name === "getString" && owner === "java.util.ResourceBundle";
-    const values = args.map((a) => a.expr);
     const stream = /^(?:java\.lang\.)?System\.(?:out|err)$/.test(receiver);
     const logger = /^(?:org\.slf4j|org\.apache\.logging\.log4j)\.Logger$/.test(
       owner,
@@ -616,6 +646,7 @@ function analyze(
       ) {
         continue;
       }
+      const values = args.map((a) => a.expr);
       const format = staticString(values[0]);
       const output =
         format === undefined
@@ -631,12 +662,33 @@ function analyze(
       }
       continue;
     }
-    const signature =
-      spring || bundle
-        ? undefined
-        : receiver
-          ? find(owner + "#" + name)
-          : resolveName(name, owner);
+    // Standard lookups never forward the other arguments to a wrapper.
+    // Keep just the key and count, including symbolic counts on outgoing edges.
+    const formatted = formats.get(node.startIndex) ?? "unknown";
+    if (spring || bundle) {
+      const code = spring ? args.find((a) => a.label === "code") : undefined;
+      const arg = (code ?? args[0]).expr;
+      const array = args.find((a) => a.label === "args") ?? args[1];
+      const count = spring && array ? extent(array.expr) : formatted;
+      const key = keyOf(arg, scope, true);
+      result.calls.push({
+        target,
+        key,
+        spring: true,
+        supplied: typeof count === "number" ? count : "unknown",
+      });
+      if (!key) {
+        const origin = originOf(arg, scope);
+        if (origin) {
+          facts.edges.push([lookup, origin, count]);
+        }
+      }
+      continue;
+    }
+    const values = args.map((a) => a.expr);
+    const signature = receiver
+      ? find(owner + "#" + name)
+      : resolveName(name, owner);
     const method =
       signature && typeof signature === "object" && "params" in signature
         ? signature
@@ -645,17 +697,7 @@ function analyze(
     const indexes = args.map(({ label }, i) =>
       label && params ? params.findIndex((p) => p.name === label) : i,
     );
-    const keyIndex = spring
-      ? Math.max(
-          0,
-          args.findIndex((a) => a.label === "code"),
-        )
-      : indexes.indexOf(0);
-    const array = args.find((a) => a.label === "args") ?? args[1];
-    const count =
-      spring && array
-        ? extent(array.expr)
-        : (formats.get(node.startIndex) ?? "unknown");
+    const keyIndex = indexes.indexOf(0);
     const bindings = params
       ? params.map((p, i) => {
           const actual = args.filter(
@@ -671,12 +713,12 @@ function analyze(
       params?.length === 2 && params[1].rest ? "*" : bindings.length;
     const call: KotlinCall = {
       target,
-      spring: spring || bundle,
+      spring: false,
       bindings,
       supplied:
-        typeof count === "number"
-          ? count
-          : spring || bundle || method
+        typeof formatted === "number"
+          ? formatted
+          : method
             ? "unknown"
             : args.length - 1,
     };
@@ -685,29 +727,23 @@ function analyze(
       owner = method.owner;
     }
     for (const [i, arg] of values.entries()) {
-      if (call.spring && i !== keyIndex) {
-        continue;
-      }
       const key = keyOf(arg, scope, i === keyIndex);
-      const slot = call.spring
-        ? lookup
-        : parameter(owner, method?.name ?? name, arity, indexes[i]);
+      const slot = parameter(owner, method?.name ?? name, arity, indexes[i]);
       if (key) {
         if (i === keyIndex) {
           call.key = key;
         }
-        if (!call.spring) {
-          facts.references.push({ slot, key, call });
-        }
+        facts.references.push({ slot, key, call });
       } else {
         const origin = originOf(arg, scope);
         if (origin) {
-          facts.edges.push(
-            call.spring ? [lookup, origin, count] : [slot, origin, ...bindings],
-          );
+          facts.edges.push([slot, origin, ...bindings]);
         }
       }
     }
+  }
+  if (!facts.edges.length && !facts.references.length && !facts.imports.size) {
+    result.facts = localFacts;
   }
   return result;
 }

@@ -45,7 +45,7 @@ export type JavaFacts = {
   edges: Edge[];
   references: Reference[];
   imports: Set<string>;
-  argumentsOf: (call: JavaCall) => ArgumentCount[];
+  argumentsOf?: (call: JavaCall) => ArgumentCount[];
 };
 
 /**
@@ -83,6 +83,12 @@ function enclosing(node: SyntaxNode, kind: string) {
   return null;
 }
 
+// Local lookups contribute no edges or references to the workspace graph.
+export const localFacts: JavaFacts = {
+  edges: [],
+  references: [],
+  imports: new Set(),
+};
 const factsByTree = new WeakMap<object, JavaFacts>();
 
 /**
@@ -94,6 +100,9 @@ const factsByTree = new WeakMap<object, JavaFacts>();
  */
 export function javaFacts(source: string): JavaFacts {
   const ast = parseJava(source);
+  if (!("root" in ast)) {
+    return localFacts;
+  }
   const cached = factsByTree.get(ast);
   if (cached) {
     return cached;
@@ -271,11 +280,12 @@ export function javaFacts(source: string): JavaFacts {
     // A single scalar literal passed to a varargs method supplies one value.
     return node.name.endsWith("Literal") ? 1 : "unknown";
   };
+  const argumentsOf = (call: JavaCall) => call.args.map(argumentCount);
   const facts: JavaFacts = {
     edges: [],
     references: [],
     imports: new Set(),
-    argumentsOf: (call) => call.args.map(argumentCount),
+    argumentsOf,
   };
   factsByTree.set(ast, facts);
   const fromExpression = (expression: SyntaxNode) => {
@@ -423,7 +433,7 @@ export function javaFacts(source: string): JavaFacts {
       }
       const origin = fromExpression(arg);
       if (origin) {
-        bindings ??= facts.argumentsOf(call);
+        bindings ??= argumentsOf(call);
         facts.edges.push([slot, origin, ...bindings]);
       }
     }

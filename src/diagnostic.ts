@@ -1,11 +1,18 @@
 import type { SyntaxNode } from "@lezer/common";
 import * as vscode from "vscode";
 import { inferMethodPatterns, type ValidationTargets } from "./inference";
-import { elements, parseJava, type JavaCall, type KeyLiteral } from "./javaAst";
+import {
+  elements,
+  isNullArgument,
+  parseJava,
+  springArgumentArray,
+  type JavaCall,
+  type KeyLiteral,
+} from "./javaAst";
 import { placeholderIndices } from "./placeholders";
 import { projectFlow, type PlaceholderUse } from "./projectFlow";
 import { propertyKeyIndex } from "./propertyKeyIndex";
-import { isSource, prepareKotlin } from "./source";
+import { isSource, prepareKotlin, type SourceDocument } from "./source";
 import { getAllPropertyKeys, getMessageValueForKey } from "./utils";
 
 /**
@@ -18,7 +25,7 @@ import { getAllPropertyKeys, getMessageValueForKey } from "./utils";
  * @param inference Targets already inferred for this document and key index.
  */
 export async function validatePlaceholders(
-  document: vscode.TextDocument,
+  document: SourceDocument,
   collection: vscode.DiagnosticCollection,
   inference?: ValidationTargets,
 ) {
@@ -153,16 +160,15 @@ async function countArguments(
   isThrowable: (call: JavaCall, last: SyntaxNode) => Promise<boolean>,
   text: string,
   call: JavaCall,
-  returns: Map<string, number>,
+  returns: Map<string, number> | undefined,
   expected: number,
 ): Promise<number | undefined> {
   const source = (node: SyntaxNode) => text.slice(node.from, node.to);
   const isJoin = (node: SyntaxNode) =>
     node.name === "MethodInvocation" &&
     source(node.getChild("MethodName")!) === "join";
-  const spring =
-    call.spring && (call.args.length === 3 || call.args.length === 4);
-  const args = spring ? [call.args[1]] : call.args.slice(1);
+  const spring = springArgumentArray(call);
+  const args = spring ? [spring] : call.args.slice(1);
 
   if (
     !spring &&
@@ -196,10 +202,7 @@ async function countArguments(
     return args.length;
   }
   const arg = args[0];
-  if (
-    arg.name === "null" ||
-    (arg.name === "CastExpression" && arg.getChild("null"))
-  ) {
+  if (isNullArgument(arg)) {
     return 0;
   }
   const initializer = arg.getChild("ArrayInitializer");
@@ -216,7 +219,7 @@ async function countArguments(
     }
     const name = source(arg.getChild("MethodName")!);
     const arity = elements(arg.getChild("ArgumentList")!).length;
-    return returns.get(name + "/" + arity) ?? (spring ? undefined : arity);
+    return returns?.get(name + "/" + arity) ?? (spring ? undefined : arity);
   }
   // A variable holding a Spring argument array has no statically known length.
   return spring ? undefined : 1;
@@ -270,7 +273,7 @@ class ThrowableResolver {
    * @param text Source matching the syntax tree offsets.
    */
   constructor(
-    private readonly document: vscode.TextDocument,
+    private readonly document: SourceDocument,
     private readonly text: string,
   ) {}
 

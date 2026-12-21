@@ -29,7 +29,9 @@ import {
   relativeSourcePath,
   sourceExcludes,
   sourcePath,
+  type SourceDocument,
 } from "./source";
+import { SourceCache, SourceSnapshot } from "./sourceCache";
 import { affectsUnusedKeys, manageIgnoredKeys } from "./unusedKeySettings";
 import { UnusedMessageKeys } from "./unusedMessageKeys";
 import {
@@ -231,6 +233,7 @@ export async function activate(
   let jars: string[] | undefined;
   outputChannel.appendLine("✅ Java Message Key Navigator is now active");
 
+  const sources = new SourceCache();
   const sourceValidationCache = new Map<
     string,
     {
@@ -296,9 +299,13 @@ export async function activate(
   const refreshProperties = async (paths?: Set<string>) => {
     const propertyFileGlobs = getPropertyFileGlobs();
     const nextSignature = toGlobSignature(propertyFileGlobs);
-    if (propertyCacheDirty || propertyGlobSignature !== nextSignature) {
+    if (
+      propertyCacheDirty ||
+      paths?.size ||
+      propertyGlobSignature !== nextSignature
+    ) {
       const refreshed =
-        paths && propertyGlobSignature === nextSignature
+        paths?.size && propertyGlobSignature === nextSignature
           ? await loadPropertyDefinitions(
               propertyFileGlobs,
               duplicateDiagnostics,
@@ -331,11 +338,15 @@ export async function activate(
    * @param batchGlobs Patterns already loaded for a workspace validation.
    */
   const validateSourceDocument = async (
-    document: vscode.TextDocument,
+    document: SourceDocument,
     force = false,
     batchGlobs?: string[],
   ): Promise<boolean> => {
-    if (!isSource(document) || isExcludedFile(document.uri.fsPath)) {
+    // Workspace snapshots have already passed both checks during discovery.
+    if (
+      !(document instanceof SourceSnapshot) &&
+      (!isSource(document) || isExcludedFile(document.uri.fsPath))
+    ) {
       return false;
     }
 
@@ -356,6 +367,9 @@ export async function activate(
     }
     if (cacheKey.endsWith(".kt")) {
       await prepareKotlin();
+    }
+    if (document instanceof SourceSnapshot) {
+      document.prepareSyntax();
     }
     projectFlow.update(cacheKey, text);
     if (!force && projectFlow.pending) {
@@ -435,7 +449,7 @@ export async function activate(
    */
   const refreshFlows = async (
     current?: string,
-    opened?: Map<string, vscode.TextDocument>,
+    opened?: Map<string, SourceDocument>,
     batchGlobs?: string[],
   ): Promise<void> => {
     // A newly resolved Kotlin signature can change the bindings of a
@@ -472,9 +486,20 @@ export async function activate(
     projectFlow.reset();
     jars = undefined;
 
-    const propertyFileGlobs = await refreshProperties();
+    // An external edit can precede its watcher event. Refresh only changed
+    // definitions and keep unsaved message buffers authoritative.
+    const changed = new Set<string>();
+    if (!propertyCacheDirty) {
+      for (const path of selectedFiles.keys()) {
+        if (!editedMessages.has(path) && !isCurrentMessageFile(path)) {
+          changed.add(path);
+        }
+      }
+    }
+    const propertyFileGlobs = await refreshProperties(changed);
 
     if (!propertyFileGlobs.length) {
+      sources.clear();
       sourceValidationCache.clear();
       return { checked: 0, skipped: 0, total: 0 };
     }
@@ -500,7 +525,12 @@ export async function activate(
     }
 
     const found = new Set<string>();
-    const opened = new Map<string, vscode.TextDocument>();
+    const opened = new Map<string, SourceDocument>();
+    const editors = new Map(
+      (vscode.workspace.textDocuments ?? [])
+        .filter((doc) => doc.uri.scheme === "file")
+        .map((doc) => [doc.uri.fsPath, doc]),
+    );
     let checked = 0;
     let skipped = 0;
 
@@ -517,7 +547,7 @@ export async function activate(
       }
       found.add(file.fsPath);
       try {
-        const document = await vscode.workspace.openTextDocument(file);
+        const document = await sources.read(file, editors.get(file.fsPath));
         const updated = await validateSourceDocument(
           document,
           true,
@@ -535,6 +565,7 @@ export async function activate(
           skipped++;
         }
       } catch (err) {
+        sources.delete(file.fsPath);
         outputChannel.appendLine(
           `[Error] Failed to validate ${file.fsPath}: ${err}`,
         );
@@ -545,6 +576,7 @@ export async function activate(
       if (found.has(cachedPath)) {
         continue;
       }
+      sources.delete(cachedPath);
       sourceValidationCache.delete(cachedPath);
       const staleUri = vscode.Uri.file(cachedPath);
       clearDiagnosticsForUri(staleUri);
@@ -933,6 +965,14 @@ export async function activate(
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
+      // VS Code can decode the same bytes differently after a settings change.
+      if (
+        e.affectsConfiguration("files.encoding") ||
+        e.affectsConfiguration("files.autoGuessEncoding") ||
+        e.affectsConfiguration("files.associations")
+      ) {
+        sources.clear();
+      }
       const affectsPropertyGlobs = e.affectsConfiguration(
         "java-message-key-navigator.propertyFileGlobs",
       );
@@ -958,6 +998,7 @@ export async function activate(
   for (const pattern of [JAVA_INCLUDE_PATTERN, KOTLIN_PATTERN]) {
     const sourceFiles = vscode.workspace.createFileSystemWatcher(pattern);
     const refresh = (uri: vscode.Uri, created: boolean) => {
+      sources.delete(uri.fsPath);
       if (pattern === KOTLIN_PATTERN) {
         if (isGeneratedSource(sourcePath(uri.fsPath))) {
           return;
@@ -986,6 +1027,7 @@ export async function activate(
           unused.updateSource(uri.fsPath);
         }
         const cacheKey = uri.fsPath;
+        sources.delete(cacheKey);
         sourceValidationCache.delete(cacheKey);
         clearValidationTimer(uri);
         clearDiagnosticsForUri(uri);

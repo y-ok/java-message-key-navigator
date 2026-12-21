@@ -1719,6 +1719,45 @@ AAArKyy5AAcBAAEBuQANBABXKyy5ABMBAC0BuQANBABXGQQsuQAWAQAttgAZsQAAAAAAAA==
   });
 });
 
+describe("Kotlin 解析の初期化", () => {
+  it("Java だけでは初期化せず、並行する Kotlin の検証と再走査で初期化を一度だけ行う", async () => {
+    await jest.isolateModulesAsync(async () => {
+      const kotlin = await import("../src/kotlin");
+      const runtime = await import("../src/kotlinRuntime");
+      const initialize = jest.spyOn(kotlin, "initialize");
+      const createIndex = jest.spyOn(runtime, "createKotlinIndex");
+      const { prepareKotlin } = await import("../src/source");
+      const { ProjectFlow } = await import("../src/projectFlow");
+      const flow = new ProjectFlow();
+      try {
+        flow.update("App.java", 'class App { void run() { log("JAVA"); } }');
+        expect(initialize).not.toHaveBeenCalled();
+        expect(createIndex).not.toHaveBeenCalled();
+
+        await Promise.all([prepareKotlin(), prepareKotlin()]);
+        const source =
+          'fun show() = messageSource.getMessage("welcome", null, locale)';
+        flow.update("App.kt", source);
+        expect(flow.syntax(source, "App.kt").calls[0].key?.value).toBe(
+          "welcome",
+        );
+        flow.update("Page.kt", source);
+        expect(createIndex).toHaveBeenCalledTimes(1);
+        flow.reset();
+        await prepareKotlin();
+        expect(flow.syntax(source, "Page.kt").calls[0].key?.value).toBe(
+          "welcome",
+        );
+        expect(initialize).toHaveBeenCalledTimes(1);
+        expect(createIndex).toHaveBeenCalledTimes(2);
+      } finally {
+        createIndex.mockRestore();
+        initialize.mockRestore();
+      }
+    });
+  });
+});
+
 describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診断", () => {
   let directory: string;
   beforeAll(async () => {
@@ -1972,6 +2011,25 @@ describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診
       ["missing", 1, expect.stringContaining("Undefined")],
     ]);
   });
+  it("一括検証をやり直したら前回の Kotlin 定数を引き継がず、新しい定義で診断する", async () => {
+    const source =
+      "package api\nfun show() = messageSource.getMessage(Keys.TITLE, null, locale)";
+    const keys = 'package api\nobject Keys { const val TITLE = "welcome" }';
+    projectFlow.update("Keys.kt", keys);
+    expect(await diagnose(source)).toEqual([
+      ["Keys.TITLE", 0, expect.stringContaining("provided argument count (0)")],
+    ]);
+
+    projectFlow.reset();
+    expect(await diagnose(source)).toEqual([]);
+    projectFlow.update("Keys.kt", keys.replace("welcome", "order.done"));
+    expect(await diagnose(source)).toEqual([]);
+    projectFlow.update("Keys.kt", keys.replace("welcome", "missing"));
+    expect(await diagnose(source)).toEqual([
+      ["Keys.TITLE", 1, expect.stringContaining("missing")],
+    ]);
+  });
+
   it("定数を後から読み込んだ場合と変更・削除した場合に参照元だけを再評価する", async () => {
     const app =
       "package api\nfun render() = messageSource.getMessage(Keys.WELCOME, null, locale)";
@@ -2084,6 +2142,19 @@ describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診
       "}",
     ].join("\n");
     expect(await diagnose(source)).toEqual([]);
+  });
+
+  it("独自の取得関数が返す Kotlin の文言を MessageFormat で整形する引数を検証する", async () => {
+    const source = [
+      "import java.text.MessageFormat",
+      "fun show() {",
+      '  MessageFormat.format(labels.text("welcome"), user)',
+      '  MessageFormat.format(labels.text("PLF2065"), user, id)',
+      "}",
+    ].join("\n");
+    expect(await diagnose(source)).toEqual([
+      ["PLF2065", 0, expect.stringContaining("provided argument count (2)")],
+    ]);
   });
 
   it("ResourceBundle のメッセージを整形する場合に限って引数の個数を検証する", async () => {

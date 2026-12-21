@@ -6,10 +6,12 @@ import {
   textOutput,
   type ArgumentCount,
   type Edge,
+  type JavaFacts,
   type Reference,
 } from "./javaFlow";
 import type { KotlinIndex } from "./kotlin";
-import type { SourceCall } from "./source";
+import { createKotlinIndex } from "./kotlinRuntime";
+import type { ResolvedCall, SourceCall } from "./source";
 
 type Summary = {
   edges: Edge[];
@@ -24,7 +26,7 @@ type Rule =
 export type PlaceholderUse = number | "unknown" | "unexpanded";
 
 type Matches = {
-  calls: Map<SourceCall, Reference[]>;
+  calls: Map<SourceCall | ResolvedCall, Reference[]>;
   starts: Set<number>;
   counts: Map<number, PlaceholderUse>;
 };
@@ -146,9 +148,11 @@ export class ProjectFlow {
       : parseJava(source);
   }
 
+  /**
+   * Creates an index only when a scan encounters Kotlin for the first time.
+   */
   get kotlinIndex(): KotlinIndex {
-    const { KotlinIndex }: typeof import("./kotlin") = require("./kotlin");
-    return (this.kotlin ??= new KotlinIndex());
+    return (this.kotlin ??= createKotlinIndex());
   }
 
   private files = new Map<string, Summary>();
@@ -204,14 +208,14 @@ export class ProjectFlow {
    * @param source Updated source, omitted when the file has been deleted.
    */
   update(path: string, source?: string) {
-    const kotlin = path.endsWith(".kt");
+    const kotlin = path.endsWith(".kt") ? this.kotlinIndex : undefined;
     if (kotlin) {
-      this.kotlinIndex.update(path, source);
-      this.dirty ||= this.kotlinIndex.affected.size > 0;
+      kotlin.update(path, source);
+      this.dirty ||= kotlin.affected.size > 0;
     }
     if (source) {
       const { references, edges, imports } = kotlin
-        ? this.kotlinIndex.read(path, source).facts
+        ? kotlin.read(path, source).facts
         : javaFacts(source);
       if (references.length || edges.length) {
         const uses = references.map(({ slot, key }): [string, string] => [
@@ -334,7 +338,7 @@ export class ProjectFlow {
     ) {
       return;
     }
-    const facts = path.endsWith(".kt")
+    const facts: JavaFacts = path.endsWith(".kt")
       ? this.kotlinIndex.read(path, source).facts
       : javaFacts(source);
     const cached = this.matches.get(facts);
@@ -367,7 +371,7 @@ export class ProjectFlow {
               count,
               "bindings" in ref.call
                 ? ref.call.bindings
-                : javaFacts(source).argumentsOf(ref.call),
+                : facts.argumentsOf!(ref.call),
             );
           }
           // A wrapper can return a template. Only defer to MessageFormat

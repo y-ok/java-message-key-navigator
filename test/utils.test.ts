@@ -432,6 +432,32 @@ describe("utils.ts", () => {
   });
 
   describe("isExcludedFile", () => {
+    it("Kotlin の通常パスはワークスペースに問い合わせず、生成先は相対パスで判断する", () => {
+      const workspace = vscode.workspace as any;
+      const root = "/home/dev/project";
+      const relative = jest.fn((uri: vscode.Uri) =>
+        path.relative(root, uri.fsPath),
+      );
+      workspace.workspaceFolders = [{ uri: vscode.Uri.file(root) }];
+      workspace.asRelativePath = relative;
+      try {
+        expect(
+          isExcludedFile(root + "/src/main/kotlin/generatedApi/Test.kt"),
+        ).toBe(false);
+        expect(isExcludedFile(root + "/src/main/kotlin/xgradle/Test.kt")).toBe(
+          false,
+        );
+        expect(relative).not.toHaveBeenCalled();
+        expect(isExcludedFile(root + "/generated-sources/model/Test.kt")).toBe(
+          true,
+        );
+        expect(isExcludedFile(root + "/.gradle/cache/Test.kt")).toBe(true);
+      } finally {
+        delete workspace.workspaceFolders;
+        delete workspace.asRelativePath;
+      }
+    });
+
     it("Kotlin は生成コードを除外し、通常のソースを対象にする", () => {
       expect(isExcludedFile("C:\\app\\generated\\Page.kt")).toBe(true);
       expect(isExcludedFile("/module/src/main/kotlin/Service.kt")).toBe(false);

@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { messageKeys, type ValidationTargets } from "./inference";
 import { outputChannel } from "./outputChannel";
-import { prepareKotlin } from "./source";
+import { prepareKotlin, type SourceDocument } from "./source";
 import {
   getCustomPatterns,
   hasInvalidMessageFile,
@@ -29,7 +29,7 @@ export function undefinedKeyMessage(key: string) {
  * @returns Undefined-key warnings, including ones temporarily hidden by invalid YAML.
  */
 export async function validateProperties(
-  document: vscode.TextDocument,
+  document: SourceDocument,
   diagnostics: vscode.DiagnosticCollection,
   customGlobs: string[] = [],
   options: {
