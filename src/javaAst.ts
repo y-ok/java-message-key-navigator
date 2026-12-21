@@ -60,6 +60,10 @@ export interface JavaAst {
    */
   assignments: SyntaxNode[];
   /**
+   * Class and interface constants potentially referenced by another file.
+   */
+  fields?: SyntaxNode[];
+  /**
    * Invocations with a closing parenthesis, including nested helper calls.
    */
   calls: JavaCall[];
@@ -406,6 +410,18 @@ function buildJavaAst(source: string): JavaAst | LocalSyntax {
   tree.iterate({
     enter(ref) {
       switch (ref.name) {
+        case "FieldDeclaration":
+        case "ConstantDeclaration": {
+          const field = ref.node;
+          const modifiers = field.getChild("Modifiers");
+          if (
+            field.name === "ConstantDeclaration" ||
+            (modifiers?.getChild("static") && modifiers.getChild("final"))
+          ) {
+            (ast.fields ??= []).push(field);
+          }
+          break;
+        }
         case "AssignmentExpression":
           ast.assignments.push(ref.node.firstChild!);
           break;
@@ -456,7 +472,7 @@ function buildJavaAst(source: string): JavaAst | LocalSyntax {
  * @param ast Invocations and attributes extracted from the complete tree.
  */
 function compactSyntax(source: string, ast: JavaAst): JavaAst | LocalSyntax {
-  if (ast.attributes.length || source.includes("MessageFormat")) {
+  if (ast.fields || ast.attributes.length || source.includes("MessageFormat")) {
     return ast;
   }
   const calls: ResolvedCall[] = [];

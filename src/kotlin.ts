@@ -40,6 +40,8 @@ type Binding = {
   end: number;
   type: string;
   origin?: string;
+  local?: boolean;
+  values?: { start: number; value: string }[];
   count: ArgumentCount;
 };
 type Attribute = {
@@ -297,7 +299,7 @@ function declarations(
   result: KotlinSyntax,
   reader: ReturnType<typeof expressions>,
 ) {
-  const { text, child, register, extent, staticString } = reader;
+  const { text, child, register, variable, extent, staticString } = reader;
   const { facts, exports: symbols } = result;
   const nodes = root.descendantsOfType([
     "package_header",
@@ -306,6 +308,7 @@ function declarations(
     "object_declaration",
     "function_declaration",
     "property_declaration",
+    "assignment",
     "call_expression",
     "annotation",
   ]);
@@ -409,6 +412,12 @@ function declarations(
                 : 1,
         });
       }
+    } else if (kind === "assignment") {
+      const binding = variable(text(node.firstNamedChild!), node.startIndex);
+      const value = staticString(node.lastNamedChild!);
+      if (binding && value !== undefined) {
+        (binding.values ??= []).push({ start: node.endIndex, value });
+      }
     } else if (kind === "property_declaration") {
       const decl = child(node, "variable_declaration");
       if (!decl) {
@@ -426,9 +435,14 @@ function declarations(
         : (inferred?.[1] ?? inferred?.[2] ?? "");
       const fixed = child(node, "binding_pattern_kind")!;
       const stable = text(fixed) === "val";
+      const literal = staticString(value);
+      const local = !!scope.method;
+      const start = local ? node.endIndex : scope.start;
       register(name, {
-        start: scope.method ? node.endIndex : scope.start,
-        end: scope.end,
+        start,
+        end: local ? node.parent!.endIndex : scope.end,
+        local,
+        values: literal === undefined ? undefined : [{ start, value: literal }],
         type,
         count: stable ? extent(value) : "unknown",
       });
@@ -437,7 +451,6 @@ function declarations(
         node.firstNamedChild!.type === "modifiers" &&
         /\bconst\b/.test(text(node.firstNamedChild!))
       ) {
-        const literal = staticString(value);
         if (literal !== undefined) {
           define(scope.owner + "#" + name, literal);
         }
@@ -514,11 +527,19 @@ function analyze(
       expr.type === "simple_identifier" ||
       expr.type === "navigation_expression"
     ) {
-      const constant = resolveName(raw, scope.owner);
-      if (
-        typeof constant === "string" &&
-        !variable(raw, expr.startIndex)?.origin
-      ) {
+      const binding = variable(raw, expr.startIndex);
+      if (track && binding?.values) {
+        for (const candidate of binding.values) {
+          if (candidate.start <= expr.startIndex) {
+            (facts.possibleKeys ??= new Set()).add(candidate.value);
+          }
+        }
+      }
+      // A local declaration shadows an exported constant of the same name.
+      const constant = binding?.local
+        ? undefined
+        : resolveName(raw, scope.owner);
+      if (typeof constant === "string" && !binding?.origin) {
         value = constant;
       }
     }
@@ -742,7 +763,12 @@ function analyze(
       }
     }
   }
-  if (!facts.edges.length && !facts.references.length && !facts.imports.size) {
+  if (
+    !facts.possibleKeys &&
+    !facts.edges.length &&
+    !facts.references.length &&
+    !facts.imports.size
+  ) {
     result.facts = localFacts;
   }
   return result;

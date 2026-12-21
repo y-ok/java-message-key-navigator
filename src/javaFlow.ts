@@ -41,7 +41,17 @@ export type Reference = {
    */
   formatCount?: ArgumentCount;
 };
+export type ConstantReferences = {
+  definitions: Map<string, string>;
+  reads: Set<string>;
+};
 export type JavaFacts = {
+  /**
+   * Possible values for unused-key checks only. They have no literal range
+   * at the call site and must not produce replacement edits there.
+   */
+  possibleKeys?: Set<string>;
+  constants?: ConstantReferences;
   edges: Edge[];
   references: Reference[];
   imports: Set<string>;
@@ -112,11 +122,13 @@ export function javaFacts(source: string): JavaFacts {
   const pkg = ast.root.getChild("PackageDeclaration");
   const prefix = pkg ? text(pkg).slice(7, -1).trim() + "." : "";
   const imports = new Map<string, string>();
+  const staticImports = new Map<string, string>();
   for (const imp of ast.root.getChildren("ImportDeclaration")) {
     const type = imp.getChild("ScopedIdentifier");
-    if (type && !imp.getChild("Asterisk") && !imp.getChild("static")) {
+    if (type && !imp.getChild("Asterisk")) {
       const path = text(type);
-      imports.set(path.split(".").pop()!, path);
+      const names = imp.getChild("static") ? staticImports : imports;
+      names.set(path.split(".").pop()!, path);
     }
   }
   const qualify = (name: string) => {
@@ -288,6 +300,66 @@ export function javaFacts(source: string): JavaFacts {
     argumentsOf,
   };
   factsByTree.set(ast, facts);
+  const constants = () =>
+    (facts.constants ??= { definitions: new Map(), reads: new Set() });
+  for (const field of ast.fields ?? []) {
+    const owner = prefix + text(field.parent!.parent!.getChild("Definition"));
+    for (const item of field.getChildren("VariableDeclarator")) {
+      const value = item.getChild("StringLiteral");
+      if (value) {
+        constants().definitions.set(
+          owner + "." + text(item.getChild("Definition")),
+          literal(source, value)!.value,
+        );
+      }
+    }
+  }
+  // Keep possible values separate from diagnostics. A reassigned variable
+  // can reach the lookup along more than one control-flow path.
+  const remember = (value: SyntaxNode) => {
+    if (value.name === "StringLiteral") {
+      (facts.possibleKeys ??= new Set()).add(literal(source, value)!.value);
+    }
+  };
+  const collectKey = (arg: SyntaxNode) => {
+    const node = resolveAlias(arg);
+    if (node.name !== "Identifier" && node.name !== "FieldAccess") {
+      remember(node);
+      return;
+    }
+    const name = text(node).replace(/\s/g, "");
+    const dot = name.lastIndexOf(".");
+    const owner = name.substring(0, dot);
+    const id = name.slice(dot + 1);
+    if (owner && owner !== "this") {
+      const type =
+        imports.get(owner) ?? (owner.includes(".") ? owner : prefix + owner);
+      constants().reads.add(type + "." + id);
+      return;
+    }
+    const decl = declarationOf(source, node, name);
+    if (!decl) {
+      const imported = staticImports.get(id);
+      if (imported) {
+        constants().reads.add(imported);
+      }
+      return;
+    }
+    for (const variable of decl.getChildren("VariableDeclarator")) {
+      if (text(variable.getChild("Definition")) === id) {
+        remember(variable.lastChild!);
+      }
+    }
+    for (const target of ast.assignments) {
+      if (
+        target.from < node.from &&
+        text(target) === name &&
+        declarationOf(source, target, name)?.from === decl.from
+      ) {
+        remember(target.parent!.lastChild!);
+      }
+    }
+  };
   const fromExpression = (expression: SyntaxNode) => {
     const node = resolveAlias(expression);
     if (node.name === "Identifier") {
@@ -374,6 +446,13 @@ export function javaFacts(source: string): JavaFacts {
   for (const call of ast.calls) {
     if (!call.args.length) {
       continue;
+    }
+    const first = call.args[0];
+    if (
+      (first.name === "Identifier" || first.name === "FieldAccess") &&
+      !/^(?:java\.lang\.)?System\.(?:out|err)\./.test(call.target)
+    ) {
+      collectKey(first);
     }
     const formatCount = formats?.get(call.node.to);
     if (call.spring) {

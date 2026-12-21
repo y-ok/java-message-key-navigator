@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { isDeepStrictEqual } from "node:util";
 import * as vscode from "vscode";
 import { referencedKeys } from "./inference";
+import { javaFacts, type ConstantReferences } from "./javaFlow";
 import { outputChannel } from "./outputChannel";
 import { projectFlow } from "./projectFlow";
 import {
@@ -92,8 +93,9 @@ export class UnusedMessageKeys
     { prefix: string; suffix: string }[]
   >();
   private readonly sources = new Map<string, Set<string>>();
+  private readonly constants = new Map<string, ConstantReferences>();
   private readonly counts = new Map<string, number>();
-  private readonly failed = new Set<string>();
+  private readonly unconfirmed = new Set<string>();
   private ready = false;
   private canHideHover?: boolean;
 
@@ -210,8 +212,9 @@ export class UnusedMessageKeys
     this.clearWarnings();
     this.sources.clear();
     this.dynamic.clear();
+    this.constants.clear();
     this.counts.clear();
-    this.failed.clear();
+    this.unconfirmed.clear();
   }
 
   /**
@@ -232,6 +235,17 @@ export class UnusedMessageKeys
   }
 
   /**
+   * Block stale actions until the saved references have been restored.
+   *
+   * @param uri Source closed with edits since its last scan.
+   */
+  invalidateSource(uri: vscode.Uri) {
+    if (this.tracksSource(uri)) {
+      this.unconfirmed.add(uri.fsPath);
+    }
+  }
+
+  /**
    * Replaces one file's references or removes them after deletion. Store even
    * keys without definitions so adding a definition needs no new source scan.
    *
@@ -248,12 +262,31 @@ export class UnusedMessageKeys
     const next =
       references ??
       (text === undefined ? new Set<string>() : referencedKeys(text, path));
+    const kotlin = path.endsWith(".kt");
+    const syntax =
+      kotlin && text !== undefined
+        ? projectFlow.kotlinIndex.read(path, text)
+        : undefined;
+    const facts =
+      text === undefined ? undefined : (syntax?.facts ?? javaFacts(text));
+    if (facts?.possibleKeys) {
+      for (const key of facts.possibleKeys) {
+        next.add(key);
+      }
+    }
+    let constantsChanged = false;
+    if (facts?.constants) {
+      constantsChanged = !isDeepStrictEqual(
+        this.constants.get(path),
+        facts.constants,
+      );
+      this.constants.set(path, facts.constants);
+    } else if (this.constants.size) {
+      constantsChanged = this.constants.delete(path);
+    }
     let patternsChanged = false;
-    if (path.endsWith(".kt")) {
-      const patterns =
-        text === undefined
-          ? []
-          : projectFlow.kotlinIndex.read(path, text).dynamic;
+    if (kotlin) {
+      const patterns = syntax?.dynamic ?? [];
       if (patterns.length) {
         patternsChanged = !isDeepStrictEqual(this.dynamic.get(path), patterns);
         this.dynamic.set(path, patterns);
@@ -267,8 +300,9 @@ export class UnusedMessageKeys
       this.sources.delete(path);
     }
     const refreshAll =
-      this.failed.delete(path) ||
+      this.unconfirmed.delete(path) ||
       wasEmpty !== (this.sources.size === 0) ||
+      constantsChanged ||
       patternsChanged;
     const changed: string[] = [];
     for (const key of previous ?? []) {
@@ -321,7 +355,7 @@ export class UnusedMessageKeys
       }
       this.updateSource(uri.fsPath, text);
     } catch (error) {
-      this.failed.add(uri.fsPath);
+      this.unconfirmed.add(uri.fsPath);
       this.clearWarnings();
       outputChannel.appendLine(
         `[Error] Could not index ${uri.fsPath}: ${error}`,
@@ -396,12 +430,27 @@ export class UnusedMessageKeys
    * @param files Files affected by definition or reference changes.
    */
   private publish(files: Iterable<MessageFile> = this.definitions.values()) {
-    if (!this.ready || this.failed.size) {
+    if (!this.ready || this.unconfirmed.size) {
       return;
     }
     if (!this.sources.size) {
       this.clearWarnings();
       return;
+    }
+    // Resolve after indexing so the order of callers and fields is immaterial.
+    const reads = new Set<string>();
+    const referenced = new Set<string>();
+    for (const file of this.constants.values()) {
+      for (const name of file.reads) {
+        reads.add(name);
+      }
+    }
+    for (const file of this.constants.values()) {
+      for (const [name, key] of file.definitions) {
+        if (reads.has(name)) {
+          referenced.add(key);
+        }
+      }
     }
     const patterns = [...this.dynamic.values()].flat();
     for (const { uri, keys } of files) {
@@ -411,6 +460,7 @@ export class UnusedMessageKeys
       for (const [key, { range }] of keys) {
         if (
           this.counts.has(key) ||
+          referenced.has(key) ||
           this.settings.ignored.has(key) ||
           patterns.some(
             ({ prefix, suffix }) =>
@@ -464,6 +514,9 @@ export class UnusedMessageKeys
     range: vscode.Range,
     message: string,
   ) {
+    if (this.unconfirmed.size) {
+      return;
+    }
     return this.diagnostics
       .get(uri)
       ?.find((item) => item.message === message && item.range.isEqual(range));

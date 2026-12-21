@@ -243,6 +243,7 @@ export async function activate(
     }
   >();
   // Editor changes update previews before the corresponding save arrives.
+  const editedSources = new Set<string>();
   const editedMessages = new Set<string>();
   const pendingEdits = new Map<string, vscode.TextDocument>();
   let selectedFiles = new Map(
@@ -670,17 +671,24 @@ export async function activate(
    * Schedules validation after the document has been idle for 500 milliseconds.
    *
    * @param doc Source document that changed.
+   * @param edited Whether an edit may have changed the indexed references.
    */
-  const scheduleAll = (doc: vscode.TextDocument) => {
+  const scheduleAll = (doc: vscode.TextDocument, edited = false) => {
     if (
       !isSource(doc) ||
       (isExcludedFile(doc.uri.fsPath) && !unused.tracksSource(doc.uri))
     ) {
       return;
     }
+    if ((edited || doc.isDirty) && doc.uri.scheme === "file") {
+      editedSources.add(doc.uri.fsPath);
+    }
     clearValidationTimer(doc.uri);
     const timer = setTimeout(() => {
       validationTimers.delete(doc.uri.fsPath);
+      if (!doc.isDirty) {
+        editedSources.delete(doc.uri.fsPath);
+      }
       if (isExcludedFile(doc.uri.fsPath)) {
         unused.updateSource(doc.uri.fsPath, doc.getText());
         return;
@@ -904,7 +912,7 @@ export async function activate(
           return;
         }
       }
-      scheduleAll(e.document);
+      scheduleAll(e.document, !!e.contentChanges?.length);
     }),
     vscode.workspace.onDidSaveTextDocument((doc) => {
       if (isSource(doc)) {
@@ -929,6 +937,21 @@ export async function activate(
     ),
     vscode.workspace.onDidCloseTextDocument((doc) => {
       clearValidationTimer(doc.uri);
+      const path = doc.uri.fsPath;
+      if (editedSources.delete(path)) {
+        // Revert can be followed by close before the typing timer runs.
+        // A still-dirty editor must never supply the last saved contents.
+        unused.invalidateSource(doc.uri);
+        return queueValidation(async () => {
+          if (isExcludedFile(path)) {
+            await unused.refreshSource(doc.uri);
+            return;
+          }
+          const saved = doc.isDirty ? await sources.read(doc.uri) : doc;
+          sourceValidationCache.delete(path);
+          await validateSourceDocument(saved);
+        });
+      }
       if (editedMessages.delete(doc.uri.fsPath) && isMessageFile(doc.uri)) {
         return revalidateOnPropChange(doc.uri);
       }
@@ -1029,6 +1052,7 @@ export async function activate(
         const cacheKey = uri.fsPath;
         sources.delete(cacheKey);
         sourceValidationCache.delete(cacheKey);
+        editedSources.delete(cacheKey);
         clearValidationTimer(uri);
         clearDiagnosticsForUri(uri);
         projectFlow.update(cacheKey);
@@ -1049,6 +1073,7 @@ export async function activate(
     sourceWatcher.onDidChange(refreshSource),
     sourceWatcher.onDidDelete((uri) =>
       queueValidation(async () => {
+        editedSources.delete(uri.fsPath);
         clearValidationTimer(uri);
         unused.updateSource(uri.fsPath);
       }),
