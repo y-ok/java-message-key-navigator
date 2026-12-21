@@ -1,6 +1,5 @@
 import { strict as assert } from "assert";
 
-// ① outputChannel モック
 const appendLineSpy = jest.fn();
 jest.mock("../src/outputChannel", () => ({
   __esModule: true,
@@ -10,7 +9,6 @@ jest.mock("../src/outputChannel", () => ({
   },
 }));
 
-// ② vscode モック
 jest.mock("vscode", () => {
   return {
     __esModule: true,
@@ -43,9 +41,8 @@ describe("PropertiesQuickFixProvider.provideCodeActions", () => {
   beforeEach(() => {
     jest.clearAllMocks();
     provider = new PropertiesQuickFixProvider();
-    // デフォルト Document.getText(range) → `"theKey"`
     doc = { getText: (_r: any) => `"theKey"` };
-    range = {}; // ダミー範囲
+    range = {};
   });
 
   it("Kotlin で定数名を使っても定数の値を追加対象にする", async () => {
@@ -120,9 +117,7 @@ describe("PropertiesQuickFixProvider.provideCodeActions", () => {
       "java-message-key-navigator.addPropertyKey",
     );
     assert.strictEqual(cmd.title, expectedTitle);
-    // key のみ渡す（ファイル選択はコマンドハンドラ側の showQuickPick で行う）
     assert.deepStrictEqual(cmd.arguments, [key]);
-
     assert.deepStrictEqual(action.diagnostics, [diag]);
   });
 

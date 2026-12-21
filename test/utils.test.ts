@@ -5,7 +5,6 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { outputChannel } from "../src/outputChannel";
 
-// vscode モジュールのモック
 jest.mock("vscode", () => ({
   __esModule: true,
   workspace: {
@@ -41,7 +40,6 @@ jest.mock("vscode", () => ({
   ViewColumn: { One: 1 },
 }));
 
-// outputChannel モック
 jest.mock("../src/outputChannel", () => ({
   __esModule: true,
   outputChannel: { appendLine: jest.fn(), clear: jest.fn() },

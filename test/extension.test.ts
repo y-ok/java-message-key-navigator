@@ -1,6 +1,5 @@
 import { strict as assert } from "assert";
 
-// ===== VSCodeフルモック (jest.mockより前に定義) =====
 const showWarningMessage = jest.fn();
 const showInformationMessage = jest.fn();
 const showQuickPick = jest.fn();

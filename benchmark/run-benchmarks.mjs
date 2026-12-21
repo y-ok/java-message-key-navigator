@@ -1,14 +1,12 @@
 #!/usr/bin/env node
-const fs = require("fs");
-const os = require("os");
-const path = require("path");
-const Module = require("module");
-const minimatchPkg = require("minimatch");
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { minimatch } from "minimatch";
 
-const minimatch =
-  typeof minimatchPkg === "function"
-    ? minimatchPkg
-    : minimatchPkg.minimatch;
+// Proxyquire needs a CommonJS parent to resolve the VS Code bundle from here.
+const loadExtension = createRequire(import.meta.url)("proxyquire").noCallThru();
 
 const JAVA_INCLUDE_PATTERN = "**/src/main/java/**/*.java";
 const JAVA_EXCLUDE_PATTERN =
@@ -383,15 +381,6 @@ function createWorkspaceDataset(baseDir, name, javaCount, propertyFileCount = 20
   };
 }
 
-function clearOutModuleCache(outDir) {
-  const prefix = `${path.resolve(outDir)}${path.sep}`;
-  for (const k of Object.keys(require.cache)) {
-    if (k.startsWith(prefix)) {
-      delete require.cache[k];
-    }
-  }
-}
-
 function createBenchmarkRuntime({
   workspaceRoot,
   propertyFileGlobs,
@@ -654,23 +643,8 @@ function createBenchmarkRuntime({
     },
   };
 
-  const outDir = path.join(path.resolve(__dirname, ".."), "out");
-  clearOutModuleCache(outDir);
-
-  const originalLoad = Module._load;
-  Module._load = function patchedLoad(request, parent, isMain) {
-    if (request === "vscode") {
-      return vscodeStub;
-    }
-    return originalLoad.call(this, request, parent, isMain);
-  };
-
-  let extensionMod;
-  try {
-    extensionMod = require(path.join(outDir, "extension.js"));
-  } finally {
-    Module._load = originalLoad;
-  }
+  // Load the packaged entry point afresh for each VS Code stub.
+  const extensionMod = loadExtension("..", { vscode: vscodeStub });
 
   async function waitForIdle(iterations = 40) {
     for (let i = 0; i < iterations; i++) {
@@ -684,6 +658,9 @@ function createBenchmarkRuntime({
     };
     await extensionMod.activate(context);
     await waitForIdle();
+    // Open the folder after activation to avoid warming the validation cache.
+    // This keeps parent paths such as /tmp out of workspace-relative exclusions.
+    vscodeStub.workspace.workspaceFolders = [{ uri: toUri(workspaceRoot) }];
   }
 
   async function runValidateAll() {
@@ -802,8 +779,8 @@ async function runIntegrationPropertySaveScenario(dataset, name) {
 }
 
 async function main() {
-  const root = path.resolve(__dirname, "..");
-  const thresholdFile = path.join(__dirname, "thresholds.json");
+  const root = path.resolve(import.meta.dirname, "..");
+  const thresholdFile = path.join(import.meta.dirname, "thresholds.json");
   const cfg = readJson(thresholdFile);
   const strictMode = process.env.BENCH_STRICT === "1";
 

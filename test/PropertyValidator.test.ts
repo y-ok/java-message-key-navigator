@@ -1,18 +1,14 @@
 import { zipSync } from "fflate";
-import { LibraryIndex } from "../src/javaLibraries";
-import { projectFlow } from "../src/projectFlow";
-/**
- * test/PropertyValidator.test.ts
- */
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 import { validatePlaceholders } from "../src/diagnostic";
+import { LibraryIndex } from "../src/javaLibraries";
+import { projectFlow } from "../src/projectFlow";
 import { validateProperties } from "../src/PropertyValidator";
 import * as utils from "../src/utils";
 
-// vscode API を丸ごとモック化
 jest.mock("vscode", () => {
   const actual = jest.requireActual("vscode");
   return {
@@ -20,7 +16,6 @@ jest.mock("vscode", () => {
     ...actual,
     workspace: { getConfiguration: jest.fn(), findFiles: jest.fn() },
     DiagnosticSeverity: { Error: 0, Warning: 1 },
-    // Position, Range, Diagnostic をコンストラクタとしてモック実装
     Position: class {
       constructor(
         public line: number,
@@ -52,13 +47,11 @@ jest.mock("vscode", () => {
   };
 });
 
-// outputChannel モック
 jest.mock("../src/outputChannel", () => ({
   __esModule: true,
   outputChannel: { appendLine: jest.fn() },
 }));
 
-// 推論関数、キーの検索、診断処理は実際の実装を通す。
 describe("Java ソースからのメッセージ診断", () => {
   let directory: string;
 
