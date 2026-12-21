@@ -5,6 +5,18 @@ import { invalidatePropertyKeyIndex } from "../src/propertyKeyIndex";
 import * as utils from "../src/utils";
 
 jest.mock("vscode", () => ({
+  Position: class {
+    constructor(
+      public line: number,
+      public character: number,
+    ) {}
+  },
+  Range: class {
+    constructor(
+      public start: Position,
+      public end: Position,
+    ) {}
+  },
   CompletionItem: class {
     constructor(
       public label: string,
@@ -53,6 +65,34 @@ describe("MessageKeyCompletionProvider.provideCompletionItems", () => {
       character: text.length,
     } as Position);
   }
+
+  it.each([
+    ['messageSource.getMessage("item\\"u', 'item"user', 'item\\"user'],
+    ['messageSource.getMessage("err\\\\p', "err\\path", "err\\\\path"],
+    ["messageSource.getMessage(\"user's.", "user's.name", "user's.name"],
+    [
+      "char ch = 'a'; messageSource.getMessage(\"user.",
+      "user.name",
+      "user.name",
+    ],
+  ])(
+    "エスケープや引用符を含む入力でもキーの先頭から置換する（%s）",
+    async (source, key, expected) => {
+      jest.mocked(utils.getAllPropertyKeys).mockReturnValue([key]);
+      expect(await complete(source)).toMatchObject([
+        {
+          insertText: expected,
+          range: {
+            start: {
+              line: 0,
+              character: source.indexOf('getMessage("') + 'getMessage("'.length,
+            },
+            end: { line: 0, character: source.length },
+          },
+        },
+      ]);
+    },
+  );
 
   it("キーの入力前は全候補を表示し、挿入するのはキーだけ", async () => {
     const items = await complete('log("user.name"); log("');

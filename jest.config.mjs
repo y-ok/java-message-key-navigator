@@ -1,6 +1,5 @@
-// jest.config.js
 /** @type {import('ts-jest').JestConfigWithTsJest} */
-module.exports = {
+export default {
   preset: "ts-jest",
   testEnvironment: "node",
   // ← globals を削除し、transform に移動

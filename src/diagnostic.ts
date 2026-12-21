@@ -1,44 +1,19 @@
 import type { SyntaxNode } from "@lezer/common";
 import * as vscode from "vscode";
-import { inferMethodPatterns } from "./inference";
-import { elements, parseJava, type JavaCall, type KeyLiteral } from "./javaAst";
+import { inferMethodPatterns, type ValidationTargets } from "./inference";
+import {
+  elements,
+  isNullArgument,
+  parseJava,
+  springArgumentArray,
+  type JavaCall,
+  type KeyLiteral,
+} from "./javaAst";
+import { placeholderIndices } from "./placeholders";
 import { projectFlow, type PlaceholderUse } from "./projectFlow";
 import { propertyKeyIndex } from "./propertyKeyIndex";
-import { isSource, prepareKotlin } from "./source";
+import { isSource, prepareKotlin, type SourceDocument } from "./source";
 import { getAllPropertyKeys, getMessageValueForKey } from "./utils";
-
-/**
- * Reads Java MessageFormat argument indices, ignoring quoted braces.
- * Two adjacent apostrophes represent one literal apostrophe.
- *
- * @param value Decoded message pattern.
- */
-function placeholderIndices(value: string) {
-  const indices = new Set<number>();
-  let quoted = false;
-  let depth = 0;
-  const tokens =
-    /''|'|(?<!\\)\{(?:(\d+)(?=\}|,\s*(?:number|date|time|choice)\s*[,}]))?|(?<!\\)\}/gi;
-  for (const [token, index] of value.matchAll(tokens)) {
-    if (token === "'") {
-      quoted = !quoted;
-    } else if (!quoted && token !== "''") {
-      if (token === "}") {
-        depth--;
-      } else if (index) {
-        indices.add(Number(index));
-        depth++;
-      } else {
-        // An incomplete or unsupported format has no reliable argument count.
-        return;
-      }
-    }
-  }
-  if (depth !== 0) {
-    return;
-  }
-  return [...indices].sort((a, b) => a - b);
-}
 
 /**
  * Checks placeholder indices and counts at individual key literals.
@@ -47,25 +22,37 @@ function placeholderIndices(value: string) {
  *
  * @param document Source document to validate.
  * @param collection Diagnostic collection receiving placeholder diagnostics.
+ * @param inference Targets already inferred for this document and key index.
  */
 export async function validatePlaceholders(
-  document: vscode.TextDocument,
+  document: SourceDocument,
   collection: vscode.DiagnosticCollection,
+  inference?: ValidationTargets,
 ) {
   if (!isSource(document)) {
     return;
   }
   const diagnostics: vscode.Diagnostic[] = [];
+  // Workspace validation already searched the selected files. A standalone
+  // check may still need to look up a key before the first load.
+  if (inference && !inference.keys.size) {
+    collection.set(document.uri, diagnostics);
+    return;
+  }
   const path = document.uri?.fsPath;
   if (path?.endsWith(".kt")) {
     await prepareKotlin();
   }
-  const text = document.getText();
-  const keys = propertyKeyIndex(getAllPropertyKeys);
-  const methods = new Set(inferMethodPatterns(text, keys, path));
+  const text = inference?.text ?? document.getText();
+  const keys = inference?.keys ?? propertyKeyIndex(getAllPropertyKeys);
+  const methods =
+    inference?.targets ?? new Set(inferMethodPatterns(text, keys, path));
   const ast = projectFlow.syntax(text, path);
 
   const flow = projectFlow.forSource(text, path);
+  let types: ThrowableResolver | undefined;
+  const isThrowable = (call: JavaCall, last: SyntaxNode) =>
+    (types ??= new ThrowableResolver(document, text)).check(call, last);
   const check = async (
     key: KeyLiteral,
     supplied: JavaCall | PlaceholderUse,
@@ -110,7 +97,7 @@ export async function validatePlaceholders(
     const actual =
       typeof supplied === "object"
         ? await countArguments(
-            document,
+            isThrowable,
             text,
             supplied,
             parseJava(text).arrayReturns,
@@ -163,26 +150,25 @@ export async function validatePlaceholders(
  * is unknown. For Spring calls with three or four arguments, only the second
  * argument supplies values. A null array counts as zero.
  *
- * @param document Source document used to resolve exception types.
+ * @param isThrowable Checks a trailing identifier in this validation pass.
  * @param text Source text matching the argument offsets.
  * @param call Message invocation including the key argument.
  * @param returns Array lengths indexed by helper name and parameter count.
  * @param expected Required placeholder count used for the `join` heuristic.
  */
 async function countArguments(
-  document: vscode.TextDocument,
+  isThrowable: (call: JavaCall, last: SyntaxNode) => Promise<boolean>,
   text: string,
   call: JavaCall,
-  returns: Map<string, number>,
+  returns: Map<string, number> | undefined,
   expected: number,
 ): Promise<number | undefined> {
   const source = (node: SyntaxNode) => text.slice(node.from, node.to);
   const isJoin = (node: SyntaxNode) =>
     node.name === "MethodInvocation" &&
     source(node.getChild("MethodName")!) === "join";
-  const spring =
-    call.spring && (call.args.length === 3 || call.args.length === 4);
-  const args = spring ? [call.args[1]] : call.args.slice(1);
+  const spring = springArgumentArray(call);
+  const args = spring ? [spring] : call.args.slice(1);
 
   if (
     !spring &&
@@ -205,7 +191,7 @@ async function countArguments(
         previous.getChild("ArrayInitializer") ||
         (!isJoin(previous) &&
           (args.length > 2 || expected === 1) &&
-          (await isThrowableArgument(document, last.from)))
+          (await isThrowable(call, last)))
       ) {
         args.pop();
       }
@@ -216,10 +202,7 @@ async function countArguments(
     return args.length;
   }
   const arg = args[0];
-  if (
-    arg.name === "null" ||
-    (arg.name === "CastExpression" && arg.getChild("null"))
-  ) {
+  if (isNullArgument(arg)) {
     return 0;
   }
   const initializer = arg.getChild("ArrayInitializer");
@@ -236,7 +219,7 @@ async function countArguments(
     }
     const name = source(arg.getChild("MethodName")!);
     const arity = elements(arg.getChild("ArgumentList")!).length;
-    return returns.get(name + "/" + arity) ?? (spring ? undefined : arity);
+    return returns?.get(name + "/" + arity) ?? (spring ? undefined : arity);
   }
   // A variable holding a Spring argument array has no statically known length.
   return spring ? undefined : 1;
@@ -270,115 +253,167 @@ function isLikelyExceptionArg(arg: string): boolean {
   return /(exception|throwable|cause|error)/i.test(trimmed);
 }
 
+type TypeLocation = vscode.Location | vscode.LocationLink;
+
 /**
- * Checks whether a trailing argument resolves to a throwable type. Returns
- * `false` if VS Code cannot resolve the type.
- *
- * @param document Source document containing the invocation.
- * @param queryOffset UTF-16 offset of the argument in the document.
+ * Shares Java type definitions only during one validation of one source.
+ * Each inheritance walk retains its own cycle detection and depth limit.
  */
-async function isThrowableArgument(
-  document: vscode.TextDocument,
-  queryOffset: number,
-): Promise<boolean> {
-  let locations: Array<vscode.Location | vscode.LocationLink> = [];
-  try {
-    locations =
-      (await vscode.commands.executeCommand<
-        Array<vscode.Location | vscode.LocationLink>
-      >(
-        "vscode.executeTypeDefinitionProvider",
-        document.uri,
-        document.positionAt(queryOffset),
-      )) ?? [];
-  } catch {
+class ThrowableResolver {
+  private readonly argumentsByBlock = new Map<
+    string,
+    { end: number; locations: TypeLocation[] }
+  >();
+  private readonly definitions = new Map<string, boolean | TypeLocation[]>();
+
+  /**
+   * Creates a lookup for the source revision being validated.
+   *
+   * @param document Source document passed to the type provider.
+   * @param text Source matching the syntax tree offsets.
+   */
+  constructor(
+    private readonly document: SourceDocument,
+    private readonly text: string,
+  ) {}
+
+  /**
+   * Reuses an identifier only in direct statements of the same block.
+   * An intervening mention could introduce a local shadowing a field.
+   *
+   * @param call Message invocation containing the identifier.
+   * @param last Trailing argument to resolve.
+   */
+  async check(call: JavaCall, last: SyntaxNode) {
+    const statement = call.node.parent!;
+    const block = statement.parent!;
+    const name = this.text.slice(last.from, last.to);
+    const key = block.from + ":" + name;
+    const direct =
+      statement.name === "ExpressionStatement" &&
+      (block.name === "Block" || block.name === "Program");
+    const prior = direct && this.argumentsByBlock.get(key);
+    const locations =
+      prior && !this.text.slice(prior.end, statement.from).includes(name)
+        ? prior.locations
+        : await typeLocations(
+            this.document.uri,
+            this.document.positionAt(last.from),
+          );
+    if (direct && locations.length) {
+      this.argumentsByBlock.set(key, { end: statement.to, locations });
+    }
+    for (const location of locations) {
+      if (await this.resolve(location, new Set(), 0)) {
+        return true;
+      }
+    }
     return false;
   }
 
-  for (const location of locations) {
-    if (await locationResolvesToThrowable(location, new Set(), 0)) {
-      return true;
+  /**
+   * Caches direct type facts, never the outcome of a truncated walk.
+   *
+   * @param location Type definition to inspect.
+   * @param visited Locations already examined during this lookup.
+   * @param depth Number of inheritance steps from the original type.
+   */
+  private async resolve(
+    location: TypeLocation,
+    visited: Set<string>,
+    depth: number,
+  ): Promise<boolean> {
+    if (depth > 8) {
+      return false;
     }
+    const uri = isLocationLink(location) ? location.targetUri : location.uri;
+    const range = isLocationLink(location)
+      ? (location.targetSelectionRange ?? location.targetRange)
+      : location.range;
+    const key =
+      uri.toString() + ":" + range.start.line + ":" + range.start.character;
+    if (visited.has(key)) {
+      return false;
+    }
+    visited.add(key);
+    let result = this.definitions.get(key);
+    if (result === undefined) {
+      result = await readTypeDefinition(uri, range.start.line);
+      if (typeof result === "boolean" || result.length) {
+        this.definitions.set(key, result);
+      }
+    }
+    if (typeof result === "boolean") {
+      return result;
+    }
+    for (const base of result) {
+      if (await this.resolve(base, visited, depth + 1)) {
+        return true;
+      }
+    }
+    return false;
   }
-
-  return false;
 }
 
 /**
- * Follows base types to identify a throwable, stopping at a repeated location
- * or after eight inheritance steps.
+ * Returns candidate types, leaving unsuccessful lookups eligible for retry.
  *
- * @param location Type definition to inspect.
- * @param visited Locations already examined during this lookup.
- * @param depth Number of inheritance steps from the original type.
+ * @param uri Java source containing the type reference.
+ * @param position Argument or base class to resolve.
  */
-async function locationResolvesToThrowable(
-  location: vscode.Location | vscode.LocationLink,
-  visited: Set<string>,
-  depth: number,
-): Promise<boolean> {
-  if (depth > 8) {
-    return false;
+async function typeLocations(
+  uri: vscode.Uri,
+  position: vscode.Position,
+): Promise<TypeLocation[]> {
+  try {
+    return (
+      (await vscode.commands.executeCommand<TypeLocation[]>(
+        "vscode.executeTypeDefinitionProvider",
+        uri,
+        position,
+      )) ?? []
+    );
+  } catch {
+    return [];
   }
+}
 
-  const targetUri = isLocationLink(location)
-    ? location.targetUri
-    : location.uri;
-  const targetRange = isLocationLink(location)
-    ? (location.targetSelectionRange ?? location.targetRange)
-    : location.range;
-  const visitKey = `${targetUri.toString()}:${targetRange.start.line}:${targetRange.start.character}`;
-  if (visited.has(visitKey)) {
-    return false;
-  }
-  visited.add(visitKey);
-
+/**
+ * Identifies a throwable directly or returns the base types to examine.
+ *
+ * @param uri Java source containing the declaration.
+ * @param line Zero-based line of the type definition.
+ */
+async function readTypeDefinition(
+  uri: vscode.Uri,
+  line: number,
+): Promise<boolean | TypeLocation[]> {
   let doc: vscode.TextDocument;
   try {
-    doc = await vscode.workspace.openTextDocument(targetUri);
+    doc = await vscode.workspace.openTextDocument(uri);
   } catch {
-    return false;
+    return [];
   }
-  const declaration = findTypeDeclaration(doc, targetRange.start.line);
+  const declaration = findTypeDeclaration(doc, line);
   if (!declaration) {
-    return false;
+    return [];
   }
-
   if (isThrowableTypeName(declaration.name)) {
     return true;
   }
-
   if (!declaration.extendsName) {
     return false;
   }
-
   if (isThrowableTypeName(declaration.extendsName)) {
     return true;
   }
-
-  const extendsIndex = declaration.lineText.indexOf(declaration.extendsName);
-
-  let baseLocations: Array<vscode.Location | vscode.LocationLink> = [];
-  try {
-    baseLocations =
-      (await vscode.commands.executeCommand<
-        Array<vscode.Location | vscode.LocationLink>
-      >(
-        "vscode.executeTypeDefinitionProvider",
-        doc.uri,
-        new vscode.Position(declaration.line, extendsIndex),
-      )) ?? [];
-  } catch {
-    return false;
-  }
-
-  for (const baseLocation of baseLocations) {
-    if (await locationResolvesToThrowable(baseLocation, visited, depth + 1)) {
-      return true;
-    }
-  }
-
-  return false;
+  return typeLocations(
+    doc.uri,
+    new vscode.Position(
+      declaration.line,
+      declaration.lineText.indexOf(declaration.extendsName),
+    ),
+  );
 }
 
 /**

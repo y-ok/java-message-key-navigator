@@ -5,7 +5,6 @@ import * as path from "path";
 import * as vscode from "vscode";
 import { outputChannel } from "../src/outputChannel";
 
-// vscode モジュールのモック
 jest.mock("vscode", () => ({
   __esModule: true,
   workspace: {
@@ -41,7 +40,6 @@ jest.mock("vscode", () => ({
   ViewColumn: { One: 1 },
 }));
 
-// outputChannel モック
 jest.mock("../src/outputChannel", () => ({
   __esModule: true,
   outputChannel: { appendLine: jest.fn(), clear: jest.fn() },
@@ -61,6 +59,7 @@ import {
   loadPropertyDefinitions,
   readPropertiesFile,
 } from "../src/utils";
+import { yamlMessages } from "../src/yamlMessages";
 
 describe("utils.ts", () => {
   let directory: string;
@@ -215,6 +214,38 @@ describe("utils.ts", () => {
     });
   });
 
+  it.each([
+    ["先頭の全角空白", "TEXT=　注文しました", "　注文しました"],
+    ["末尾の半角空白", "TEXT=Hello   ", "Hello   "],
+    ["エスケープした末尾の空白", "TEXT: Hello\\ ", "Hello "],
+    [
+      "区切り直後の改行しない空白と末尾のタブ・改ページ",
+      "TEXT \t\f: \t\f\u00a0Hi\t\f",
+      "\u00a0Hi\t\f",
+    ],
+    ["継続行の全角空白", "TEXT=first\\\r\n \t\f　続き", "first　続き"],
+    ["区切り直後の空白のみの値", "TEXT=  \t\f", ""],
+    ["値に含まれる等号", "TEXT \t= =value", "=value"],
+    ["ファイル終端の未完の継続記号", "TEXT=Hello\\", "Hello"],
+  ])("properties の%sを Java と同じ値で読み込む", async (_, text, expected) => {
+    globs = ["messages.properties"];
+    findFiles(writeFile("messages.properties", text));
+    const uncached = await getMessageValueForKey("TEXT");
+    await loadPropertyDefinitions();
+    expect([uncached, getPropertyValue("TEXT")]).toEqual([expected, expected]);
+  });
+
+  it("キーの先頭と継続行の全角空白をキーに含め、定義範囲を元の位置に合わせる", async () => {
+    globs = ["messages.properties"];
+    findFiles(writeFile("messages.properties", " \t\f　part\\\n 　key=Found"));
+    await loadPropertyDefinitions();
+    const key = "　part　key";
+    expect(getPropertyValue(key)).toBe("Found");
+    expect((await findPropertyLocation(key, true))?.range).toEqual(
+      new vscode.Range(new vscode.Position(0, 3), new vscode.Position(1, 5)),
+    );
+  });
+
   it("properties の値を一度だけ復号し、Unicode 表記の引数とバックスラッシュを区別する", async () => {
     globs = ["messages.properties"];
     findFiles(
@@ -257,6 +288,114 @@ describe("utils.ts", () => {
   });
 
   describe("loadPropertyDefinitions", () => {
+    it("別ディレクトリの明示パスをまとめ、検索結果が逆順でも設定順を優先する", async () => {
+      const workspace = vscode.workspace as any;
+      workspace.asRelativePath = (uri: vscode.Uri) =>
+        path.relative(directory, uri.fsPath).replace(/\//g, "\\");
+      try {
+        const first = "web/src/main/resources/messages.yml";
+        const second = "api/src/main/resources/messages.properties";
+        const third = "api/src/main/resources/extra.yaml";
+        for (const name of [first, second]) {
+          fs.mkdirSync(path.dirname(path.join(directory, name)), {
+            recursive: true,
+          });
+        }
+        const yaml = writeFile(first, "KEY: Preferred\n");
+        const props = writeFile(second, "KEY=Base\nOTHER=More\n");
+        findFiles(props, yaml);
+        globs = [first, second, first, third];
+        await loadPropertyDefinitions();
+        expect(vscode.workspace.findFiles).toHaveBeenCalledTimes(1);
+        expect(vscode.workspace.findFiles).toHaveBeenCalledWith(
+          "{" + [first, second, third].join(",") + "}",
+        );
+        expect(getPropertyValue("KEY")).toBe("Preferred");
+        expect(getPropertyValue("OTHER")).toBe("More");
+        expect((await findPropertyLocation("KEY"))?.filePath).toBe(yaml);
+        globs = [second, first];
+        await loadPropertyDefinitions();
+        expect((await findPropertyLocation("KEY", true))?.filePath).toBe(props);
+        expect(getPropertyValue("KEY")).toBe("Base");
+        expect((await findPropertyLocation("KEY"))?.filePath).toBe(props);
+      } finally {
+        delete workspace.asRelativePath;
+      }
+    });
+
+    it("拡張子だけ異なる glob を一括検索し、間にある別の条件と各条件内のパス順を保つ", async () => {
+      const [props, yaml, yml, other, preferred] = [
+        "defaults.properties",
+        "main.yaml",
+        "a.yml",
+        "b.yml",
+        "local.properties",
+      ].map((name) => vscode.Uri.file(writeFile(name, "KEY: Value\n")));
+      globs = [
+        "**/*.yml",
+        "local*.properties",
+        "**/*.properties",
+        "**/*.yaml",
+        "local*.properties",
+      ];
+      (vscode.workspace.findFiles as jest.Mock)
+        .mockResolvedValueOnce([yaml, props, other, preferred, yml])
+        .mockResolvedValueOnce([preferred]);
+      expect(await findPropertiesFiles()).toEqual([
+        yml,
+        other,
+        preferred,
+        props,
+        yaml,
+      ]);
+      expect((vscode.workspace.findFiles as jest.Mock).mock.calls).toEqual([
+        ["**/*.{yml,properties,yaml}"],
+        ["local*.properties"],
+      ]);
+    });
+
+    it("検索結果の大文字小文字が設定と異なる場合は個別の検索に戻して優先順位を守る", async () => {
+      const workspace = vscode.workspace as any;
+      workspace.asRelativePath = (uri: vscode.Uri) =>
+        path.relative(directory, uri.fsPath);
+      try {
+        globs = ["src/Labels.properties", "src/base.yaml"];
+        fs.mkdirSync(path.join(directory, "src"));
+        const labels = vscode.Uri.file(
+          writeFile("src/labels.properties", "KEY=First\n"),
+        );
+        const base = vscode.Uri.file(
+          writeFile("src/base.yaml", "KEY: Second\n"),
+        );
+        (vscode.workspace.findFiles as jest.Mock)
+          .mockResolvedValueOnce([base, labels])
+          .mockResolvedValueOnce([labels])
+          .mockResolvedValueOnce([base]);
+        await loadPropertyDefinitions();
+        expect(getPropertyValue("KEY")).toBe("First");
+        expect((vscode.workspace.findFiles as jest.Mock).mock.calls).toEqual([
+          ["{src/Labels.properties,src/base.yaml}"],
+          [globs[0]],
+          [globs[1]],
+        ]);
+      } finally {
+        delete workspace.asRelativePath;
+      }
+    });
+
+    it("カンマ、エスケープ、複合 glob のある設定を結合して検索範囲を広げない", async () => {
+      globs = [
+        "src/one,two.properties",
+        "src/[[]draft[]].yaml",
+        "src/**/msg*.yml",
+        "src/**/*.{properties,yaml}",
+      ];
+      await loadPropertyDefinitions();
+      expect((vscode.workspace.findFiles as jest.Mock).mock.calls).toEqual(
+        globs.map((pattern) => [pattern]),
+      );
+    });
+
     it("設定したファイルからコメントと空行を除いて読み込む", async () => {
       globs = ["app.properties"];
       findFiles(
@@ -325,6 +464,32 @@ describe("utils.ts", () => {
   });
 
   describe("isExcludedFile", () => {
+    it("Kotlin の通常パスはワークスペースに問い合わせず、生成先は相対パスで判断する", () => {
+      const workspace = vscode.workspace as any;
+      const root = "/home/dev/project";
+      const relative = jest.fn((uri: vscode.Uri) =>
+        path.relative(root, uri.fsPath),
+      );
+      workspace.workspaceFolders = [{ uri: vscode.Uri.file(root) }];
+      workspace.asRelativePath = relative;
+      try {
+        expect(
+          isExcludedFile(root + "/src/main/kotlin/generatedApi/Test.kt"),
+        ).toBe(false);
+        expect(isExcludedFile(root + "/src/main/kotlin/xgradle/Test.kt")).toBe(
+          false,
+        );
+        expect(relative).not.toHaveBeenCalled();
+        expect(isExcludedFile(root + "/generated-sources/model/Test.kt")).toBe(
+          true,
+        );
+        expect(isExcludedFile(root + "/.gradle/cache/Test.kt")).toBe(true);
+      } finally {
+        delete workspace.workspaceFolders;
+        delete workspace.asRelativePath;
+      }
+    });
+
     it("Kotlin は生成コードを除外し、通常のソースを対象にする", () => {
       expect(isExcludedFile("C:\\app\\generated\\Page.kt")).toBe(true);
       expect(isExcludedFile("/module/src/main/kotlin/Service.kt")).toBe(false);
@@ -507,6 +672,51 @@ describe("utils.ts", () => {
       expect(fs.readFileSync(file, "utf8")).toBe("aaa=1\nccc=3");
     });
 
+    it("CR 改行にある既存キーの重複追加を拒否して値を保持する", async () => {
+      const text = "FIRST=One\rSECOND=Two\r";
+      fs.writeFileSync(file, text);
+      await addPropertyKey("SECOND", file);
+      expect(fs.readFileSync(file, "utf8")).toBe(text);
+      expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
+        expect.stringContaining("already exists"),
+      );
+    });
+
+    it.each(["bbb", "zzz"])(
+      "CR 改行を保って %s を挿入し、行番号と継続行を正しく扱う",
+      async (key) => {
+        const text = "aaa=First\\\r  Line\rccc=Third";
+        fs.writeFileSync(file, text);
+        globs = ["*.properties"];
+        (vscode.workspace.openTextDocument as jest.Mock).mockImplementation(
+          async () => {
+            const raw = fs.readFileSync(file, "utf8");
+            return {
+              getText: () => raw,
+              lineAt: (n: number) => ({ text: raw.split(/\r\n|\r|\n/)[n] }),
+            };
+          },
+        );
+        await addPropertyKey(key, file);
+        const lines = ["aaa=First\\", "  Line", "ccc=Third"];
+        const where = key === "bbb" ? 2 : 3;
+        lines.splice(where, 0, key + "=");
+        expect(fs.readFileSync(file, "utf8")).toBe(lines.join("\r"));
+        expect(editor.selection).toMatchObject({
+          start: { line: where, character: 4 },
+        });
+        await loadPropertyDefinitions();
+        expect(getPropertyValue("aaa")).toBe("FirstLine");
+        expect(getPropertyValue("ccc")).toBe("Third");
+        expect((await findPropertyLocation(key, true))?.range.start.line).toBe(
+          where,
+        );
+        expect(await readPropertiesFile(vscode.Uri.file(file))).toEqual({
+          lines,
+        });
+      },
+    );
+
     it("キー重複なら警告を表示しファイルを変更しない", async () => {
       await addPropertyKey("aaa", file);
       expect(vscode.window.showWarningMessage).toHaveBeenCalledWith(
@@ -633,6 +843,73 @@ describe("utils.ts", () => {
   });
 
   describe("YAMLメッセージファイル", () => {
+    it.each(["yml", "yaml"])(
+      "%s の階層内で文言を続けて更新し、他の定義と変更前の値を保持する",
+      (ext) => {
+        const file = path.join(directory, "messages." + ext);
+        const original =
+          'user:\r\n  title: Welcome # note\r\n  help: "Help"\r\nother: Other\r\n';
+        const before = yamlMessages(file, original);
+        const next = original.replace("Welcome", "ようこそ {0}");
+        const first = yamlMessages(file, next);
+        expect(first.entries.get("user.help")).toBe(
+          before.entries.get("user.help"),
+        );
+        expect(first.entries.get("user.title")).toMatchObject({
+          value: "ようこそ {0}",
+          line: 1,
+          start: 2,
+          commentStart: next.split("\r\n")[1].indexOf("#"),
+        });
+        expect(before.entries.get("user.title")?.value).toBe("Welcome");
+
+        const last = next.replace("Help", "Help\\n{1}");
+        const second = yamlMessages(file, last);
+        expect(second.entries.get("user.title")).toBe(
+          first.entries.get("user.title"),
+        );
+        expect(second.entries.get("user.help")?.value).toBe("Help\n{1}");
+        expect(second).toEqual(yamlMessages(file + ".fresh", last));
+        const lf = yamlMessages(file, last.replaceAll("\r\n", "\n"));
+        expect(lf.entries).toBe(second.entries);
+        expect(lf.lines).toEqual(last.split("\r\n"));
+      },
+    );
+
+    it.each([
+      ["キー変更", "a: First", "b: First"],
+      [
+        "次行のコメント",
+        "a: First\n   # note\nb: Last",
+        "a: Second\n   # note\nb: Last",
+      ],
+      ["インデント変更", "root:\n  a: First", "root:\na: First"],
+      ["複数箇所", "a: First\nb: Next", "a: Changed\nb: Last"],
+      ["行追加", "a: First", "a: First\nb: Next"],
+      ["単一引用符への変更", "a: First", "a: 'Second'"],
+      ["真偽値への変更", "a: First", "a: false"],
+      ["タグ付き文字列", "a: !!str true", "a: false"],
+      ["複数行の文言", "a: First\n  next", "a: Second\n  next"],
+      ["ブロック内のコロン", "a: |\n  b: First", "a: |\n  b: Changed"],
+      ["重複したキー", "a: First\na: Again", "a: First\na: Changed"],
+      ["構文エラー", "a: First", "a: [broken"],
+      ["構文エラーの修復", "a: [broken", "a: First"],
+      [
+        "YAML 1.1 の真偽値",
+        "%YAML 1.1\n---\na: First",
+        "%YAML 1.1\n---\na: yes",
+      ],
+    ])(
+      "%s はファイル全体の解析と同じ定義・警告・挿入位置になる",
+      (_, before, after) => {
+        const file = path.join(directory, "messages.yaml");
+        yamlMessages(file, before);
+        expect(yamlMessages(file, after)).toEqual(
+          yamlMessages(file + ".fresh", after),
+        );
+      },
+    );
+
     it("階層、ドット区切り、引用符、複数行、空文字を読み込み、定義の位置を保つ", async () => {
       const file = writeFile(
         "任意.yml",

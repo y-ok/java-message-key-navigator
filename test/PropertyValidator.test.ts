@@ -1,18 +1,14 @@
 import { zipSync } from "fflate";
-import { LibraryIndex } from "../src/javaLibraries";
-import { projectFlow } from "../src/projectFlow";
-/**
- * test/PropertyValidator.test.ts
- */
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
 import { validatePlaceholders } from "../src/diagnostic";
+import { LibraryIndex } from "../src/javaLibraries";
+import { projectFlow } from "../src/projectFlow";
 import { validateProperties } from "../src/PropertyValidator";
 import * as utils from "../src/utils";
 
-// vscode API を丸ごとモック化
 jest.mock("vscode", () => {
   const actual = jest.requireActual("vscode");
   return {
@@ -20,7 +16,6 @@ jest.mock("vscode", () => {
     ...actual,
     workspace: { getConfiguration: jest.fn(), findFiles: jest.fn() },
     DiagnosticSeverity: { Error: 0, Warning: 1 },
-    // Position, Range, Diagnostic をコンストラクタとしてモック実装
     Position: class {
       constructor(
         public line: number,
@@ -52,13 +47,11 @@ jest.mock("vscode", () => {
   };
 });
 
-// outputChannel モック
 jest.mock("../src/outputChannel", () => ({
   __esModule: true,
   outputChannel: { appendLine: jest.fn() },
 }));
 
-// 推論関数、キーの検索、診断処理は実際の実装を通す。
 describe("Java ソースからのメッセージ診断", () => {
   let directory: string;
 
@@ -552,6 +545,81 @@ QgAZ
       ]);
     });
 
+    it("参照型の追加時は該当する JAR だけを読み、削除・再追加時は解析済みの結果を使う", async () => {
+      const first = path.join(dir, "audit.jar");
+      const second = path.join(dir, "labels.jar");
+      fs.writeFileSync(
+        first,
+        zipSync({
+          "demo/Audit.class": auditClass,
+          "META-INF/MANIFEST.MF": Buffer.from("Manifest-Version: 1.0\n"),
+        }),
+      );
+      fs.writeFileSync(
+        second,
+        zipSync({
+          "demo/Labels.java": Buffer.from(
+            "package demo; class Labels {void label(String key){messageSource.getMessage(key,null,null);} }",
+          ),
+          "demo/TraceAspect.java": Buffer.from(
+            "package demo; class TraceAspect {void run(Trace t){messageSource.getMessage(t.code(),null,null);} }",
+          ),
+        }),
+      );
+      const libraries = new LibraryIndex();
+      const files = [first, second];
+      const types = new Set(["demo.Audit"]);
+      const audit = ["MessageSource.getMessage", "demo.Audit#label/3:2"];
+      const label = ["MessageSource.getMessage", "demo.Labels#label/1:0"];
+      const aspect = ["MessageSource.getMessage", "demo.Trace#code"];
+      const initial = await libraries.read(files, types);
+      expect(initial).toContainEqual(audit);
+      expect(initial).toContainEqual(aspect);
+      expect(initial).not.toContainEqual(label);
+
+      const read = jest.spyOn(fs.promises, "readFile");
+      try {
+        types.add("demo.Missing");
+        expect(await libraries.read(files, types)).toEqual(initial);
+        expect(read).not.toHaveBeenCalled();
+
+        types.add("demo.Labels");
+        const both = await libraries.read(files, types);
+        expect(both).toEqual(expect.arrayContaining([audit, label, aspect]));
+        expect(read.mock.calls.map(([file]) => file)).toEqual([second]);
+
+        read.mockClear();
+        types.delete("demo.Audit");
+        expect(await libraries.read(files, types)).toEqual([label, aspect]);
+        types.add("demo.Audit");
+        expect(await libraries.read(files, types)).toEqual(both);
+        expect(read).not.toHaveBeenCalled();
+      } finally {
+        read.mockRestore();
+      }
+    });
+
+    it("参照型の増減に応じて展開サイズの上限を再評価し、上限外になった解析結果を除く", async () => {
+      const jar = path.join(dir, "limited.jar");
+      fs.writeFileSync(
+        jar,
+        zipSync({
+          "demo/Large.java": new Uint8Array(4 * 1024 * 1024 + 1),
+          "demo/Audit.class": auditClass,
+        }),
+      );
+      const libraries = new LibraryIndex();
+      const types = new Set(["demo.Large", "demo.Audit"]);
+      expect(await libraries.read([jar], types)).toEqual([]);
+      types.delete("demo.Large");
+      expect(await libraries.read([jar], types)).toContainEqual([
+        "MessageSource.getMessage",
+        "demo.Audit#label/3:2",
+      ]);
+      types.add("demo.Large");
+      expect(await libraries.read([jar], types)).toEqual([]);
+    });
+
     it("ソース JAR を優先し、更新されたソースの解析結果でキャッシュを置き換える", async () => {
       const jar = path.join(dir, "audit.jar");
       const source = path.join(dir, "audit-sources.jar");
@@ -926,6 +994,135 @@ QgAZ
       expect(await diagnose(use)).toMatchObject(
         [0, 1, 2].map((n) => ({ message: mismatch(n) })),
       );
+    });
+
+    it.each(["null", "new Object[]{}"])(
+      "Issue #1: 独自メソッドで取得した文言を後から整形する場合、取得時の %s を引数不足としない",
+      async (args) => {
+        const use = `import java.text.MessageFormat;
+          class App { void run() {
+            String msgTemplate = LabelUtils.getLabel("REPEAT", localeContext.getLocale());
+            jsfUtils.addWarnMessage(MessageFormat.format(msgTemplate, licensedUsersCount, currentUserNumber));
+          }}`;
+        await index(
+          use,
+          `class LabelUtils { static MessageSource messages;
+            static String getLabel(String key, Locale locale) {
+              return messages.getMessage(key, ${args}, locale);
+            }
+          }`,
+        );
+        expect(await diagnose(use)).toEqual([]);
+      },
+    );
+
+    it("同じキーの取得元ごとに後続の整形引数を判定し、過不足をキーの位置に一度だけ報告する", async () => {
+      const use = `import java.text.MessageFormat;
+        class App { void run(Texts t) {
+          MessageFormat.format(t.load("PLF2065"), x, y);
+          String pattern = t.load("PLF2065");
+          MessageFormat fmt = new MessageFormat(pattern);
+          fmt.format(new Object[]{x,y,z});
+          java.text.MessageFormat.format(t.load("PLF2065"), x, y, z, extra);
+          t.load("PLF2065");
+        }}`;
+      await index(
+        use,
+        `class Texts { String load(String id) {
+          return messageSource.getMessage(id, null, locale);
+        }}`,
+      );
+      expect(await diagnose(use)).toMatchObject([
+        { message: mismatch(2), range: { start: { line: 2 } } },
+        { message: mismatch(4), range: { start: { line: 6 } } },
+        { message: mismatch(0), range: { start: { line: 7 } } },
+      ]);
+    });
+
+    it("整形引数が動的または複数の利用箇所で異なる場合は個数を断定しない", async () => {
+      const use = `import java.text.MessageFormat;
+        class App { void run(Texts t, Object[] args) {
+          String pattern = t.load("PLF2065");
+          MessageFormat.format(pattern, x, y);
+          MessageFormat.format(pattern, x, y, z);
+          MessageFormat.format(t.load("PLF2065"), args);
+        }}`;
+      await index(
+        use,
+        `class Texts { String load(String id) {
+          return messageSource.getMessage(id, null, locale);
+        }}`,
+      );
+      expect(await diagnose(use)).toEqual([]);
+    });
+
+    it("取得時に渡した配列が空の場合だけ後続の MessageFormat の引数を使う", async () => {
+      const use = `import java.text.MessageFormat;
+        class App { void run(Texts t) {
+          MessageFormat.format(t.load("PLF2065", new Object[0]), x, y, z);
+          MessageFormat.format(t.load("PLF2065", new Object[]{x}), x, y, z);
+        }}`;
+      await index(
+        use,
+        `class Texts { String load(String id, Object[] args) {
+          return messageSource.getMessage(id, args, locale);
+        }}`,
+      );
+      expect(await diagnose(use)).toMatchObject([
+        { message: mismatch(1), range: { start: { line: 3 } } },
+      ]);
+    });
+
+    const templateLookup = `class Texts { String load(String id) {
+      return messageSource.getMessage(id, null, locale);
+    }}`;
+
+    it("Spring から直接取得した文言でも整形を行う段階の引数を検証する", async () => {
+      const use = `import java.text.MessageFormat;
+        class App { void run(MessageSource ms, Locale locale) {
+          String pattern = ms.getMessage("PLF2065", (Object[]) null, locale);
+          MessageFormat.format(pattern, x, y, z);
+          MessageFormat.format(ms.getMessage("PLF2065", null, locale), x, y);
+          MessageFormat.format(ms.getMessage("PLF2065", new Object[]{x}, locale), x, y, z);
+        }}`;
+      await index(use);
+      expect(await diagnose(use)).toMatchObject([
+        { message: mismatch(2), range: { start: { line: 4 } } },
+        { message: mismatch(1), range: { start: { line: 5 } } },
+      ]);
+    });
+
+    it("文言の再代入後や同名の独自フォーマッターの引数を取得元に適用しない", async () => {
+      const use = `import java.text.MessageFormat;
+        class App { void run(Texts t) {
+          String pattern = t.load("PLF2065");
+          pattern = otherTemplate;
+          MessageFormat.format(pattern, x, y, z);
+          custom.MessageFormat.format(t.load("PLF2065"), x, y, z);
+        }}`;
+      await index(use, templateLookup);
+      expect(await diagnose(use)).toMatchObject([
+        { message: mismatch(0), range: { start: { line: 2 } } },
+        { message: mismatch(0), range: { start: { line: 5 } } },
+      ]);
+    });
+
+    it("独自メソッド内で取得後に整形する場合は転送された引数を呼び出し元で数える", async () => {
+      const use = `class App { void run(Texts t) {
+        t.render("PLF2065", x, y, z);
+        t.render("PLF2065", x, y);
+      }}`;
+      await index(
+        use,
+        `import java.text.MessageFormat;
+        class Texts { String render(String id, Object... values) {
+          String pattern = messageSource.getMessage(id, null, locale);
+          return MessageFormat.format(pattern, values);
+        }}`,
+      );
+      expect(await diagnose(use)).toMatchObject([
+        { message: mismatch(2), range: { start: { line: 2 } } },
+      ]);
     });
 
     it("固定の引数を補うラッパーは呼び出し時の引数数で誤判定しない", async () => {
@@ -1522,6 +1719,45 @@ AAArKyy5AAcBAAEBuQANBABXKyy5ABMBAC0BuQANBABXGQQsuQAWAQAttgAZsQAAAAAAAA==
   });
 });
 
+describe("Kotlin 解析の初期化", () => {
+  it("Java だけでは初期化せず、並行する Kotlin の検証と再走査で初期化を一度だけ行う", async () => {
+    await jest.isolateModulesAsync(async () => {
+      const kotlin = await import("../src/kotlin");
+      const runtime = await import("../src/kotlinRuntime");
+      const initialize = jest.spyOn(kotlin, "initialize");
+      const createIndex = jest.spyOn(runtime, "createKotlinIndex");
+      const { prepareKotlin } = await import("../src/source");
+      const { ProjectFlow } = await import("../src/projectFlow");
+      const flow = new ProjectFlow();
+      try {
+        flow.update("App.java", 'class App { void run() { log("JAVA"); } }');
+        expect(initialize).not.toHaveBeenCalled();
+        expect(createIndex).not.toHaveBeenCalled();
+
+        await Promise.all([prepareKotlin(), prepareKotlin()]);
+        const source =
+          'fun show() = messageSource.getMessage("welcome", null, locale)';
+        flow.update("App.kt", source);
+        expect(flow.syntax(source, "App.kt").calls[0].key?.value).toBe(
+          "welcome",
+        );
+        flow.update("Page.kt", source);
+        expect(createIndex).toHaveBeenCalledTimes(1);
+        flow.reset();
+        await prepareKotlin();
+        expect(flow.syntax(source, "Page.kt").calls[0].key?.value).toBe(
+          "welcome",
+        );
+        expect(initialize).toHaveBeenCalledTimes(1);
+        expect(createIndex).toHaveBeenCalledTimes(2);
+      } finally {
+        createIndex.mockRestore();
+        initialize.mockRestore();
+      }
+    });
+  });
+});
+
 describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診断", () => {
   let directory: string;
   beforeAll(async () => {
@@ -1775,6 +2011,25 @@ describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診
       ["missing", 1, expect.stringContaining("Undefined")],
     ]);
   });
+  it("一括検証をやり直したら前回の Kotlin 定数を引き継がず、新しい定義で診断する", async () => {
+    const source =
+      "package api\nfun show() = messageSource.getMessage(Keys.TITLE, null, locale)";
+    const keys = 'package api\nobject Keys { const val TITLE = "welcome" }';
+    projectFlow.update("Keys.kt", keys);
+    expect(await diagnose(source)).toEqual([
+      ["Keys.TITLE", 0, expect.stringContaining("provided argument count (0)")],
+    ]);
+
+    projectFlow.reset();
+    expect(await diagnose(source)).toEqual([]);
+    projectFlow.update("Keys.kt", keys.replace("welcome", "order.done"));
+    expect(await diagnose(source)).toEqual([]);
+    projectFlow.update("Keys.kt", keys.replace("welcome", "missing"));
+    expect(await diagnose(source)).toEqual([
+      ["Keys.TITLE", 1, expect.stringContaining("missing")],
+    ]);
+  });
+
   it("定数を後から読み込んだ場合と変更・削除した場合に参照元だけを再評価する", async () => {
     const app =
       "package api\nfun render() = messageSource.getMessage(Keys.WELCOME, null, locale)";
@@ -1887,6 +2142,127 @@ describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診
       "}",
     ].join("\n");
     expect(await diagnose(source)).toEqual([]);
+  });
+
+  describe("Spring から取得した文言の後続の MessageFormat 整形", () => {
+    const lookup = 'ms.getMessage("welcome", null, locale)';
+    const check = (body: string) =>
+      diagnose(
+        [
+          "import java.text.MessageFormat",
+          "import org.springframework.context.MessageSource",
+          "fun show(ms: MessageSource, values: Array<Any>) {",
+          body,
+          "}",
+        ].join("\n"),
+      );
+
+    it.each([
+      "MessageFormat.format(" + lookup + ", user)",
+      "val template = " + lookup + "\nMessageFormat.format(template, user)",
+      'val msg = ms.getMessage("welcome", emptyArray<Any>(), locale)\njava.text.MessageFormat.format(msg, *arrayOf(user))',
+      'MessageFormat.format(ms.getMessage(code="welcome", locale=locale, args=null), user)',
+    ])("後で正しい個数を渡した場合は診断しない（%s）", async (body) => {
+      expect(await check(body)).toEqual([]);
+    });
+
+    it.each([
+      "MessageFormat.format(" + lookup + ", user, id)",
+      "val template = " + lookup + "\nMessageFormat.format(template, user, id)",
+      "val template = " +
+        lookup +
+        "\nMessageFormat.format(template, user, id)\nMessageFormat.format(template, a, b)",
+    ])("取得行に整形時の実際の個数を報告する（%s）", async (body) => {
+      expect(await check(body)).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (2)")],
+      ]);
+    });
+
+    it.each([
+      "val template = " +
+        lookup +
+        "\nMessageFormat.format(template, user)\nMessageFormat.format(template, user, id)",
+      "var template = " +
+        lookup +
+        "\ntemplate = other\nMessageFormat.format(template, user, id)",
+      "MessageFormat.format(" + lookup + ", *values)",
+    ])("整形時の個数を断定できない場合は誤診断しない（%s）", async (body) => {
+      expect(await check(body)).toEqual([]);
+    });
+
+    it("整形メソッドの前後に空白や改行を入れても変数を追跡する", async () => {
+      expect(
+        await check(
+          "val msg = " + lookup + "\nMessageFormat\n  . format(msg, user)",
+        ),
+      ).toEqual([]);
+    });
+
+    it("複数行文字列のバックスラッシュは変数展開を無効にしない", async () => {
+      expect(
+        await check('ms.getMessage("""prefix.\\$amount""", null, locale)'),
+      ).toEqual([]);
+    });
+
+    it("整形より後の再代入や別のオブジェクトへの代入は引数の判定に影響しない", async () => {
+      expect(
+        await check(
+          [
+            "var template = " + lookup,
+            "view.template = other",
+            "MessageFormat.format(template, user, id)",
+            "template = other",
+          ].join("\n"),
+        ),
+      ).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (2)")],
+      ]);
+    });
+
+    it("Kotlin の複数行文字列で実行時に展開する変数は固定キーと判定しない", async () => {
+      expect(
+        await check('ms.getMessage("""welcome.$user""", null, locale)'),
+      ).toEqual([]);
+    });
+
+    it("取得時点で渡した配列があればその要素数を優先する", async () => {
+      expect(
+        await check(
+          'MessageFormat.format(ms.getMessage("welcome", arrayOf(a,b), locale), x)',
+        ),
+      ).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (2)")],
+      ]);
+    });
+
+    it("別のスコープや独自の format を関連付けず、未整形の取得だけを指摘する", async () => {
+      expect(
+        await check(
+          [
+            "if (ok) { val msg = " +
+              lookup +
+              "; MessageFormat.format(msg, a) }",
+            "val msg = " + lookup,
+            "custom.MessageFormat.format(msg, b)",
+          ].join("\n"),
+        ),
+      ).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (0)")],
+      ]);
+    });
+  });
+
+  it("独自の取得関数が返す Kotlin の文言を MessageFormat で整形する引数を検証する", async () => {
+    const source = [
+      "import java.text.MessageFormat",
+      "fun show() {",
+      '  MessageFormat.format(labels.text("welcome"), user)',
+      '  MessageFormat.format(labels.text("PLF2065"), user, id)',
+      "}",
+    ].join("\n");
+    expect(await diagnose(source)).toEqual([
+      ["PLF2065", 0, expect.stringContaining("provided argument count (2)")],
+    ]);
   });
 
   it("ResourceBundle のメッセージを整形する場合に限って引数の個数を検証する", async () => {

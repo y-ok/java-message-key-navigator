@@ -6,10 +6,12 @@ import {
   textOutput,
   type ArgumentCount,
   type Edge,
+  type JavaFacts,
   type Reference,
 } from "./javaFlow";
 import type { KotlinIndex } from "./kotlin";
-import type { SourceCall } from "./source";
+import { createKotlinIndex } from "./kotlinRuntime";
+import type { ResolvedCall, SourceCall } from "./source";
 
 type Summary = {
   edges: Edge[];
@@ -24,7 +26,7 @@ type Rule =
 export type PlaceholderUse = number | "unknown" | "unexpanded";
 
 type Matches = {
-  calls: Map<SourceCall, Reference[]>;
+  calls: Map<SourceCall | ResolvedCall, Reference[]>;
   starts: Set<number>;
   counts: Map<number, PlaceholderUse>;
 };
@@ -146,9 +148,11 @@ export class ProjectFlow {
       : parseJava(source);
   }
 
+  /**
+   * Creates an index only when a scan encounters Kotlin for the first time.
+   */
   get kotlinIndex(): KotlinIndex {
-    const { KotlinIndex }: typeof import("./kotlin") = require("./kotlin");
-    return (this.kotlin ??= new KotlinIndex());
+    return (this.kotlin ??= createKotlinIndex());
   }
 
   private files = new Map<string, Summary>();
@@ -183,13 +187,17 @@ export class ProjectFlow {
    * @param files Definition ranges grouped by properties file.
    */
   setDefinitions(files: Map<unknown, Map<string, unknown>>) {
-    this.definitions = new Set();
+    const next = new Set<string>();
     for (const file of files.values()) {
       for (const key of file.keys()) {
-        this.definitions.add(key);
+        next.add(key);
       }
     }
-    this.dirty = this.files.size > 0;
+    // Inference depends on the available keys, not their values or ranges.
+    if (!isDeepStrictEqual(this.definitions, next)) {
+      this.definitions = next;
+      this.dirty ||= this.files.size > 0;
+    }
   }
 
   /**
@@ -200,14 +208,14 @@ export class ProjectFlow {
    * @param source Updated source, omitted when the file has been deleted.
    */
   update(path: string, source?: string) {
-    const kotlin = path.endsWith(".kt");
+    const kotlin = path.endsWith(".kt") ? this.kotlinIndex : undefined;
     if (kotlin) {
-      this.kotlinIndex.update(path, source);
-      this.dirty ||= this.kotlinIndex.affected.size > 0;
+      kotlin.update(path, source);
+      this.dirty ||= kotlin.affected.size > 0;
     }
     if (source) {
       const { references, edges, imports } = kotlin
-        ? this.kotlinIndex.read(path, source).facts
+        ? kotlin.read(path, source).facts
         : javaFacts(source);
       if (references.length || edges.length) {
         const uses = references.map(({ slot, key }): [string, string] => [
@@ -325,11 +333,12 @@ export class ProjectFlow {
     if (
       !this.rules.size &&
       !this.outputs.size &&
-      !source.includes("getString")
+      !source.includes("getString") &&
+      !source.includes("MessageFormat")
     ) {
       return;
     }
-    const facts = path.endsWith(".kt")
+    const facts: JavaFacts = path.endsWith(".kt")
       ? this.kotlinIndex.read(path, source).facts
       : javaFacts(source);
     const cached = this.matches.get(facts);
@@ -362,8 +371,13 @@ export class ProjectFlow {
               count,
               "bindings" in ref.call
                 ? ref.call.bindings
-                : javaFacts(source).argumentsOf(ref.call),
+                : facts.argumentsOf!(ref.call),
             );
+          }
+          // A wrapper can return a template. Only defer to MessageFormat
+          // when the lookup itself is known to supply no arguments.
+          if (count === 0 && ref.formatCount !== undefined) {
+            count = ref.formatCount;
           }
           result.counts.set(
             ref.key.start,

@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { Node, Parser } from "web-tree-sitter";
 import { decodeJavaString, type KeyLiteral } from "./javaAst";
 import {
+  localFacts,
   lookup,
   parameter,
   textOutput,
@@ -10,26 +11,23 @@ import {
   type JavaFacts,
 } from "./javaFlow";
 import { stringArguments } from "./javaMessageApis";
-import type { KotlinCall } from "./source";
+import type { KotlinCall, ResolvedCall } from "./source";
 
 let parser: Parser;
-let loading: Promise<void> | undefined;
 
 /**
- * Instantiates the bundled Tree-sitter runtime once. Explicitly loading bytes
+ * Instantiates the bundled Tree-sitter runtime. Explicitly loading bytes
  * also works in extension hosts without a browser or network connection.
  */
-export function initialize() {
-  return (loading ??= (async () => {
-    const ts: typeof import("web-tree-sitter") = require("web-tree-sitter");
-    await ts.Parser.init();
-    const grammar = await readFile(
-      require.resolve("@lumis-sh/wasm-kotlin/tree-sitter-kotlin.wasm"),
-    );
-    const language = await ts.Language.load(grammar);
-    parser = new ts.Parser();
-    parser.setLanguage(language);
-  })());
+export async function initialize() {
+  const ts: typeof import("web-tree-sitter") = require("web-tree-sitter");
+  await ts.Parser.init();
+  const grammar = await readFile(
+    require.resolve("@lumis-sh/wasm-kotlin/tree-sitter-kotlin.wasm"),
+  );
+  const language = await ts.Language.load(grammar);
+  parser = new ts.Parser();
+  parser.setLanguage(language);
 }
 
 type Param = { name: string; rest: boolean; fallback: ArgumentCount };
@@ -42,6 +40,10 @@ type Binding = {
   end: number;
   type: string;
   origin?: string;
+  local?: boolean;
+  template?: number;
+  reassigned?: number;
+  values?: { start: number; value: string }[];
   count: ArgumentCount;
 };
 type Attribute = {
@@ -52,7 +54,7 @@ type Attribute = {
 };
 type Argument = { label: string; expr: Node };
 type KotlinSyntax = {
-  calls: KotlinCall[];
+  calls: ResolvedCall[];
   attributes: Attribute[];
   dynamic: { prefix: string; suffix: string }[];
   facts: Omit<JavaFacts, "argumentsOf">;
@@ -71,6 +73,23 @@ export class KotlinIndex {
   private symbols = new Map<string, Map<string, SymbolValue>>();
   private readers = new Map<string, Set<string>>();
   private last?: { path: string; source: string; result: KotlinSyntax };
+
+  /**
+   * Primes the scan with facts from the same immutable source. An external
+   * lookup, even an unsuccessful one, must be resolved against the new index.
+   *
+   * @param path Source path for the current validation.
+   * @param source Text of the snapshot being validated.
+   * @param local Previous self-contained result for this snapshot.
+   */
+  localSyntax(path: string, source: string, local?: KotlinSyntax) {
+    if (local) {
+      this.last = { path, source, result: local };
+      return local;
+    }
+    const result = this.read(path, source);
+    return result.reads.size ? undefined : result;
+  }
 
   /**
    * Parses an editor snapshot without publishing incomplete completion text.
@@ -118,11 +137,15 @@ export class KotlinIndex {
       }
       this.files.delete(path);
     }
-    const names = new Set(previous?.exports.keys());
+    // The first visit can iterate exports directly. Only edits need the
+    // union of previous and current names to discover removals.
+    const names = previous && new Set(previous.exports.keys());
     if (next) {
       this.files.set(path, { exports: next.exports, reads: next.reads });
-      for (const name of next.exports.keys()) {
-        names.add(name);
+      if (names) {
+        for (const name of next.exports.keys()) {
+          names.add(name);
+        }
       }
       for (const symbol of next.reads) {
         const readers = this.readers.get(symbol) ?? new Set();
@@ -130,9 +153,9 @@ export class KotlinIndex {
         this.readers.set(symbol, readers);
       }
     }
-    for (const name of names) {
+    for (const name of names ?? (next ? next.exports.keys() : [])) {
       const value = next ? next.exports.get(name) : undefined;
-      if (isDeepStrictEqual(previous?.exports.get(name), value)) {
+      if (previous && isDeepStrictEqual(previous.exports.get(name), value)) {
         continue;
       }
       const definitions = this.symbols.get(name) ?? new Map();
@@ -173,13 +196,22 @@ function expressions(source: string) {
   };
   const variable = (name: string, pos: number) =>
     names.get(name)?.find((b) => b.start <= pos && pos < b.end);
-  const argsOf = (list: Node) =>
-    list.namedChildren
-      .filter((c) => c.type === "value_argument" && c.childCount)
-      .map((n) => {
-        const label = n.children.find((c) => c.type === "=");
-        return { label: label ? text(n.firstChild!) : "", expr: n.lastChild! };
+  const argsOf = (list: Node) => {
+    const args: Argument[] = [];
+    for (const node of list.namedChildren) {
+      // Tree-sitter caches the child list, including for incomplete arguments.
+      if (node.type !== "value_argument" || !node.children.length) {
+        continue;
+      }
+      const parts = node.children;
+      const named = parts.length > 1 && parts.some((c) => c.type === "=");
+      args.push({
+        label: named ? text(parts[0]) : "",
+        expr: parts[parts.length - 1],
       });
+    }
+    return args;
+  };
   const extent = (expr: Node): ArgumentCount => {
     if (expr.type === "null") {
       return 0;
@@ -212,16 +244,27 @@ function expressions(source: string) {
         return left + right;
       }
     }
-    if (
-      node.type !== "string_literal" ||
-      node.namedChildren.some((n) => n.type.startsWith("interpolated_"))
-    ) {
+    if (node.type !== "string_literal") {
       return;
     }
     const raw = text(node);
-    return raw.startsWith('"""')
-      ? raw.slice(3, -3)
-      : decodeJavaString(raw.slice(1, -1));
+    const triple = raw.startsWith('"""');
+    const value = triple ? raw.slice(3, -3) : raw.slice(1, -1);
+    if (!raw.includes("$")) {
+      return triple ? value : decodeJavaString(value);
+    }
+    if (triple) {
+      // Backslashes in a raw string do not escape a following dollar sign.
+      // Only constant character templates emitted by completion are static.
+      const characters = /\$\{'(\$|\\["nr])'\}/g;
+      if (/\$[{_\x60\p{L}]/u.test(value.replace(characters, ""))) {
+        return;
+      }
+      return value.replace(characters, (_, ch: string) => decodeJavaString(ch));
+    }
+    return node.namedChildren.some((n) => n.type.startsWith("interpolated_"))
+      ? undefined
+      : decodeJavaString(value);
   };
 
   const varargCount = (args: Argument[]): ArgumentCount => {
@@ -266,7 +309,7 @@ function declarations(
   result: KotlinSyntax,
   reader: ReturnType<typeof expressions>,
 ) {
-  const { text, child, register, extent, staticString } = reader;
+  const { text, child, register, variable, extent, staticString } = reader;
   const { facts, exports: symbols } = result;
   const nodes = root.descendantsOfType([
     "package_header",
@@ -275,6 +318,7 @@ function declarations(
     "object_declaration",
     "function_declaration",
     "property_declaration",
+    "assignment",
     "call_expression",
     "annotation",
   ]);
@@ -282,6 +326,8 @@ function declarations(
   let pkg = "";
   const scopes: Scope[] = [];
   const pending: [Node, Scope][] = [];
+  const formatters: [Node, Scope][] = [];
+  const hasFormatter = source.includes("MessageFormat");
   const qualify = (name: string) =>
     imports.get(name) ?? (pkg && !name.includes(".") ? pkg + "." + name : name);
   const define = (id: string, value: SymbolValue) =>
@@ -378,6 +424,15 @@ function declarations(
                 : 1,
         });
       }
+    } else if (kind === "assignment") {
+      const binding = variable(text(node.firstNamedChild!), node.startIndex);
+      if (binding) {
+        binding.reassigned ??= node.startIndex;
+      }
+      const value = staticString(node.lastNamedChild!);
+      if (binding && value !== undefined) {
+        (binding.values ??= []).push({ start: node.endIndex, value });
+      }
     } else if (kind === "property_declaration") {
       const decl = child(node, "variable_declaration");
       if (!decl) {
@@ -395,9 +450,18 @@ function declarations(
         : (inferred?.[1] ?? inferred?.[2] ?? "");
       const fixed = child(node, "binding_pattern_kind")!;
       const stable = text(fixed) === "val";
+      const literal = staticString(value);
+      const local = !!scope.method;
+      const start = local ? node.endIndex : scope.start;
       register(name, {
-        start: scope.method ? node.endIndex : scope.start,
-        end: scope.end,
+        start,
+        end: local ? node.parent!.endIndex : scope.end,
+        local,
+        template:
+          hasFormatter && local && value.type === "call_expression"
+            ? value.startIndex
+            : undefined,
+        values: literal === undefined ? undefined : [{ start, value: literal }],
         type,
         count: stable ? extent(value) : "unknown",
       });
@@ -406,16 +470,27 @@ function declarations(
         node.firstNamedChild!.type === "modifiers" &&
         /\bconst\b/.test(text(node.firstNamedChild!))
       ) {
-        const literal = staticString(value);
         if (literal !== undefined) {
           define(scope.owner + "#" + name, literal);
         }
       }
+    } else if (
+      hasFormatter &&
+      kind === "call_expression" &&
+      /\.\s*format$/.test(text(node.firstNamedChild!))
+    ) {
+      // A formatter can read a local initialized by an earlier lookup.
+      formatters.push([node, scope]);
     } else {
       pending.push([node, scope]);
     }
   }
-  return { pending, pkg, imports, qualify };
+  return {
+    pending: formatters.length ? formatters.concat(pending) : pending,
+    pkg,
+    imports,
+    qualify,
+  };
 }
 
 /**
@@ -483,11 +558,19 @@ function analyze(
       expr.type === "simple_identifier" ||
       expr.type === "navigation_expression"
     ) {
-      const constant = resolveName(raw, scope.owner);
-      if (
-        typeof constant === "string" &&
-        !variable(raw, expr.startIndex)?.origin
-      ) {
+      const binding = variable(raw, expr.startIndex);
+      if (track && binding?.values) {
+        for (const candidate of binding.values) {
+          if (candidate.start <= expr.startIndex) {
+            (facts.possibleKeys ??= new Set()).add(candidate.value);
+          }
+        }
+      }
+      // A local declaration shadows an exported constant of the same name.
+      const constant = binding?.local
+        ? undefined
+        : resolveName(raw, scope.owner);
+      if (typeof constant === "string" && !binding?.origin) {
         value = constant;
       }
     }
@@ -535,8 +618,7 @@ function analyze(
       }
     }
   };
-  // Outer calls precede their arguments in the tree. Keep the format count
-  // tied to the exact getString expression, even with several lookups.
+  // Associate each format count with the exact lookup expression.
   const formats = new Map<number, ArgumentCount>();
   for (const [node, scope] of pending) {
     if (node.type === "annotation") {
@@ -597,11 +679,19 @@ function analyze(
         (!receiver &&
           scope.method?.owner === "org.springframework.context.MessageSource"));
     if (name === "format" && owner === "java.text.MessageFormat") {
-      formats.set(args[0].expr.startIndex, varargCount(args.slice(1)));
+      const pattern = args[0].expr;
+      const binding = variable(text(pattern), pattern.startIndex);
+      const start = binding?.template ?? pattern.startIndex;
+      const supplied = varargCount(args.slice(1));
+      const previous = formats.get(start);
+      const uncertain =
+        (binding?.reassigned !== undefined &&
+          binding.reassigned < pattern.startIndex) ||
+        (previous !== undefined && previous !== supplied);
+      formats.set(start, uncertain ? "unknown" : supplied);
       continue;
     }
     const bundle = name === "getString" && owner === "java.util.ResourceBundle";
-    const values = args.map((a) => a.expr);
     const stream = /^(?:java\.lang\.)?System\.(?:out|err)$/.test(receiver);
     const logger = /^(?:org\.slf4j|org\.apache\.logging\.log4j)\.Logger$/.test(
       owner,
@@ -616,6 +706,7 @@ function analyze(
       ) {
         continue;
       }
+      const values = args.map((a) => a.expr);
       const format = staticString(values[0]);
       const output =
         format === undefined
@@ -631,12 +722,37 @@ function analyze(
       }
       continue;
     }
-    const signature =
-      spring || bundle
-        ? undefined
-        : receiver
-          ? find(owner + "#" + name)
-          : resolveName(name, owner);
+    // Standard lookups never forward the other arguments to a wrapper.
+    // Keep just the key and count, including symbolic counts on outgoing edges.
+    const formatted = formats.get(node.startIndex);
+    if (spring || bundle) {
+      const code = spring ? args.find((a) => a.label === "code") : undefined;
+      const arg = (code ?? args[0]).expr;
+      const array = args.find((a) => a.label === "args") ?? args[1];
+      const provided = spring && array ? extent(array.expr) : undefined;
+      const count =
+        provided === 0
+          ? (formatted ?? 0)
+          : (provided ?? formatted ?? "unknown");
+      const key = keyOf(arg, scope, true);
+      result.calls.push({
+        target,
+        key,
+        spring: true,
+        supplied: typeof count === "number" ? count : "unknown",
+      });
+      if (!key) {
+        const origin = originOf(arg, scope);
+        if (origin) {
+          facts.edges.push([lookup, origin, count]);
+        }
+      }
+      continue;
+    }
+    const values = args.map((a) => a.expr);
+    const signature = receiver
+      ? find(owner + "#" + name)
+      : resolveName(name, owner);
     const method =
       signature && typeof signature === "object" && "params" in signature
         ? signature
@@ -645,17 +761,7 @@ function analyze(
     const indexes = args.map(({ label }, i) =>
       label && params ? params.findIndex((p) => p.name === label) : i,
     );
-    const keyIndex = spring
-      ? Math.max(
-          0,
-          args.findIndex((a) => a.label === "code"),
-        )
-      : indexes.indexOf(0);
-    const array = args.find((a) => a.label === "args") ?? args[1];
-    const count =
-      spring && array
-        ? extent(array.expr)
-        : (formats.get(node.startIndex) ?? "unknown");
+    const keyIndex = indexes.indexOf(0);
     const bindings = params
       ? params.map((p, i) => {
           const actual = args.filter(
@@ -671,12 +777,12 @@ function analyze(
       params?.length === 2 && params[1].rest ? "*" : bindings.length;
     const call: KotlinCall = {
       target,
-      spring: spring || bundle,
+      spring: false,
       bindings,
       supplied:
-        typeof count === "number"
-          ? count
-          : spring || bundle || method
+        typeof formatted === "number"
+          ? formatted
+          : method
             ? "unknown"
             : args.length - 1,
     };
@@ -685,29 +791,28 @@ function analyze(
       owner = method.owner;
     }
     for (const [i, arg] of values.entries()) {
-      if (call.spring && i !== keyIndex) {
-        continue;
-      }
       const key = keyOf(arg, scope, i === keyIndex);
-      const slot = call.spring
-        ? lookup
-        : parameter(owner, method?.name ?? name, arity, indexes[i]);
+      const slot = parameter(owner, method?.name ?? name, arity, indexes[i]);
       if (key) {
         if (i === keyIndex) {
           call.key = key;
         }
-        if (!call.spring) {
-          facts.references.push({ slot, key, call });
-        }
+        facts.references.push({ slot, key, call });
       } else {
         const origin = originOf(arg, scope);
         if (origin) {
-          facts.edges.push(
-            call.spring ? [lookup, origin, count] : [slot, origin, ...bindings],
-          );
+          facts.edges.push([slot, origin, ...bindings]);
         }
       }
     }
+  }
+  if (
+    !facts.possibleKeys &&
+    !facts.edges.length &&
+    !facts.references.length &&
+    !facts.imports.size
+  ) {
+    result.facts = localFacts;
   }
   return result;
 }

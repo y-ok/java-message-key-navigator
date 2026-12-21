@@ -101,18 +101,18 @@ function supportedTargets(
  * @param definedKeys Keys loaded from the configured properties files.
  * @param path Source file path.
  */
-export function inferMethodPatterns(
+function methodTargets(
   source: string,
   definedKeys: Set<string>,
   path?: string,
-): string[] {
+): Set<string> {
   const { calls } = projectFlow.syntax(source, path);
   const ordinary = calls.filter(
     (call) => !call.spring && !consoleMethod.test(call.target),
   );
   const methods = supportedTargets(ordinary, definedKeys);
   if (ordinary.length === calls.length) {
-    return [...methods];
+    return methods;
   }
   const ordinaryPaths = new Set(ordinary.map((call) => call.target));
   for (const call of calls) {
@@ -120,7 +120,22 @@ export function inferMethodPatterns(
       methods.add(call.target);
     }
   }
-  return [...methods];
+  return methods;
+}
+
+/**
+ * Supplies the method paths used for completion in an incomplete document.
+ *
+ * @param source Source text with the current literal cleared.
+ * @param definedKeys Keys loaded from the selected message files.
+ * @param path Source file path.
+ */
+export function inferMethodPatterns(
+  source: string,
+  definedKeys: Set<string>,
+  path?: string,
+): string[] {
+  return [...methodTargets(source, definedKeys, path)];
 }
 
 /**
@@ -141,6 +156,28 @@ export function inferAnnotationTargets(
     definedKeys,
   );
 }
+
+/**
+ * Shares the source text and inferred targets between diagnostics for one
+ * validation pass. Annotation targets use a separate Name#attribute syntax.
+ *
+ * @param text Source text being validated.
+ * @param keys Key index for the current message definitions.
+ * @param path Source file path.
+ */
+export function inferValidationTargets(
+  text: string,
+  keys: Set<string>,
+  path: string,
+) {
+  const targets = methodTargets(text, keys, path);
+  for (const attribute of inferAnnotationTargets(text, keys, path)) {
+    targets.add(attribute);
+  }
+  return { text, keys, targets };
+}
+
+export type ValidationTargets = ReturnType<typeof inferValidationTargets>;
 
 /**
  * Escapes regular-expression metacharacters in a Java name.
@@ -174,6 +211,7 @@ function annotationPattern(target: string): string {
  * @param context Full document with the edited key cleared, including later declarations.
  * @param path Source file path.
  * @param definedKeys Loaded keys for matching the typed prefix or a sibling attribute.
+ * @param quote Last opening delimiter character when the caller has identified the literal.
  */
 export function matchesInferredCompletionContext(
   lineUntilPosition: string,
@@ -182,11 +220,11 @@ export function matchesInferredCompletionContext(
   context?: string,
   definedKeys: ReadonlySet<string> = new Set(),
   path?: string,
-): boolean {
-  const quote = Math.max(
+  quote = Math.max(
     lineUntilPosition.lastIndexOf('"'),
     lineUntilPosition.lastIndexOf("'"),
-  );
+  ),
+): boolean {
   if (quote < 0) {
     return false;
   }
@@ -286,7 +324,7 @@ export function messagePatterns(
   definedKeys: Set<string>,
   path?: string,
 ): MessagePattern[] {
-  const methods = new Set(inferMethodPatterns(source, definedKeys, path));
+  const methods = methodTargets(source, definedKeys, path);
   const fallback = "messageSource.getMessage";
   if (
     !projectFlow
@@ -320,11 +358,12 @@ export function messagePatterns(
  */
 export function* messageKeys(
   source: string,
-  patterns?: MessagePattern[],
+  patterns?: MessagePattern[] | ReadonlySet<string>,
   path?: string,
 ): Generator<KeyLiteral> {
-  const targets =
-    patterns && new Set(patterns.map((pattern) => pattern.target));
+  const targets = Array.isArray(patterns)
+    ? new Set(patterns.map((pattern) => pattern.target))
+    : patterns;
   const { calls, attributes } = projectFlow.syntax(source, path);
   const flow = projectFlow.forSource(source, path);
   for (const call of calls) {
@@ -352,6 +391,21 @@ export function* messageKeys(
       yield key;
     }
   }
+}
+
+/**
+ * Collects possible references, including literals that might become
+ * recognizable when a definition is added.
+ *
+ * @param text Current source text.
+ * @param path Source file path.
+ */
+export function referencedKeys(text: string, path: string) {
+  const keys = new Set<string>();
+  for (const key of messageKeys(text, undefined, path)) {
+    keys.add(key.value);
+  }
+  return keys;
 }
 
 /**

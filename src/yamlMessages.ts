@@ -1,5 +1,5 @@
 import type { YAMLMap } from "yaml";
-import type { PropertyEntry } from "./utils";
+import type { DuplicateKey, PropertyEntry } from "./utils";
 
 type Group = {
   indent: number;
@@ -10,14 +10,15 @@ type Group = {
 
 type YamlIndex = {
   entries: Map<string, PropertyEntry>;
-  duplicates: PropertyEntry[];
+  duplicates: DuplicateKey[];
   problem?: { line: number; start: number; message: string };
   groups: Map<string, Group>;
   occupied: Set<string>;
   step: number;
 };
 
-const cache = new Map<string, { text: string; index: YamlIndex }>();
+type YamlSnapshot = YamlIndex & { lines: string[] };
+const cache = new Map<string, { text: string; index: YamlSnapshot }>();
 
 /**
  * Identifies YAML independently of the editor's language mode.
@@ -52,9 +53,79 @@ export function yamlMessages(path: string, text: string) {
   if (previous?.text === text) {
     return previous.index;
   }
-  const index = parseYaml(text);
+  const lines = text.split(/\r?\n/);
+  const updated = previous && updateYamlValue(previous.index, lines);
+  const index = { ...(updated ?? parseYaml(text)), lines };
   cache.set(path, { text, index });
   return index;
+}
+
+/**
+ * Reparse a single scalar only when its block key, indentation and quoting
+ * stay the same. The containing groups and all other line numbers then stay
+ * valid. A directive can change how the parser resolves a standalone value.
+ *
+ * @param previous Last parsed document for this path.
+ * @param lines Current physical lines without line endings.
+ */
+function updateYamlValue(previous: YamlSnapshot, lines: string[]) {
+  if (previous.duplicates.length || previous.lines.length !== lines.length) {
+    return;
+  }
+  let changed = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (lines[i].startsWith("%")) {
+      return;
+    }
+    if (previous.lines[i] !== lines[i]) {
+      if (changed !== -1) {
+        return;
+      }
+      changed = i;
+    }
+  }
+  if (changed === -1) {
+    return previous;
+  }
+
+  // An indented comment after the value can belong to this scalar. Keep
+  // its source position in sync with a full parse for deletion actions.
+  for (let i = changed + 1; i < lines.length; i++) {
+    const next = lines[i].trimStart();
+    if (next.startsWith("#")) {
+      return;
+    }
+    if (next) {
+      break;
+    }
+  }
+
+  // Exclude tags, anchors, aliases, block scalars and complex keys.
+  const prefix = /^ *([\w.-]+) *: +(?:['"]|(?=[^\s!&*|>'"]))/;
+  const match = prefix.exec(lines[changed]);
+  if (!match || prefix.exec(previous.lines[changed])?.[0] !== match[0]) {
+    return;
+  }
+  for (const entry of previous.entries.values()) {
+    if (
+      entry.line !== changed ||
+      entry.lastLine !== changed ||
+      entry.readOnly
+    ) {
+      continue;
+    }
+    const parsed = parseYaml(lines[changed]).entries.get(match[1]);
+    if (!parsed) {
+      return;
+    }
+    const entries = new Map(previous.entries);
+    entries.set(entry.key, {
+      ...entry,
+      value: parsed.value,
+      commentStart: parsed.commentStart,
+    });
+    return { ...previous, entries };
+  }
 }
 
 /**
@@ -116,6 +187,7 @@ function parseYaml(text: string): YamlIndex {
         index.step = indent - parentIndent;
       }
     }
+    const firstLines = new Map<string, number>();
     for (const { key, value } of map.items) {
       if (!isScalar(key) || !key.source || key.anchor) {
         continue;
@@ -125,6 +197,21 @@ function parseYaml(text: string): YamlIndex {
       const path = prefix + name;
       const [from, to] = key.range;
       const { line, col } = counter.linePos(from);
+      // YAML requires unique names within a mapping, including groups,
+      // nulls and non-string values that are not indexed as messages.
+      const first = firstLines.get(name);
+      if (first === undefined) {
+        firstLines.set(name, line - 1);
+      } else {
+        index.duplicates.push({
+          key: path,
+          line: line - 1,
+          lastLine: line - 1,
+          start: col - 1,
+          keyLength: to - from,
+          firstLine: first,
+        });
+      }
       group.children.push({ name, line: line - 1 });
       index.occupied.add(path);
       if (!value || value.anchor) {
@@ -165,7 +252,7 @@ function parseYaml(text: string): YamlIndex {
         value: value.value,
         line: line - 1,
         start: col - 1,
-        firstLine: previous?.firstLine ?? line - 1,
+        firstLine: previous?.firstLine ?? first ?? line - 1,
         keyLength: to - from,
         lastLine,
         hasSeparator: true,
@@ -173,12 +260,14 @@ function parseYaml(text: string): YamlIndex {
         readOnly:
           !!map.flow ||
           !!previous ||
+          first !== undefined ||
           col - 1 !== indent ||
           (!!value.comment && commentStart === undefined) ||
           !!value.commentBefore ||
           text.slice(from, to).includes("\n"),
       };
-      if (previous) {
+      // A dotted name can also collide with a nested message.
+      if (previous && first === undefined) {
         index.duplicates.push(entry);
       }
       index.entries.set(path, entry);

@@ -7,7 +7,7 @@ import {
   type JavaCall,
   type KeyLiteral,
 } from "./javaAst";
-import { bundleFormats, outputValues } from "./javaMessageApis";
+import { messageFormats, outputValues } from "./javaMessageApis";
 import type { SourceCall } from "./source";
 
 /**
@@ -32,13 +32,30 @@ export type Reference = {
   slot: string;
   key: KeyLiteral;
   call?: SourceCall;
+  /**
+   * Argument count known at a standard lookup without resolving a wrapper.
+   */
   localCount?: number | "unknown";
+  /**
+   * Arguments used by MessageFormat on the result of a potential wrapper.
+   */
+  formatCount?: ArgumentCount;
+};
+export type ConstantReferences = {
+  definitions: Map<string, string>;
+  reads: Set<string>;
 };
 export type JavaFacts = {
+  /**
+   * Possible values for unused-key checks only. They have no literal range
+   * at the call site and must not produce replacement edits there.
+   */
+  possibleKeys?: Set<string>;
+  constants?: ConstantReferences;
   edges: Edge[];
   references: Reference[];
   imports: Set<string>;
-  argumentsOf: (call: JavaCall) => ArgumentCount[];
+  argumentsOf?: (call: JavaCall) => ArgumentCount[];
 };
 
 /**
@@ -76,6 +93,12 @@ function enclosing(node: SyntaxNode, kind: string) {
   return null;
 }
 
+// Local lookups contribute no edges or references to the workspace graph.
+export const localFacts: JavaFacts = {
+  edges: [],
+  references: [],
+  imports: new Set(),
+};
 const factsByTree = new WeakMap<object, JavaFacts>();
 
 /**
@@ -87,6 +110,9 @@ const factsByTree = new WeakMap<object, JavaFacts>();
  */
 export function javaFacts(source: string): JavaFacts {
   const ast = parseJava(source);
+  if (!("root" in ast)) {
+    return localFacts;
+  }
   const cached = factsByTree.get(ast);
   if (cached) {
     return cached;
@@ -96,11 +122,13 @@ export function javaFacts(source: string): JavaFacts {
   const pkg = ast.root.getChild("PackageDeclaration");
   const prefix = pkg ? text(pkg).slice(7, -1).trim() + "." : "";
   const imports = new Map<string, string>();
+  const staticImports = new Map<string, string>();
   for (const imp of ast.root.getChildren("ImportDeclaration")) {
     const type = imp.getChild("ScopedIdentifier");
-    if (type && !imp.getChild("Asterisk") && !imp.getChild("static")) {
+    if (type && !imp.getChild("Asterisk")) {
       const path = text(type);
-      imports.set(path.split(".").pop()!, path);
+      const names = imp.getChild("static") ? staticImports : imports;
+      names.set(path.split(".").pop()!, path);
     }
   }
   const qualify = (name: string) => {
@@ -264,13 +292,74 @@ export function javaFacts(source: string): JavaFacts {
     // A single scalar literal passed to a varargs method supplies one value.
     return node.name.endsWith("Literal") ? 1 : "unknown";
   };
+  const argumentsOf = (call: JavaCall) => call.args.map(argumentCount);
   const facts: JavaFacts = {
     edges: [],
     references: [],
     imports: new Set(),
-    argumentsOf: (call) => call.args.map(argumentCount),
+    argumentsOf,
   };
   factsByTree.set(ast, facts);
+  const constants = () =>
+    (facts.constants ??= { definitions: new Map(), reads: new Set() });
+  for (const field of ast.fields ?? []) {
+    const owner = prefix + text(field.parent!.parent!.getChild("Definition"));
+    for (const item of field.getChildren("VariableDeclarator")) {
+      const value = item.getChild("StringLiteral");
+      if (value) {
+        constants().definitions.set(
+          owner + "." + text(item.getChild("Definition")),
+          literal(source, value)!.value,
+        );
+      }
+    }
+  }
+  // Keep possible values separate from diagnostics. A reassigned variable
+  // can reach the lookup along more than one control-flow path.
+  const remember = (value: SyntaxNode) => {
+    if (value.name === "StringLiteral") {
+      (facts.possibleKeys ??= new Set()).add(literal(source, value)!.value);
+    }
+  };
+  const collectKey = (arg: SyntaxNode) => {
+    const node = resolveAlias(arg);
+    if (node.name !== "Identifier" && node.name !== "FieldAccess") {
+      remember(node);
+      return;
+    }
+    const name = text(node).replace(/\s/g, "");
+    const dot = name.lastIndexOf(".");
+    const owner = name.substring(0, dot);
+    const id = name.slice(dot + 1);
+    if (owner && owner !== "this") {
+      const type =
+        imports.get(owner) ?? (owner.includes(".") ? owner : prefix + owner);
+      constants().reads.add(type + "." + id);
+      return;
+    }
+    const decl = declarationOf(source, node, name);
+    if (!decl) {
+      const imported = staticImports.get(id);
+      if (imported) {
+        constants().reads.add(imported);
+      }
+      return;
+    }
+    for (const variable of decl.getChildren("VariableDeclarator")) {
+      if (text(variable.getChild("Definition")) === id) {
+        remember(variable.lastChild!);
+      }
+    }
+    for (const target of ast.assignments) {
+      if (
+        target.from < node.from &&
+        text(target) === name &&
+        declarationOf(source, target, name)?.from === decl.from
+      ) {
+        remember(target.parent!.lastChild!);
+      }
+    }
+  };
   const fromExpression = (expression: SyntaxNode) => {
     const node = resolveAlias(expression);
     if (node.name === "Identifier") {
@@ -334,19 +423,60 @@ export function javaFacts(source: string): JavaFacts {
       return type + "#" + method;
     }
   };
-  const formats =
-    source.includes("getString") && source.includes("MessageFormat")
-      ? bundleFormats(ast.calls, text, qualify, resolveAlias, argumentCount)
-      : undefined;
+  const formats = source.includes("MessageFormat")
+    ? messageFormats(ast.calls, text, qualify, resolveAlias, argumentCount)
+    : undefined;
+  const recordLookup = (call: JavaCall, count: ArgumentCount) => {
+    if (call.key) {
+      facts.references.push({
+        slot: lookup,
+        key: call.key,
+        call,
+        localCount: typeof count === "number" ? count : "unknown",
+      });
+    } else {
+      const origin = fromExpression(call.args[0]);
+      if (origin) {
+        facts.edges.push(
+          count === 0 ? [lookup, origin] : [lookup, origin, count],
+        );
+      }
+    }
+  };
   for (const call of ast.calls) {
     if (!call.args.length) {
       continue;
     }
+    const first = call.args[0];
+    if (
+      (first.name === "Identifier" || first.name === "FieldAccess") &&
+      !/^(?:java\.lang\.)?System\.(?:out|err)\./.test(call.target)
+    ) {
+      collectKey(first);
+    }
+    const formatCount = formats?.get(call.node.to);
+    if (call.spring) {
+      // Direct Spring literals already have a call-site check. Only a later
+      // formatting step can change the count for an unformatted lookup.
+      if (call.key && formatCount === undefined) {
+        continue;
+      }
+      let count: ArgumentCount = "unknown";
+      if (call.args.length === 1) {
+        count = 0;
+      } else if (call.args.length === 3 || call.args.length === 4) {
+        count = argumentCount(call.args[1]);
+      }
+      if (count === 0) {
+        recordLookup(call, formatCount ?? 0);
+      } else if (!call.key) {
+        recordLookup(call, count);
+      }
+      continue;
+    }
     const split = call.target.lastIndexOf(".");
     const name = call.target.slice(split + 1);
-    const owner = call.spring
-      ? ""
-      : receiverType(call.node, call.target.substring(0, split));
+    const owner = receiverType(call.node, call.target.substring(0, split));
     if (name === "getString" && call.args.length === 1) {
       const factory = /^([\w$.]+)\.getBundle\(/.exec(
         text(resolveAlias(call.node.firstChild!)),
@@ -355,24 +485,11 @@ export function javaFacts(source: string): JavaFacts {
         owner === "java.util.ResourceBundle" ||
         (factory && qualify(factory[1]) === "java.util.ResourceBundle")
       ) {
-        const count = formats?.get(call.node.to) ?? "unknown";
-        if (call.key) {
-          facts.references.push({
-            slot: lookup,
-            key: call.key,
-            call,
-            localCount: typeof count === "number" ? count : "unknown",
-          });
-        } else {
-          const origin = fromExpression(call.args[0]);
-          if (origin) {
-            facts.edges.push([lookup, origin, count]);
-          }
-        }
+        recordLookup(call, formatCount ?? "unknown");
         continue;
       }
     }
-    if (!call.spring && !owner) {
+    if (!owner) {
       continue;
     }
     const output = outputValues(source, call, owner, name);
@@ -387,35 +504,17 @@ export function javaFacts(source: string): JavaFacts {
     }
     let bindings: ArgumentCount[] | undefined;
     for (const [index, arg] of call.args.entries()) {
-      if (call.spring && index > 0) {
-        break;
-      }
-      const slot = call.spring
-        ? lookup
-        : parameter(owner, name, call.args.length, index);
+      const slot = parameter(owner, name, call.args.length, index);
       const key = index === 0 ? call.key : literal(source, arg);
       if (key) {
-        if (!call.spring) {
-          facts.references.push({ slot, key, call });
-        }
+        facts.references.push({ slot, key, call, formatCount });
         continue;
       }
       const origin = fromExpression(arg);
-      if (!origin) {
-        continue;
-      }
-      if (!call.spring) {
-        bindings ??= facts.argumentsOf(call);
+      if (origin) {
+        bindings ??= argumentsOf(call);
         facts.edges.push([slot, origin, ...bindings]);
-        continue;
       }
-      let count: ArgumentCount = "unknown";
-      if (call.args.length === 1) {
-        count = 0;
-      } else if (call.args.length === 3 || call.args.length === 4) {
-        count = argumentCount(call.args[1]);
-      }
-      facts.edges.push(count === 0 ? [slot, origin] : [slot, origin, count]);
     }
   }
   for (const { target, key, name } of ast.attributes) {

@@ -7,6 +7,18 @@ import * as utils from "../src/utils";
 
 jest.mock("vscode", () => ({
   __esModule: true,
+  Position: class {
+    constructor(
+      public line: number,
+      public character: number,
+    ) {}
+  },
+  Range: class {
+    constructor(
+      public start: Position,
+      public end: Position,
+    ) {}
+  },
   CompletionItem: class {
     label: string;
     kind: any;
@@ -120,6 +132,65 @@ describe("MessageKeyCompletionProvider inference mode", () => {
         character: source.indexOf("|"),
       } as Position);
       expect(items?.map((item) => item.insertText)).toEqual(expected);
+    },
+  );
+
+  it.each([
+    [
+      "App.java",
+      'messageSource.getMessage("order.s|", null, locale)',
+      "order.sent",
+    ],
+    [
+      "App.kt",
+      'messageSource.getMessage("order.s|tale", null, locale)',
+      "order.sent",
+    ],
+    ["App.java", '@Trace(code="order-s|tale") class App {}', "order-sent"],
+    [
+      "App.kt",
+      'messageSource.getMessage("""order.s|tale""", null, locale)',
+      "order.sent",
+    ],
+    ["App.java", 'messageSource.getMessage("|", null, locale)', "order.sent"],
+    ["App.kt", 'messageSource.getMessage("order.s|', "order.sent"],
+    [
+      "App.java",
+      'messageSource.getMessage("order.s|a\\"b", null, locale)',
+      "order.sent",
+    ],
+  ])(
+    "%s の補完で引用符を残してキー全体だけを置き換える（%s）",
+    async (file, source, key) => {
+      jest.mocked(utils.getAllPropertyKeys).mockReturnValue([key]);
+      const text = source.replace("|", "");
+      const position = { line: 0, character: source.indexOf("|") } as Position;
+      const document = {
+        uri: { fsPath: file },
+        getText: () => text,
+        lineAt: () => ({ text }),
+        offsetAt: () => position.character,
+      } as unknown as TextDocument;
+      const items = await provider.provideCompletionItems(document, position);
+      expect(items).toHaveLength(1);
+      const item = items![0];
+      const range = item.range as import("vscode").Range;
+      expect(range).toBeDefined();
+      const opening = text.includes('"""') ? '"""' : '"';
+      const start = text.indexOf(opening) + opening.length;
+      const tail = source.endsWith("|")
+        ? ""
+        : opening +
+          (source.startsWith("@") ? ") class App {}" : ", null, locale)");
+      expect(range).toMatchObject({
+        start: { line: 0, character: start },
+        end: { line: 0, character: text.length - tail.length },
+      });
+      const applied =
+        text.slice(0, range.start.character) +
+        item.insertText +
+        text.slice(range.end.character);
+      expect(applied).toBe(text.slice(0, start) + key + tail);
     },
   );
 

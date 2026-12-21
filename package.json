@@ -3,7 +3,7 @@
   "displayName": "Java Message Key Navigator",
   "description": "A VS Code extension to assist with Java and Kotlin I18N (internationalization) message management",
   "publisher": "y-ok",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "license": "MIT",
   "icon": "icon.png",
   "engines": {
@@ -20,7 +20,7 @@
     "onLanguage:yaml",
     "workspaceContains:**/src/main/resources/**/*.{properties,yml,yaml}"
   ],
-  "main": "./out/extension.js",
+  "main": "./dist/extension.js",
   "contributes": {
     "configuration": {
       "title": "Java Message Key Navigator",
@@ -101,14 +101,14 @@
   "readme": "README.md",
   "scripts": {
     "vscode:prepublish": "npm run compile",
-    "compile": "tsc -p tsconfig.build.json",
-    "watch": "tsc -watch -p ./",
+    "compile": "tsc -p tsconfig.build.json --noEmit && npm run bundle",
+    "watch": "node esbuild.mjs --watch",
     "lint": "eslint src && npm run lint:jsdoc",
     "lint:jsdoc": "node scripts/check-jsdoc.mjs",
-    "benchmark": "npm run compile && node benchmark/run-benchmarks.js",
-    "benchmark:strict": "npm run compile && BENCH_STRICT=1 node benchmark/run-benchmarks.js",
-    "bundle": "node esbuild.js",
-    "build": "npm run lint && cross-env NODE_NO_WARNINGS=1 npm run bundle && cross-env NODE_NO_WARNINGS=1 vsce package",
+    "benchmark": "npm run compile && node benchmark/run-benchmarks.mjs",
+    "benchmark:strict": "npm run compile && BENCH_STRICT=1 node benchmark/run-benchmarks.mjs",
+    "bundle": "node esbuild.mjs",
+    "build": "npm run lint && cross-env NODE_NO_WARNINGS=1 vsce package",
     "deploy": "cross-env NODE_NO_WARNINGS=1 vsce publish --no-yarn",
     "clean": "rimraf dist out coverage java-message-key-navigator-*.vsix",
     "test": "tsc -p tsconfig.test.json && jest --coverage"
@@ -126,6 +126,7 @@
     "esbuild": "^0.28.2",
     "eslint": "^10.1.0",
     "jest": "^30.3.0",
+    "minimatch": "^11.0.19",
     "proxyquire": "^2.1.3",
     "rimraf": "^6.1.3",
     "ts-jest": "^29.4.6",

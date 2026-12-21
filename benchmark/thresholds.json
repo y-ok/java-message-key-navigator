@@ -43,8 +43,8 @@
       "maxReadBytesMB": 1200,
       "maxWriteBytesMB": 20,
       "minWriteBytesMB": 0.00001,
-      "minOpenJavaDocCalls": 10000,
-      "maxOpenJavaDocCalls": 10400,
+      "minOpenJavaDocCalls": 0,
+      "maxOpenJavaDocCalls": 0,
       "minThroughputPerSec": 12
     }
   },

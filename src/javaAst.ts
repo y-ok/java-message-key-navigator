@@ -1,5 +1,6 @@
 import type { SyntaxNode } from "@lezer/common";
 import { parser } from "@lezer/java";
+import type { ResolvedCall } from "./source";
 
 /**
  * Represents a decoded property key and its UTF-16 range in the Java source.
@@ -59,6 +60,10 @@ export interface JavaAst {
    */
   assignments: SyntaxNode[];
   /**
+   * Class and interface constants potentially referenced by another file.
+   */
+  fields?: SyntaxNode[];
+  /**
    * Invocations with a closing parenthesis, including nested helper calls.
    */
   calls: JavaCall[];
@@ -77,7 +82,7 @@ export interface JavaAst {
    * Array lengths indexed by helper name and parameter count, such as
    * `buildArgs/2`.
    */
-  arrayReturns: Map<string, number>;
+  arrayReturns?: Map<string, number>;
 }
 
 /**
@@ -125,6 +130,9 @@ export function literal(
  * @param raw Literal contents excluding the surrounding quotes.
  */
 export function decodeJavaString(raw: string): string {
+  if (!raw.includes("\\")) {
+    return raw;
+  }
   return raw.replace(
     /\\(?:u+([\da-fA-F]{4})|([0-3][0-7]{2}|[0-7]{1,2})|(.))/g,
     (_, unicode, octal, ch: string) => {
@@ -348,14 +356,32 @@ function readHelper(source: string, node: SyntaxNode, ast: JavaAst): void {
     }
     const signature =
       source.slice(name.from, name.to) + "/" + elements(params).length;
+    ast.arrayReturns ??= new Map();
     ast.arrayReturns.set(signature, elements(result).length);
   }
 }
 
+type LocalSyntax = Pick<JavaAst, "attributes" | "arrayReturns"> & {
+  calls: ResolvedCall[];
+};
+type JavaSnapshot = { source: string; ast: JavaAst | LocalSyntax };
+let previous: JavaSnapshot | undefined;
+
 /**
- * Most recently parsed Java source and its shared syntax tree.
+ * Shares syntax across the providers processing a document. A workspace
+ * scan can reuse a snapshot only for exactly the same source text.
+ *
+ * @param source Current Java document text.
+ * @param cached Snapshot retained for this file by the workspace scan.
  */
-let previous: { source: string; ast: JavaAst } | undefined;
+export function javaSnapshot(source: string, cached?: JavaSnapshot) {
+  if (cached?.source === source) {
+    previous = cached;
+  } else if (previous?.source !== source) {
+    previous = { source, ast: buildJavaAst(source) };
+  }
+  return previous;
+}
 
 /**
  * Extracts calls, annotation attributes, and array lengths from the Java syntax
@@ -364,21 +390,38 @@ let previous: { source: string; ast: JavaAst } | undefined;
  *
  * @param source Java document or source fragment to parse.
  */
-export function parseJava(source: string): JavaAst {
-  if (previous?.source === source) {
-    return previous.ast;
-  }
+export function parseJava(source: string) {
+  return javaSnapshot(source).ast;
+}
+
+/**
+ * Extracts the source-local facts used by inference and diagnostics.
+ *
+ * @param source Java document or source fragment to parse.
+ */
+function buildJavaAst(source: string): JavaAst | LocalSyntax {
   const tree = parser.parse(source);
   const ast: JavaAst = {
     root: tree.topNode,
     assignments: [],
     calls: [],
     attributes: [],
-    arrayReturns: new Map(),
   };
   tree.iterate({
     enter(ref) {
       switch (ref.name) {
+        case "FieldDeclaration":
+        case "ConstantDeclaration": {
+          const field = ref.node;
+          const modifiers = field.getChild("Modifiers");
+          if (
+            field.name === "ConstantDeclaration" ||
+            (modifiers?.getChild("static") && modifiers.getChild("final"))
+          ) {
+            (ast.fields ??= []).push(field);
+          }
+          break;
+        }
         case "AssignmentExpression":
           ast.assignments.push(ref.node.firstChild!);
           break;
@@ -417,6 +460,67 @@ export function parseJava(source: string): JavaAst {
       }
     },
   });
-  previous = { source, ast };
-  return ast;
+  return compactSyntax(source, ast);
+}
+
+/**
+ * Keeps only source ranges and supplied argument counts for independent
+ * lookups. Retains the full tree if any call needs lexical scope, helper
+ * resolution or a later formatting step.
+ *
+ * @param source Original program text.
+ * @param ast Invocations and attributes extracted from the complete tree.
+ */
+function compactSyntax(source: string, ast: JavaAst): JavaAst | LocalSyntax {
+  if (ast.fields || ast.attributes.length || source.includes("MessageFormat")) {
+    return ast;
+  }
+  const calls: ResolvedCall[] = [];
+  for (const call of ast.calls) {
+    const { spring, target, key, args } = call;
+    // A nested call such as Locale.getDefault() cannot forward a key.
+    if (!args.length && !key) {
+      calls.push({ target, spring, supplied: 0 });
+      continue;
+    }
+    if (!spring || !key) {
+      return ast;
+    }
+    let supplied: number | "unknown" = 0;
+    if (args.length !== 1) {
+      const arg = springArgumentArray(call);
+      if (!arg || arg.name === "MethodInvocation") {
+        return ast;
+      }
+      if (!isNullArgument(arg)) {
+        const initializer = arg.getChild("ArrayInitializer");
+        supplied = initializer ? elements(initializer).length : "unknown";
+      }
+    }
+    calls.push({ target, key, spring, supplied });
+  }
+  return { calls, attributes: ast.attributes };
+}
+
+/**
+ * Identifies the argument supplying values for both Spring string overloads.
+ *
+ * @param call Invocation with its original argument list.
+ */
+export function springArgumentArray(call: JavaCall) {
+  return call.spring && (call.args.length === 3 || call.args.length === 4)
+    ? call.args[1]
+    : undefined;
+}
+
+/**
+ * Recognizes a missing argument array, including an explicit Java cast.
+ *
+ * @param arg Argument expression from the invocation.
+ */
+export function isNullArgument(arg: SyntaxNode) {
+  return (
+    arg.name === "null" ||
+    (arg.name === "CastExpression" && !!arg.getChild("null"))
+  );
 }
