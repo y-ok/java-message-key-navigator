@@ -2144,6 +2144,102 @@ describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診
     expect(await diagnose(source)).toEqual([]);
   });
 
+  describe("Spring から取得した文言の後続の MessageFormat 整形", () => {
+    const lookup = 'ms.getMessage("welcome", null, locale)';
+    const check = (body: string) =>
+      diagnose(
+        [
+          "import java.text.MessageFormat",
+          "import org.springframework.context.MessageSource",
+          "fun show(ms: MessageSource, values: Array<Any>) {",
+          body,
+          "}",
+        ].join("\n"),
+      );
+
+    it.each([
+      "MessageFormat.format(" + lookup + ", user)",
+      "val template = " + lookup + "\nMessageFormat.format(template, user)",
+      'val msg = ms.getMessage("welcome", emptyArray<Any>(), locale)\njava.text.MessageFormat.format(msg, *arrayOf(user))',
+      'MessageFormat.format(ms.getMessage(code="welcome", locale=locale, args=null), user)',
+    ])("後で正しい個数を渡した場合は診断しない（%s）", async (body) => {
+      expect(await check(body)).toEqual([]);
+    });
+
+    it.each([
+      "MessageFormat.format(" + lookup + ", user, id)",
+      "val template = " + lookup + "\nMessageFormat.format(template, user, id)",
+      "val template = " +
+        lookup +
+        "\nMessageFormat.format(template, user, id)\nMessageFormat.format(template, a, b)",
+    ])("取得行に整形時の実際の個数を報告する（%s）", async (body) => {
+      expect(await check(body)).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (2)")],
+      ]);
+    });
+
+    it.each([
+      "val template = " +
+        lookup +
+        "\nMessageFormat.format(template, user)\nMessageFormat.format(template, user, id)",
+      "var template = " +
+        lookup +
+        "\ntemplate = other\nMessageFormat.format(template, user, id)",
+      "MessageFormat.format(" + lookup + ", *values)",
+    ])("整形時の個数を断定できない場合は誤診断しない（%s）", async (body) => {
+      expect(await check(body)).toEqual([]);
+    });
+
+    it("整形メソッドの前後に空白や改行を入れても変数を追跡する", async () => {
+      expect(
+        await check(
+          "val msg = " + lookup + "\nMessageFormat\n  . format(msg, user)",
+        ),
+      ).toEqual([]);
+    });
+
+    it("整形より後の再代入や別のオブジェクトへの代入は引数の判定に影響しない", async () => {
+      expect(
+        await check(
+          [
+            "var template = " + lookup,
+            "view.template = other",
+            "MessageFormat.format(template, user, id)",
+            "template = other",
+          ].join("\n"),
+        ),
+      ).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (2)")],
+      ]);
+    });
+
+    it("取得時点で渡した配列があればその要素数を優先する", async () => {
+      expect(
+        await check(
+          'MessageFormat.format(ms.getMessage("welcome", arrayOf(a,b), locale), x)',
+        ),
+      ).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (2)")],
+      ]);
+    });
+
+    it("別のスコープや独自の format を関連付けず、未整形の取得だけを指摘する", async () => {
+      expect(
+        await check(
+          [
+            "if (ok) { val msg = " +
+              lookup +
+              "; MessageFormat.format(msg, a) }",
+            "val msg = " + lookup,
+            "custom.MessageFormat.format(msg, b)",
+          ].join("\n"),
+        ),
+      ).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (0)")],
+      ]);
+    });
+  });
+
   it("独自の取得関数が返す Kotlin の文言を MessageFormat で整形する引数を検証する", async () => {
     const source = [
       "import java.text.MessageFormat",

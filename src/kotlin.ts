@@ -41,6 +41,8 @@ type Binding = {
   type: string;
   origin?: string;
   local?: boolean;
+  template?: number;
+  reassigned?: number;
   values?: { start: number; value: string }[];
   count: ArgumentCount;
 };
@@ -316,6 +318,8 @@ function declarations(
   let pkg = "";
   const scopes: Scope[] = [];
   const pending: [Node, Scope][] = [];
+  const formatters: [Node, Scope][] = [];
+  const hasFormatter = source.includes("MessageFormat");
   const qualify = (name: string) =>
     imports.get(name) ?? (pkg && !name.includes(".") ? pkg + "." + name : name);
   const define = (id: string, value: SymbolValue) =>
@@ -414,6 +418,9 @@ function declarations(
       }
     } else if (kind === "assignment") {
       const binding = variable(text(node.firstNamedChild!), node.startIndex);
+      if (binding) {
+        binding.reassigned ??= node.startIndex;
+      }
       const value = staticString(node.lastNamedChild!);
       if (binding && value !== undefined) {
         (binding.values ??= []).push({ start: node.endIndex, value });
@@ -442,6 +449,10 @@ function declarations(
         start,
         end: local ? node.parent!.endIndex : scope.end,
         local,
+        template:
+          hasFormatter && local && value.type === "call_expression"
+            ? value.startIndex
+            : undefined,
         values: literal === undefined ? undefined : [{ start, value: literal }],
         type,
         count: stable ? extent(value) : "unknown",
@@ -455,11 +466,23 @@ function declarations(
           define(scope.owner + "#" + name, literal);
         }
       }
+    } else if (
+      hasFormatter &&
+      kind === "call_expression" &&
+      /\.\s*format$/.test(text(node.firstNamedChild!))
+    ) {
+      // A formatter can read a local initialized by an earlier lookup.
+      formatters.push([node, scope]);
     } else {
       pending.push([node, scope]);
     }
   }
-  return { pending, pkg, imports, qualify };
+  return {
+    pending: formatters.length ? formatters.concat(pending) : pending,
+    pkg,
+    imports,
+    qualify,
+  };
 }
 
 /**
@@ -587,8 +610,7 @@ function analyze(
       }
     }
   };
-  // Outer calls precede their arguments in the tree. Keep the format count
-  // tied to the exact getString expression, even with several lookups.
+  // Associate each format count with the exact lookup expression.
   const formats = new Map<number, ArgumentCount>();
   for (const [node, scope] of pending) {
     if (node.type === "annotation") {
@@ -649,7 +671,16 @@ function analyze(
         (!receiver &&
           scope.method?.owner === "org.springframework.context.MessageSource"));
     if (name === "format" && owner === "java.text.MessageFormat") {
-      formats.set(args[0].expr.startIndex, varargCount(args.slice(1)));
+      const pattern = args[0].expr;
+      const binding = variable(text(pattern), pattern.startIndex);
+      const start = binding?.template ?? pattern.startIndex;
+      const supplied = varargCount(args.slice(1));
+      const previous = formats.get(start);
+      const uncertain =
+        (binding?.reassigned !== undefined &&
+          binding.reassigned < pattern.startIndex) ||
+        (previous !== undefined && previous !== supplied);
+      formats.set(start, uncertain ? "unknown" : supplied);
       continue;
     }
     const bundle = name === "getString" && owner === "java.util.ResourceBundle";
@@ -685,12 +716,16 @@ function analyze(
     }
     // Standard lookups never forward the other arguments to a wrapper.
     // Keep just the key and count, including symbolic counts on outgoing edges.
-    const formatted = formats.get(node.startIndex) ?? "unknown";
+    const formatted = formats.get(node.startIndex);
     if (spring || bundle) {
       const code = spring ? args.find((a) => a.label === "code") : undefined;
       const arg = (code ?? args[0]).expr;
       const array = args.find((a) => a.label === "args") ?? args[1];
-      const count = spring && array ? extent(array.expr) : formatted;
+      const provided = spring && array ? extent(array.expr) : undefined;
+      const count =
+        provided === 0
+          ? (formatted ?? 0)
+          : (provided ?? formatted ?? "unknown");
       const key = keyOf(arg, scope, true);
       result.calls.push({
         target,
