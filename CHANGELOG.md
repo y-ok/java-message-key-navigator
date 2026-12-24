@@ -7,6 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [1.3.0] - 2026-12-24
+
+### Added (1.3.0)
+
+- Type `{` in a Java or Kotlin constraint such as
+  `@NotBlank(message = "{user.name.required}")` to complete a message key.
+  Hover to preview the message or press **F12** to open its definition.
+  Standard and custom constraints use the selected message files, including
+  `ValidationMessages.properties` in custom locations.
+- Resolve validation keys from Java and Kotlin constants, including references
+  across files. Kotlin use-site targets such as `@field:NotBlank` are supported.
+- Report missing keys on standard `javax.validation` and `jakarta.validation`
+  constraints and offer to add the key without its braces.
+
+### Changed (1.3.0)
+
+- Organized the extension and its tests by responsibility, separating source
+  analysis, message definitions, validation, key usage and editor actions.
+  Existing commands and workspace settings are unchanged.
+
+### Fixed (1.3.0)
+
+- Prevent unused-key warnings and deletion offers for keys referenced through
+  constraint defaults, constants, embedded references or other messages.
+  When a reference is ambiguous, keep all plausible definitions.
+- Recheck pending source edits before applying **Delete** or **Ignore** so an
+  outdated warning cannot remove or hide a key that is now in use.
+- Keep **Go to Definition** accurate after adding a key to a `.properties` or
+  YAML file, including when the insertion shifts later definitions.
+- Preserve the configured file priority when a lower-priority file gains the
+  same key, and handle empty values and keys such as `__proto__` correctly.
+- Dispose of obsolete file watchers when the file selection changes and
+  cancel pending validation when the extension shuts down.
+
+---
+
 ## [1.2.1] - 2026-12-21
 
 ### Changed (1.2.1)

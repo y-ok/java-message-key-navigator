@@ -15,7 +15,7 @@ export default {
   testMatch: ["**/test/**/*.test.ts"],
   moduleNameMapper: {
     // vscode を空モジュール（自前の stub）に置き換え
-    "^vscode$": "<rootDir>/test/vscode.mock.ts",
+    "^vscode$": "<rootDir>/test/mocks/vscode.mock.ts",
   },
   // カバレッジを収集したいファイル
   collectCoverageFrom: ["src/**/*.ts", "!src/**/*.d.ts"],
