@@ -18,6 +18,16 @@ See the actual message behind a key like `PLF2017` without opening a properties 
 
 The picker searches each module’s `src/main/resources` folder. For other locations, right-click a file or folder in Explorer and choose **Add or Remove Message File** or **Add Message Folder**.
 
+## Bean Validation
+
+Select `ValidationMessages.properties` or any custom file containing a key such as `user.name.required=Name is required.`
+
+```java
+@NotBlank(message = "{user.name.required}")
+```
+
+Use a single `{key}` in `message`. Type `{` for suggestions, hover for a preview, or press **F12** to open the definition. Kotlin `@field:` annotations and custom constraints also work.
+
 ## Add a missing key
 
 Hover over the warning, click **Add to properties file** or **Add to message file**, then choose a file. Enter the message and save.
