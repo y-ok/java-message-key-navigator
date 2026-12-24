@@ -1,0 +1,348 @@
+import {
+  getMessageValueForKey,
+  doc,
+  collection,
+  seen,
+  setupPlaceholderDiagnostics,
+} from "../mocks/placeholderDiagnostics";
+
+import { strict as assert } from "assert";
+
+import * as vscode from "vscode";
+import { validatePlaceholders } from "../../src/validation/placeholderDiagnostics";
+
+describe("validatePlaceholders", () => {
+  let text: string;
+  setupPlaceholderDiagnostics(() => text);
+
+  it("varargs形式で引数が多すぎる場合はエラーになること", async () => {
+    text = `log("MSG", "A", "B")`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 1);
+    expect(seen[0][0].message).toMatch(/Placeholder count|argument count/);
+  });
+
+  it("join() を使った配列初期化（プレースホルダー2個・引数1個）では診断されないこと", async () => {
+    text = `log("MSG", new Object[] { task.join(",") })`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1}");
+
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 0); // OK
+  });
+
+  it("join() と別引数を含む配列（プレースホルダー1個）では不一致としてエラーになること", async () => {
+    text = `log("MSG", new Object[] { task.join(","), "xxx" })`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 1); // NG
+    expect(seen[0][0].message).toMatch(/Placeholder count.*argument count/);
+  });
+
+  it("join() のみ含む配列（プレースホルダー0個）では診断されないこと", async () => {
+    text = `log("MSG", new Object[] { task.join(",") })`;
+    getMessageValueForKey.mockResolvedValue("Hello"); // no placeholder
+
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 0); // OK
+  });
+
+  it("文字列リテラル内のカンマが分割されず、プレースホルダー1個と一致すること", async () => {
+    text = `log("MSG", new Object[] { "a,b,c" })`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen[0].length, 0); // OK
+  });
+
+  it("配列内の値にコメントがあってもプレースホルダー評価に影響しないこと", async () => {
+    text = `log("MSG", new Object[] { "A /* comment */" })`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 0);
+  });
+
+  it("プレースホルダーが不連続（{2}）で必要引数数が3となる場合、引数2個ではエラーになること", async () => {
+    text = `log("MSG", new Object[] { "A", "B" })`;
+    getMessageValueForKey.mockResolvedValue("Hi {2}");
+
+    await validatePlaceholders(doc, collection);
+
+    const messages = seen.flat().map((d) => d.message);
+
+    // どちらのエラーも含まれているか確認
+    expect(messages.some((m) => /Placeholders.*\{2\}/.test(m))).toBe(true);
+    expect(
+      messages.some((m) => /Placeholder count.*argument count/.test(m)),
+    ).toBe(true);
+  });
+
+  it("エスケープされた波括弧（\\{notReal\\}）はプレースホルダーとみなされず診断されないこと", async () => {
+    text = `log("MSG", new Object[] { "A" })`;
+    getMessageValueForKey.mockResolvedValue("Hi \\{notReal\\} {0}");
+
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 0);
+  });
+
+  it("プレースホルダーあり・引数なし（空配列）の場合は不足としてエラーになること", async () => {
+    text = `log("MSG", new Object[] {})`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 1);
+    expect(seen[0][0].message).toMatch(/Placeholder count|argument count/);
+  });
+
+  it("配列 + 例外引数（ex）がある場合は診断されないこと", async () => {
+    // 1) 要素1個 + ex
+    text = `log("MSG", new Object[] { "A" }, ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+
+    // 2) 要素2個 + ex
+    text = `log("MSG", new Object[] { "A", "B" }, ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+
+    // 3) 要素3個 + ex
+    text = `log("MSG", new Object[] { "A", "B", "C" }, ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1} {2}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("join() + 例外引数では診断されないこと", async () => {
+    text = `log("MSG", new Object[] { task.join(","), "X" }, ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("varargs形式で最後が例外引数の場合は診断されないこと", async () => {
+    text = `log("MSG", "A", "B", ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("プレースホルダー1個・引数1個 + 例外は診断されないこと", async () => {
+    text = `log("MSG", new Object[] { "A" }, ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("プレースホルダー1個・引数2個 + 例外は診断されること", async () => {
+    text = `log("MSG", new Object[] { "A", "B" }, ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 1);
+  });
+
+  it("最後が単一変数名でも直前が配列/joinでない場合は除外されること", async () => {
+    text = `log("MSG", "A", ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("プレースホルダー番号が重複しても最大番号+1を期待値に使うこと", async () => {
+    text = `log("MSG", "A", "B")`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1} {1}");
+    await validatePlaceholders(doc, collection);
+    // {0}と{1}なので expectedArgCount=2 → 実際2で一致、診断なし
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("配列リテラル + ex は診断されないこと（要素1個）", async () => {
+    text = `log("MSG", new Object[] { "A" }, ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("配列リテラル + ex は診断されないこと（要素3個）", async () => {
+    text = `log("MSG", new Object[] { "A", "B", "C" }, ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1} {2}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("join() + ex は診断されないこと", async () => {
+    text = `log("MSG", taskList.join(","), ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("join() + 他引数 + ex は診断されないこと", async () => {
+    text = `log("MSG", new Object[] { task.join(","), "B" }, ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("varargs + ex は診断されないこと", async () => {
+    text = `log("MSG", "A", "B", ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("引数1個 + ex（配列/joinではない）は除外されず診断されないこと", async () => {
+    text = `log("MSG", "A", ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("配列リテラル + ex だが要素数がプレースホルダー数と不一致の場合は診断されること", async () => {
+    text = `log("MSG", new Object[] { "A" }, ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 1);
+  });
+
+  it("join() + ex だがプレースホルダー数が多すぎる場合は診断されること", async () => {
+    text = `log("MSG", taskList.join(","), ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1} {2}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 1);
+  });
+
+  it("varargs + ex だがプレースホルダー数が多すぎる場合は診断されること", async () => {
+    text = `log("MSG", "A", "B", ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1} {2}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 1);
+  });
+
+  it("最後が単一変数名だが varargs 形式でプレースホルダー一致する場合は診断されないこと", async () => {
+    text = `log("MSG", "A", ex)`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.pop()!.length, 0);
+  });
+
+  it("配列初期化の前にブロックコメントがあっても正しく解析され診断されないこと", async () => {
+    text = `log("MSG", /* コメント */ new Object[] { "A" })`;
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 0);
+  });
+
+  it("プレースホルダー2個に対して引数が3個ある場合は過剰としてエラーになること", async () => {
+    text = `log("MSG", new Object[] { a, b, c })`;
+    getMessageValueForKey.mockResolvedValue("Hi {0} {1}");
+
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 1);
+    expect(seen[0][0].message).toMatch(/Placeholder count|argument count/);
+  });
+
+  // バックスラッシュ→次の文字をエスケープとして扱うロジックをカバー
+  it("文字列リテラル内のエスケープされた引用符を含む場合でも1要素として扱われること", async () => {
+    // \" を含む文字列リテラルを配列に１つだけ渡す
+    text = `log("MSG", new Object[] { "He said \\\"Hello\\\"" })`;
+    // プレースホルダーは1個
+    getMessageValueForKey.mockResolvedValue("Hi {0}");
+
+    await validatePlaceholders(doc, collection);
+    // 1要素とみなされるので診断はゼロ
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 0);
+  });
+
+  // join()だけを含むときは expectedArgCount をそのまま使うロジックをカバー
+  it("join() のみ含む配列リテラルは expectedArgCount と同じ要素数とみなされること", async () => {
+    // join() を含む式を配列に１つだけ渡す
+    text = `log("MSG", new Object[] { taskList.join(\",\") })`;
+    // プレースホルダーは2個（{0},{1}）
+    getMessageValueForKey.mockResolvedValue("Value {0}, again {1}");
+
+    await validatePlaceholders(doc, collection);
+    // 設定された expectedArgCount(2) をそのままactualArgCountとみなすので診断はゼロ
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 0);
+  });
+
+  it("varargs で join() のみを渡した場合は expectedArgCount と同じ要素数とみなされ診断されないこと", async () => {
+    // 配列リテラルではなく varargs 形式で join() のみ
+    text = `log("MSG", taskList.join(","))`;
+    // プレースホルダー 2 個 ({0},{1}) と想定
+    getMessageValueForKey.mockResolvedValue("Hello {0}, world {1}");
+
+    await validatePlaceholders(doc, collection);
+    assert.strictEqual(seen.length, 1);
+    assert.strictEqual(seen[0].length, 0);
+  });
+
+  it("プレースホルダーがない場合はキーだけの呼び出しを許容する", async () => {
+    text = 'infrastructureLogger.log("PLF1003");';
+    getMessageValueForKey.mockResolvedValue("直前の実行時刻: なし（初回実行）");
+
+    await validatePlaceholders(doc, collection);
+    expect(getMessageValueForKey).toHaveBeenCalledWith("PLF1003");
+    assert.deepStrictEqual(seen, [[]]);
+  });
+
+  it("引数のない呼び出しはメッセージを検索しない", async () => {
+    text = "foo()";
+    await validatePlaceholders(doc, collection);
+    expect(getMessageValueForKey).not.toHaveBeenCalled();
+    assert.deepStrictEqual(seen, [[]]);
+  });
+
+  it.each([
+    ["Hello {1}", "{1}"],
+    ["Hi {0} {2}", "{0}, {2}"],
+    ["Text: {1}, {2}, {3}", "{1}, {2}, {3}"],
+    ["Info: {0}, {1}, {3}", "{0}, {1}, {3}"],
+    ["X {2} Y {3} Z {5}", "{2}, {3}, {5}"],
+  ])(
+    "0 からの連番になっていないプレースホルダーを報告する（%s）",
+    async (message, indices) => {
+      text = 'log("MSG", "A")';
+      getMessageValueForKey.mockResolvedValue(message);
+
+      await validatePlaceholders(doc, collection);
+
+      expect(seen[0]).toContainEqual(
+        expect.objectContaining({
+          severity: vscode.DiagnosticSeverity.Error,
+          message: expect.stringContaining("invalid ordering: " + indices),
+        }),
+      );
+    },
+  );
+
+  it("引数が3個ある場合、{0} と {2} には欠番のエラーだけを出す", async () => {
+    text = 'log("MSG", "A", "B", "C")';
+    getMessageValueForKey.mockResolvedValue("Hi {0} {2}");
+
+    await validatePlaceholders(doc, collection);
+
+    expect(seen[0]).toMatchObject([
+      {
+        severity: vscode.DiagnosticSeverity.Error,
+        message: expect.stringContaining("invalid ordering: {0}, {2}"),
+      },
+    ]);
+  });
+});

@@ -1,0 +1,303 @@
+import {
+  openTextDocument,
+  registerDefinitionProvider,
+  findFiles,
+  onChangeDocCb,
+  onSaveDocCb,
+  onCloseDocCb,
+  makeJavaDoc,
+} from "../mocks/extension";
+import {
+  directory,
+  file,
+  unused,
+  actualUtils,
+  propertiesDoc,
+} from "../mocks/messageWorkspace";
+import {
+  main,
+  page,
+  other,
+  code,
+  index,
+  watcher,
+  opened,
+  describeDefinitionChanges,
+} from "../mocks/workspaceScan";
+
+import * as fs from "fs";
+import * as path from "path";
+import type { Position, Range, Uri } from "vscode";
+
+import * as utils from "../../src/workspace/catalog";
+
+describeDefinitionChanges(() => {
+  function editLine(
+    doc: ReturnType<typeof propertiesDoc>,
+    line: number,
+    at: number,
+    text: string,
+  ) {
+    const document = {
+      ...doc,
+      lineAt: () => ({ text: doc.getText().split("\n")[line] }),
+    };
+    const start = { line, character: at };
+    const change = { text, range: { start, end: start } };
+    onChangeDocCb!({ document, contentChanges: [change] });
+  }
+
+  it("制約の参照を削除したときは間接参照先にも警告を戻す", async () => {
+    fs.writeFileSync(file, "user.id={label}\nlabel=Label\n");
+    code.set(main, 'class Form { @NotBlank(message="{user.id}") String id; }');
+    await index();
+    expect(unused.get(file)).toBeUndefined();
+    jest.useFakeTimers();
+    const text = 'class Form { @NotBlank(message="fixed") String id; }';
+    onChangeDocCb!({
+      document: makeJavaDoc(main, () => text),
+      contentChanges: [{ text }],
+    });
+    await jest.advanceTimersByTimeAsync(500);
+    expect(unused.get(file)?.map((d) => d.message)).toEqual([
+      "Potentially unused message key: 'user.id'",
+      "Potentially unused message key: 'label'",
+    ]);
+  });
+
+  it("保存前の文言変更で別ファイルの参照先を保護し、破棄したら元に戻す", async () => {
+    const labels = path.join(directory, "labels.properties");
+    code.set(main, 'class Form { @NotBlank(message="{user.id}") String id; }');
+    fs.writeFileSync(file, "user.id=User\n");
+    fs.writeFileSync(labels, "label=Label\n");
+    await index([file, labels]);
+    expect(unused.get(labels)).toHaveLength(1);
+    jest.useFakeTimers();
+    const draft = propertiesDoc("user.id=User {label}\n");
+    editLine(draft, 0, 12, " {label}");
+    await jest.advanceTimersByTimeAsync(150);
+    expect(unused.get(labels)).toBeUndefined();
+    const second = propertiesDoc("user.id=User {label}!\n");
+    editLine(second, 0, 20, "!");
+    expect(actualUtils.getPropertyValue("user.id")).toBe("User {label}!");
+    await onCloseDocCb!(second);
+    expect(unused.get(labels)?.[0].message).toContain("'label'");
+  });
+
+  it("properties の値を編集して破棄したときも、編集中と保存済みの末尾空白を保持する", async () => {
+    fs.writeFileSync(file, "MSG001=Message  \n");
+    await index();
+    const draft = propertiesDoc("MSG001=Message  \\ \n");
+    editLine(draft, 0, 16, "\\ ");
+    expect(actualUtils.getPropertyValue("MSG001")).toBe("Message   ");
+    await onCloseDocCb!(draft);
+    expect(actualUtils.getPropertyValue("MSG001")).toBe("Message  ");
+    expect(opened()).toEqual([]);
+    expect(findFiles).not.toHaveBeenCalled();
+  });
+
+  it("値だけの連続入力は変更行だけを読み、未使用警告の再生成も全体検索もしない", async () => {
+    const text = "MSG001=Message\nUNUSED=Initial\n";
+    fs.writeFileSync(file, text);
+    await index();
+    const previous = unused.get(file);
+    expect(previous).toHaveLength(1);
+    let value = "Initial";
+    const doc = {
+      ...propertiesDoc(text),
+      lineAt: jest.fn(() => ({ text: "UNUSED=" + value })),
+      getText: jest.fn(() => "MSG001=Message\nUNUSED=" + value + "\n"),
+    };
+    for (const char of "abc") {
+      value += char;
+      const start = { line: 1, character: 7 + value.length - 1 };
+      const change = { text: char, range: { start, end: start } };
+      onChangeDocCb!({ document: doc, contentChanges: [change] });
+      expect(actualUtils.getPropertyValue("UNUSED")).toBe(value);
+    }
+    expect(doc.getText).not.toHaveBeenCalled();
+    expect(doc.lineAt).toHaveBeenCalledTimes(3);
+    expect(unused.get(file)).toBe(previous);
+    expect(findFiles).not.toHaveBeenCalled();
+    expect(opened()).toEqual([]);
+    await onCloseDocCb!(doc);
+    expect(actualUtils.getPropertyValue("UNUSED")).toBe("Initial");
+  });
+
+  it("キー名の連続編集をまとめ、変わらない未使用警告は再利用する", async () => {
+    fs.writeFileSync(file, "OLD=Message\nSTABLE=Stable\n");
+    await index();
+    const previous = unused.get(file)![1];
+    jest.useFakeTimers();
+    const draft = propertiesDoc("OLD1=Message\nSTABLE=Stable\n");
+    const edited = propertiesDoc("OLD12=Message\nSTABLE=Stable\n");
+    const readDraft = jest.spyOn(draft, "getText");
+    const read = jest.spyOn(edited, "getText");
+    editLine(draft, 0, 3, "1");
+    readDraft.mockClear();
+    jest.advanceTimersByTime(100);
+    editLine(edited, 0, 4, "2");
+    jest.advanceTimersByTime(100);
+    expect(read).not.toHaveBeenCalled();
+    jest.advanceTimersByTime(50);
+    expect(readDraft).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(actualUtils.getPropertyValue("OLD")).toBeUndefined();
+    expect(actualUtils.getPropertyValue("OLD12")).toBe("Message");
+    expect(unused.get(file)![0].message).toContain("OLD12");
+    expect(unused.get(file)![1]).toBe(previous);
+  });
+
+  it("編集の待機中に保存または破棄した場合は古いタイマーで上書きしない", async () => {
+    await index();
+    jest.useFakeTimers();
+    const saved = propertiesDoc("MSG002=New\n");
+    editLine(saved, 0, 0, "MSG002");
+    fs.writeFileSync(file, saved.getText());
+    await onSaveDocCb!(saved);
+    const discarded = propertiesDoc("MSG003=Draft\n");
+    editLine(discarded, 0, 0, "MSG003");
+    await onCloseDocCb!(discarded);
+    jest.advanceTimersByTime(600);
+    expect(actualUtils.getPropertyValue("MSG002")).toBe("New");
+    expect(actualUtils.getPropertyValue("MSG003")).toBeUndefined();
+    expect(opened()).toEqual([main, page]);
+  });
+
+  it("編集中にファイルを削除しても保留された編集で定義を復活させない", async () => {
+    await index();
+    jest.useFakeTimers();
+    editLine(propertiesDoc("NEW=New\n"), 0, 0, "NEW");
+    fs.unlinkSync(file);
+    await watcher(file).onDidDelete.mock.calls[0][0]({ fsPath: file });
+    jest.advanceTimersByTime(500);
+    expect(actualUtils.isMessageFile({ fsPath: file } as Uri)).toBe(false);
+    expect(actualUtils.getAllPropertyKeys()).toEqual([]);
+    expect(unused.has(file)).toBe(false);
+  });
+
+  it("改行と継続行の変更ではキーの有効範囲も再計算する", async () => {
+    fs.writeFileSync(file, "FIRST=One\nNEXT=Two\n");
+    await index();
+    jest.useFakeTimers();
+    editLine(propertiesDoc("FIRST=One\\\nNEXT=Two\n"), 0, 9, "\\");
+    jest.advanceTimersByTime(150);
+    expect(actualUtils.getPropertyValue("FIRST")).toBe("OneNEXT=Two");
+    expect(actualUtils.getPropertyValue("NEXT")).toBeUndefined();
+    editLine(
+      propertiesDoc("FIRST=One\\\n  More\nNEXT=Two\n"),
+      1,
+      0,
+      "  More\n",
+    );
+    jest.advanceTimersByTime(150);
+    expect(actualUtils.getPropertyValue("FIRST")).toBe("OneMore");
+    expect(unused.get(file)?.map((d) => d.range.start.line)).toEqual([0, 2]);
+    editLine(propertiesDoc("FIRST=One\n  More\nNEXT=Two\n"), 0, 9, "");
+    jest.advanceTimersByTime(150);
+    expect(actualUtils.getPropertyValue("FIRST")).toBe("One");
+    expect(actualUtils.getPropertyValue("More")).toBe("");
+  });
+
+  it("下位のファイルを編集しても上位の値を保ち、同じファイル内では最後の定義を使う", async () => {
+    const fallback = path.join(directory, "second.properties");
+    fs.writeFileSync(fallback, "MSG001=Lower\nCODE=Old\nCODE=New\n");
+    await index([file, fallback]);
+    jest.useFakeTimers();
+    const text = "MSG001=Lower2\nCODE=Old\nCODE=New\n";
+    editLine(propertiesDoc(text, fallback), 0, 12, "2");
+    expect(actualUtils.getPropertyValue("MSG001")).toBe("Message");
+    const last = text.replace("New", "New\\u0021");
+    editLine(propertiesDoc(last, fallback), 2, 8, "\\u0021");
+    expect(actualUtils.getPropertyValue("CODE")).toBe("New!");
+    editLine(propertiesDoc(last.replace("Old", "Older"), fallback), 1, 8, "er");
+    jest.advanceTimersByTime(150);
+    expect(actualUtils.getPropertyValue("CODE")).toBe("New!");
+    expect(actualUtils.getPropertyValue("MSG001")).toBe("Message");
+  });
+
+  it.each(["properties", "yml", "yaml"])(
+    "F12 は %s の未保存の移動・破棄・外部変更を Java と Kotlin に反映し検索を繰り返さない",
+    async (ext) => {
+      const providers = jest.requireMock(
+        "../../src/editor/PropertiesDefinitionProvider",
+      );
+      const api = jest.requireMock("vscode");
+      const original = providers.PropertiesDefinitionProvider;
+      providers.PropertiesDefinitionProvider = jest.requireActual(
+        "../../src/editor/PropertiesDefinitionProvider",
+      ).PropertiesDefinitionProvider;
+      api.Location = class {
+        constructor(
+          public uri: Uri,
+          public range: Range,
+        ) {}
+      };
+      try {
+        const target = path.join(directory, "labels." + ext);
+        const initial = "MSG001: Initial\n";
+        fs.writeFileSync(target, initial);
+        await index([target]);
+        const provider = registerDefinitionProvider.mock.calls[0][1];
+        const jump = (
+          fsPath: string,
+          offset = code.get(fsPath)!.indexOf("MSG001"),
+        ) =>
+          provider.provideDefinition(
+            {
+              uri: { fsPath },
+              getText: () => code.get(fsPath),
+              offsetAt: (pos: Position) => pos.character,
+            },
+            { line: 0, character: offset },
+          );
+        expect((await jump(main)).range.start.line).toBe(0);
+        expect(await jump(main, 0)).toBeNull();
+        expect((await jump(page)).range.start.line).toBe(0);
+        expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+        jest.useFakeTimers();
+        const edited = propertiesDoc("# header\nMSG001: Pending\n", target);
+        editLine(edited, 0, 0, "# header\n");
+        expect((await jump(page)).range.start.line).toBe(1);
+        expect(actualUtils.getPropertyValue("MSG001")).toBe("Pending");
+        expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+        await onCloseDocCb!(edited);
+        expect((await jump(main)).range.start.line).toBe(0);
+        fs.writeFileSync(target, "# external\n# lines\n" + initial);
+        const refresh = watcher(target).onDidChange.mock.calls[0][0]({
+          fsPath: target,
+        });
+        expect((await jump(main)).range.start.line).toBe(2);
+        await refresh;
+        jest.advanceTimersByTime(500);
+        expect((await jump(page)).range.start.line).toBe(2);
+        expect(findFiles).not.toHaveBeenCalled();
+        expect(utils.loadPropertyDefinitions).toHaveBeenCalledTimes(2);
+      } finally {
+        providers.PropertiesDefinitionProvider = original;
+        delete api.Location;
+      }
+    },
+  );
+
+  it("続けて変更された複数ファイルをまとめて読み、更新中に変わった Java の参照も追跡する", async () => {
+    const second = path.join(directory, "more.yml");
+    fs.writeFileSync(file, "MSG001=Message {0}\n");
+    fs.writeFileSync(second, "OTHER: Initial {0}\n");
+    await index([file, second]);
+    code.set(main, 'class Service { void run(){ notice.show("OTHER"); } }');
+    fs.writeFileSync(file, "MSG001=Changed\n");
+    fs.writeFileSync(second, "OTHER: Updated\n");
+    await Promise.all([
+      onSaveDocCb!(propertiesDoc("MSG001=Changed\n")),
+      watcher(second).onDidChange.mock.calls[0][0]({ fsPath: second }),
+    ]);
+    expect(actualUtils.getPropertyValue("MSG001")).toBe("Changed");
+    expect(actualUtils.getPropertyValue("OTHER")).toBe("Updated");
+    expect(opened().sort()).toEqual([main, page, other].sort());
+    openTextDocument.mockClear();
+    fs.writeFileSync(file, "MSG001=Again {0}\n");
+    await onSaveDocCb!(propertiesDoc("MSG001=Again {0}\n"));
+    expect(opened()).toEqual([page]);
+  });
+});
