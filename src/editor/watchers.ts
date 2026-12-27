@@ -50,16 +50,48 @@ export function registerWatchers(
   };
   context.subscriptions.push({ dispose: releaseWatchers });
 
+  const watchMessages = (pattern: vscode.GlobPattern) => {
+    const watcher = vscode.workspace.createFileSystemWatcher(pattern);
+    watchers.push(watcher);
+    watcher.onDidCreate(() => revalidateOnPropChange());
+    watcher.onDidChange(revalidateOnPropChange);
+    watcher.onDidDelete(() => revalidateOnPropChange());
+  };
+
   const createPropWatchers = (globs: string[]) => {
     releaseWatchers();
-    for (const glob of globs) {
-      const watcher = vscode.workspace.createFileSystemWatcher(glob);
-      watchers.push(watcher);
-      watcher.onDidCreate(() => revalidateOnPropChange());
-      watcher.onDidChange(revalidateOnPropChange);
-      watcher.onDidDelete(() => revalidateOnPropChange());
+    const folders = vscode.workspace.workspaceFolders;
+    for (const glob of new Set(globs)) {
+      if (!folders?.length) {
+        watchMessages(glob);
+        continue;
+      }
+      // findFiles resolves globs from each root. Plain watcher strings
+      // match absolute paths, so use the same base explicitly.
+      for (const folder of folders) {
+        watchMessages(new vscode.RelativePattern(folder, glob));
+      }
     }
   };
+
+  const resetSelection = () => {
+    unused.begin();
+    selection.reset();
+    const globs = getPropertyFileGlobs();
+    createPropWatchers(globs);
+    updateSetup(globs.length > 0);
+    return scheduler.enqueue(async () => {
+      await validateWorkspaceFiles(session);
+    });
+  };
+
+  // VS Code restarts the host when the first folder changes. Other
+  // folders may come and go without a configuration change.
+  if (vscode.workspace.workspaceFolders?.length) {
+    context.subscriptions.push(
+      vscode.workspace.onDidChangeWorkspaceFolders(resetSelection),
+    );
+  }
 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
@@ -81,14 +113,7 @@ export function registerWatchers(
         }
         return;
       }
-      unused.begin();
-      selection.reset();
-      const globs = getPropertyFileGlobs();
-      createPropWatchers(globs);
-      updateSetup(globs.length > 0);
-      void scheduler.enqueue(async () => {
-        await validateWorkspaceFiles(session);
-      });
+      void resetSelection();
     }),
   );
 

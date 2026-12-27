@@ -1,6 +1,11 @@
 import {
+  context,
+  createFileSystemWatcher,
   findFiles,
+  flushMicrotasks,
+  getConfiguration,
   makeJavaDoc,
+  mockWorkspace,
   onChangeDocCb,
   onCloseDocCb,
   onSaveDocCb,
@@ -27,8 +32,10 @@ import {
 } from "../mocks/workspaceScan";
 
 import * as fs from "fs";
+import { minimatch } from "minimatch";
 import * as path from "path";
 import type { Position, Range, Uri } from "vscode";
+import { activate } from "../../src/extension";
 
 import * as utils from "../../src/workspace/catalog";
 
@@ -154,6 +161,106 @@ describeDefinitionChanges(() => {
       onChangeDocCb!({ document, contentChanges: [{ text }] });
       expect(actualUtils.getPropertyValue("\uFEFFPLF3053")).toBe(value);
       expect(actualUtils.getPropertyValue("PLF3053")).toBeUndefined();
+    });
+
+    describe("ワークスペース相対パスの外部変更", () => {
+      const resources = "src/main/resources/message/";
+      const configured = resources + "message4*.properties";
+
+      async function startWatching(glob: string, target: string) {
+        mockWorkspace.workspaceFolders = [{ uri: api.Uri.file(directory) }];
+        getConfiguration.mockReturnValue({
+          get: (key: string, fallback: unknown) =>
+            key === "propertyFileGlobs" ? [glob] : fallback,
+        });
+        findFiles.mockImplementation(async (pattern: string) => {
+          if (pattern === glob && fs.existsSync(target)) {
+            return [api.Uri.file(target)];
+          }
+          return pattern.endsWith(".java") ? [api.Uri.file(main)] : [];
+        });
+        await activate(context);
+        await flushMicrotasks(60);
+        findFiles.mockClear();
+        jest.mocked(utils.loadPropertyDefinitions).mockClear();
+      }
+
+      // VS Code matches plain strings against absolute paths. A relative
+      // pattern only receives events under its own base directory.
+      async function notify(
+        target: string,
+        event: "onDidCreate" | "onDidChange" | "onDidDelete",
+      ) {
+        const tasks = [];
+        for (const [
+          i,
+          [glob],
+        ] of createFileSystemWatcher.mock.calls.entries()) {
+          const watcher = createFileSystemWatcher.mock.results[i].value;
+          const relative = typeof glob !== "string";
+          const name = relative
+            ? path.relative(glob.baseUri.fsPath, target)
+            : target;
+          if (
+            !watcher.dispose.mock.calls.length &&
+            !name.startsWith(".." + path.sep) &&
+            minimatch(name.replace(/\\/g, "/"), relative ? glob.pattern : glob)
+          ) {
+            tasks.push(watcher[event].mock.calls[0][0](api.Uri.file(target)));
+          }
+        }
+        await Promise.all(tasks);
+      }
+
+      it("閉じたファイルに追記した PLF3053 をホバー前に取り込み、変更と削除も反映する", async () => {
+        const target = path.join(directory, resources, "message400.properties");
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, others);
+        await startWatching(configured, target);
+        expect(actualUtils.getPropertyValue("PLF2056")).toBe("更新しました");
+        expect(actualUtils.getPropertyValue("PLF3053")).toBeUndefined();
+        fs.appendFileSync(target, entry);
+        await notify(target, "onDidChange");
+        expect(actualUtils.getPropertyValue("PLF3053")).toBe(value);
+        const ref = lookup("PLF3053");
+        expect(await ref.hover()).toMatchObject(preview);
+        fs.writeFileSync(target, others + "PLF3053=変更後\n");
+        await notify(target, "onDidChange");
+        expect(await ref.hover()).toMatchObject({
+          contents: [{ value: "変更後" }],
+        });
+        fs.writeFileSync(target, others);
+        await notify(target, "onDidChange");
+        expect(actualUtils.getPropertyValue("PLF3053")).toBeUndefined();
+        expect(await ref.hover()).toBeUndefined();
+        expect(findFiles).not.toHaveBeenCalled();
+        expect(utils.loadPropertyDefinitions).toHaveBeenCalledTimes(3);
+      });
+
+      it.each([
+        [configured, resources + "message401.properties", entry],
+        ["labels.yml", "labels.yml", "PLF3053: '" + value + "'\n"],
+        ["i18n/*.yaml", "i18n/ja.yaml", "PLF3053: '" + value + "'\n"],
+      ])(
+        "選択範囲 %s の新規作成・削除だけを検知する",
+        async (glob, name, text) => {
+          const target = path.join(directory, name);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          await startWatching(glob, target);
+          await notify(path.join(directory, "other", name), "onDidCreate");
+          expect(findFiles).not.toHaveBeenCalled();
+          fs.writeFileSync(target, text);
+          await notify(target, "onDidCreate");
+          expect(actualUtils.getPropertyValue("PLF3053")).toBe(value);
+          expect(await lookup("PLF3053").hover()).toMatchObject(preview);
+          fs.unlinkSync(target);
+          await notify(target, "onDidDelete");
+          expect(actualUtils.getPropertyValue("PLF3053")).toBeUndefined();
+          expect(findFiles.mock.calls.filter(([p]) => p === glob)).toHaveLength(
+            2,
+          );
+        },
+      );
     });
 
   });
