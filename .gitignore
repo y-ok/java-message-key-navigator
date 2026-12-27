@@ -1,6 +1,7 @@
 # ビルド後に不要なフォルダ
 out/
 dist/
+docs/
 node_modules/
 .vscode-test/
 coverage/
