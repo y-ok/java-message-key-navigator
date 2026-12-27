@@ -6,6 +6,7 @@ import {
   onSaveDocCb,
   openTextDocument,
   registerDefinitionProvider,
+  registerHoverProvider,
 } from "../mocks/extension";
 import {
   actualUtils,
@@ -46,6 +47,105 @@ describeDefinitionChanges(() => {
     const change = { text, range: { start, end: start } };
     onChangeDocCb!({ document, contentChanges: [change] });
   }
+
+  describe("ラムダ内の連鎖呼び出しからのメッセージ参照", () => {
+    const api = jest.requireMock("vscode");
+    const hovers = jest.requireMock("../../src/editor/PropertiesHoverProvider");
+    const jumps = jest.requireMock(
+      "../../src/editor/PropertiesDefinitionProvider",
+    );
+    const originalHover = hovers.PropertiesHoverProvider;
+    const originalJump = jumps.PropertiesDefinitionProvider;
+    const value = "対象のポリシーが見つかりません。種別={0}、対象={1}";
+    const preview = { contents: [{ value: "```\n" + value + "\n```" }] };
+    const entry = "PLF3053=" + value + "\r\n";
+    const others = "PLF2056=更新しました\r\nPLF2057=完了\r\n";
+    const source = [
+      "class Service { void update() {",
+      "  DataKeepingPolicy policy = dao.selectByTarget(code, r.getKeepingTarget())",
+      "      .orElseThrow(() -> new BusinessException(",
+      '          PlatformMessageSource.getInstance().getMessage("PLF3053",',
+      "              new Object[] { code, r.getKeepingTarget() },",
+      "              Locale.getDefault())));",
+      '  infrastructureLogger.log("PLF2056", new Object[] { code });',
+      "}}",
+    ].join("\n");
+
+    beforeEach(() => {
+      hovers.PropertiesHoverProvider = jest.requireActual(
+        "../../src/editor/PropertiesHoverProvider",
+      ).PropertiesHoverProvider;
+      jumps.PropertiesDefinitionProvider = jest.requireActual(
+        "../../src/editor/PropertiesDefinitionProvider",
+      ).PropertiesDefinitionProvider;
+      api.Location = class {
+        constructor(
+          public uri: Uri,
+          public range: Range,
+        ) {}
+      };
+      code.set(main, source);
+    });
+
+    afterEach(() => {
+      hovers.PropertiesHoverProvider = originalHover;
+      jumps.PropertiesDefinitionProvider = originalJump;
+      delete api.Location;
+    });
+
+    function lookup(key: string) {
+      const text = code.get(main)!;
+      const offset = text.indexOf(key);
+      const lines = text.slice(0, offset).split("\n");
+      const pos = new api.Position(lines.length - 1, lines.at(-1)!.length + 2);
+      const doc = {
+        uri: { fsPath: main, scheme: "file" },
+        getText: () => text,
+        offsetAt: (p: Position) =>
+          text.lastIndexOf("\n", offset) + 1 + p.character,
+      };
+      return {
+        hover: () =>
+          registerHoverProvider.mock.calls[0][1].provideHover(doc, pos),
+        jump: () =>
+          registerDefinitionProvider.mock.calls[0][1].provideDefinition(
+            doc,
+            pos,
+          ),
+      };
+    }
+
+    it.each([
+      ["通常", entry, source],
+      [
+        "別のキー形式が混在",
+        entry,
+        source.replace(
+          "}}",
+          '  PlatformMessageSource.getInstance().getMessage("other.key", null, Locale.getDefault());\n}}',
+        ),
+      ],
+    ])("他のログとともに文言と定義範囲を返す（%s）", async (_, first, text) => {
+      fs.writeFileSync(file, first + others);
+      code.set(main, text);
+      await index();
+      expect(await lookup("PLF2056").hover()).toMatchObject({
+        contents: [{ value: "更新しました" }],
+      });
+      const ref = lookup("PLF3053");
+      expect(await ref.hover()).toMatchObject(preview);
+      expect(await ref.jump()).toMatchObject({
+        uri: { fsPath: file },
+        range: {
+          start: { line: 0, character: 0 },
+          end: { line: 0, character: 7 },
+        },
+      });
+      expect(findFiles).not.toHaveBeenCalled();
+      expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+    });
+
+  });
 
   it("制約の参照を削除したときは間接参照先にも警告を戻す", async () => {
     fs.writeFileSync(file, "user.id={label}\nlabel=Label\n");

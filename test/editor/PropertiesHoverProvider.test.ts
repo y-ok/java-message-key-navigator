@@ -259,6 +259,37 @@ describe("PropertiesHoverProvider", () => {
     });
   });
 
+  it("異なるキー形式の混在時も4引数の取得処理でキーだけに文言を表示する", () => {
+    const text = [
+      'factory.source().getMessage("other.key", null, locale);',
+      'factory.source().getMessage("MSG_KEY", new Object[] { id }, "EQ_KEY", locale);',
+    ].join("\n");
+    expect(hover(text, text.indexOf("MSG_KEY"))).toMatchObject({
+      contents: [{ value: "Hello, World!" }],
+    });
+    expect(hover(text, text.indexOf("EQ_KEY"))).toBeUndefined();
+  });
+
+  it.each([
+    'factory.source().getMessage("MSG_KEY")',
+    'factory.source().getMessage("MSG_KEY", "text", locale)',
+    'factory.source().send("MSG_KEY", new Object[] { id }, locale)',
+  ])("用途が曖昧な呼び出しはキーと一致しても表示しない（%s）", (call) => {
+    const text = call + ";\n" + call.replace("MSG_KEY", "other.key");
+    expect(hover(text, text.indexOf("MSG_KEY"))).toBeUndefined();
+  });
+
+  it.each([
+    'reader.getMessage("MSG_KEY", new Object[] { id }, locale)',
+    'factory.source().getMessage("MSG_KEY", new int[] { 1 }, locale)',
+  ])(
+    "曖昧な独自処理を配列引数だけでメッセージ取得とみなさない（%s）",
+    (call) => {
+      const text = call + ";\n" + call.replace("MSG_KEY", "free text");
+      expect(hover(text, text.indexOf("MSG_KEY"))).toBeUndefined();
+    },
+  );
+
   it("同じ文書の同じ位置に再度ホバーしてもメッセージを表示する", () => {
     const text = 'log("MSG_KEY");';
     const document = javaDocument(text);
