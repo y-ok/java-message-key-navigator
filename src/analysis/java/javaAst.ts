@@ -30,6 +30,8 @@ export interface JavaAst {
    */
   fields?: SyntaxNode[];
   bases?: SyntaxNode[];
+  constructors?: SyntaxNode[];
+  creations?: SyntaxNode[];
   /**
    * Invocations with a closing parenthesis, including nested helper calls.
    */
@@ -127,7 +129,11 @@ export function declarationOf(
       scope.name === "InterfaceBody"
     ) {
       declarations = scope.getChildren("ConstantDeclaration");
-    } else if (scope.name === "Block" || scope.name === "Program") {
+    } else if (
+      scope.name === "Block" ||
+      scope.name === "Program" ||
+      scope.name === "ConstructorBody"
+    ) {
       declarations = scope
         .getChildren("LocalVariableDeclaration")
         .filter((d) => d.from < call.from);
@@ -594,6 +600,12 @@ function buildJavaAst(source: string): JavaAst | LocalSyntax {
         case "AssignmentExpression":
           ast.assignments.push(ref.node.firstChild!);
           break;
+        case "ConstructorDeclaration":
+          (ast.constructors ??= []).push(ref.node);
+          break;
+        case "ObjectCreationExpression":
+          (ast.creations ??= []).push(ref.node);
+          break;
         case "MethodInvocation": {
           const call = readCall(source, ref.node);
           if (call) {
@@ -654,6 +666,8 @@ function buildJavaAst(source: string): JavaAst | LocalSyntax {
 function compactSyntax(source: string, ast: JavaAst): JavaAst | LocalSyntax {
   if (
     ast.fields ||
+    ast.constructors ||
+    ast.creations ||
     ast.bases ||
     ast.attributes.length ||
     ast.pending ||

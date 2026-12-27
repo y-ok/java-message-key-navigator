@@ -153,6 +153,30 @@ describeDefinitionChanges(() => {
       expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
     });
 
+    it("コンストラクターのメッセージ参照は定義の外部追加をホバー・ジャンプ・使用状況に反映する", async () => {
+      const text =
+        'class A { void run(){ throw new SystemException("PLF4034", new Object[] { operation }, ex); } }';
+      code.set(main, text);
+      fs.writeFileSync(file, "UNUSED=Unused\n");
+      await index();
+      const ref = lookup("PLF4034");
+      expect(await ref.hover()).toBeUndefined();
+      expect(await ref.jump()).toBeNull();
+      fs.appendFileSync(file, "PLF4034=Operation {0}\n");
+      await watcher(file).onDidChange.mock.calls[0][0]({ fsPath: file });
+      expect(await ref.hover()).toMatchObject({
+        contents: [{ value: "Operation {0}" }],
+      });
+      expect(await ref.jump()).toMatchObject({
+        uri: { fsPath: file },
+        range: { start: { line: 1, character: 0 } },
+      });
+      expect(unused.get(file)?.map((d) => d.message)).toEqual([
+        "Potentially unused message key: 'UNUSED'",
+      ]);
+      expect(findFiles).not.toHaveBeenCalled();
+    });
+
     it("未定義でファイルに変更がなければ再読込せず、ホバーも定義も返さない", async () => {
       fs.writeFileSync(file, others);
       await index();

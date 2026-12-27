@@ -375,7 +375,19 @@ export function* messageKeys(
     ? new Set(patterns.map((pattern) => pattern.target))
     : patterns;
   const { calls, attributes } = syntax;
-  const flow = projectFlow.forSource(source, path);
+  const flow = projectFlow.forSource(source, path, syntax);
+  if (flow?.creations) {
+    for (const { key, count } of flow.creations) {
+      if (
+        key.value &&
+        (!targets ||
+          count !== undefined ||
+          (navigation && definitions.has(key.value)))
+      ) {
+        yield key;
+      }
+    }
+  }
   for (const call of calls) {
     const match = flow?.calls.get(call);
     if (match) {

@@ -290,6 +290,76 @@ describe("PropertiesHoverProvider", () => {
     },
   );
 
+  it.each([
+    [
+      "Thing.java",
+      'class Page { Object x = new Mystery(ex, "MSG_KEY", args); }',
+    ],
+    ["Thing.kt", 'val x = Mystery(ex, code = "MSG_KEY", args = values)'],
+  ])(
+    "コンストラクターの実装が不明でも登録済みキーの文言を表示する（%s）",
+    async (file, text) => {
+      const document = {
+        ...javaDocument(text),
+        uri: { fsPath: file },
+      } as vscode.TextDocument;
+      expect(
+        await provider.provideHover(document, {
+          character: text.indexOf("MSG_KEY"),
+        } as vscode.Position),
+      ).toMatchObject({
+        contents: [{ value: "Hello, World!" }],
+      });
+    },
+  );
+
+  it("コンストラクターが直接出力する文字列をキーとして扱わない", async () => {
+    projectFlow.update(
+      "Trouble.java",
+      [
+        "class Trouble extends RuntimeException {",
+        " Trouble(String text) { super(text); }",
+        " Trouble(String text, Throwable cause) { super(text, cause); }",
+        " Trouble(String id, Object[] data) { super(messageSource.getMessage(id, data, locale)); }",
+        "}",
+      ].join("\n"),
+    );
+    await projectFlow.resolve(async () => []);
+    try {
+      const text =
+        'class Page { void run(Throwable cause){ new Trouble("MSG_KEY"); new Trouble("MSG_KEY", cause); new Trouble("EQ_KEY", new Object[0]); } }';
+      expect(hover(text, text.indexOf("MSG_KEY"))).toBeUndefined();
+      expect(hover(text, text.lastIndexOf("MSG_KEY"))).toBeUndefined();
+      expect(hover(text, text.indexOf("EQ_KEY"))).toMatchObject({
+        contents: [{ value: "```\nfoo=bar\n```" }],
+      });
+    } finally {
+      projectFlow.reset();
+    }
+  });
+
+  it("汎用クラスのコンストラクターから取得するキーだけに文言を表示する", async () => {
+    projectFlow.update(
+      "Badge.java",
+      [
+        "package ui;",
+        "import java.util.ResourceBundle;",
+        'class Badge<T> { Badge(String title, String label, T value) { ResourceBundle b = ResourceBundle.getBundle("labels"); b.getString(label); } }',
+      ].join("\n"),
+    );
+    await projectFlow.resolve(async () => []);
+    try {
+      const text =
+        'class Page { Object x = new ui.Badge<>("LOG_START", "MSG_KEY", value); }';
+      expect(hover(text, text.indexOf("LOG_START"))).toBeUndefined();
+      expect(hover(text, text.indexOf("MSG_KEY"))).toMatchObject({
+        contents: [{ value: "Hello, World!" }],
+      });
+    } finally {
+      projectFlow.reset();
+    }
+  });
+
   it("同じ文書の同じ位置に再度ホバーしてもメッセージを表示する", () => {
     const text = 'log("MSG_KEY");';
     const document = javaDocument(text);

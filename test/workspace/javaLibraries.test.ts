@@ -53,6 +53,62 @@ QgAZ
       "base64",
     );
 
+    // javac -g:none で作成した demo.Label。直接文言とキーを同じ引数数で受け取る。
+    // Label(String text, Throwable cause) { super(text, cause); }
+    // Label(String key, Object[] args) { super(source.getMessage(key, args, null)); }
+    const labelClass = Buffer.from(
+      `
+yv66vgAAAEEAGAoAAgADBwAEDAAFAAYBABpqYXZhL2xhbmcvUnVudGltZUV4Y2VwdGlvbgEABjxp
+bml0PgEAKihMamF2YS9sYW5nL1N0cmluZztMamF2YS9sYW5nL1Rocm93YWJsZTspVgkACAAJBwAK
+DAALAAwBAApkZW1vL0xhYmVsAQAGc291cmNlAQArTG9yZy9zcHJpbmdmcmFtZXdvcmsvY29udGV4
+dC9NZXNzYWdlU291cmNlOwsADgAPBwAQDAARABIBAClvcmcvc3ByaW5nZnJhbWV3b3JrL2NvbnRl
+eHQvTWVzc2FnZVNvdXJjZQEACmdldE1lc3NhZ2UBAEsoTGphdmEvbGFuZy9TdHJpbmc7W0xqYXZh
+L2xhbmcvT2JqZWN0O0xqYXZhL3V0aWwvTG9jYWxlOylMamF2YS9sYW5nL1N0cmluZzsKAAIAFAwA
+BQAVAQAVKExqYXZhL2xhbmcvU3RyaW5nOylWAQAEQ29kZQEAKChMamF2YS9sYW5nL1N0cmluZztb
+TGphdmEvbGFuZy9PYmplY3Q7KVYAIQAIAAIAAAABAAgACwAMAAAAAgABAAUABgABABYAAAATAAMA
+AwAAAAcqKyy3AAGxAAAAAAABAAUAFwABABYAAAAcAAUAAwAAABAqsgAHKywBuQANBAC3ABOxAAAA
+AAAA
+`,
+      "base64",
+    );
+
+    it("クラスファイルの同数引数のコンストラクターを区別して配列長を検証する", async () => {
+      const jar = path.join(dir, "label.jar");
+      fs.writeFileSync(jar, zipSync({ "demo/Label.class": labelClass }));
+      const libraries = new LibraryIndex();
+      const use =
+        'import demo.Label; class App { void run(Throwable cause) { new Label("plain",cause); new Label("greeting",new Object[0]); } }';
+      projectFlow.update("App.java", use);
+      await projectFlow.resolve((types, facts) =>
+        libraries.read([jar], types, facts),
+      );
+      expect((await diagnose(use)).map((d) => d.message)).toEqual([
+        expect.stringContaining("provided argument count (0)"),
+      ]);
+    });
+
+    it("ソース JAR のコンストラクターから同梱のメソッドへの転送を追跡する", async () => {
+      const jar = path.join(dir, "badge.jar");
+      fs.writeFileSync(
+        jar,
+        zipSync({
+          "demo/Badge.java": Buffer.from(
+            "package demo; class Badge { Badge(String key) { this(key,null); } Badge(String k, Object[] a){ messageSource.getMessage(k,a,null); } }",
+          ),
+        }),
+      );
+      const libraries = new LibraryIndex();
+      const use =
+        'import demo.Badge; class Page { Object badge = new Badge("MISSING"); }';
+      projectFlow.update("Page.java", use);
+      await projectFlow.resolve((types, facts) =>
+        libraries.read([jar], types, facts),
+      );
+      expect((await diagnose(use)).map((d) => d.message)).toEqual([
+        expect.stringContaining("MISSING"),
+      ]);
+    });
+
     it("実際の class から中継、ローカル変数、静的メソッドと属性を追跡する", async () => {
       const jar = path.join(dir, "audit.jar");
       fs.writeFileSync(

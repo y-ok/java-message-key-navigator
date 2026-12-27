@@ -184,6 +184,354 @@ describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診
     ]);
   });
 
+  describe("コンストラクターのメッセージ参照", () => {
+    const declaration = [
+      "package api;",
+      "class SystemException extends RuntimeException {",
+      "  SystemException(String text) { super(text); }",
+      "  SystemException(String text, Throwable cause) { super(text, cause); }",
+      "  SystemException(String code, Object[] args) {",
+      "    super(PlatformMessageSource.getInstance().getMessage(code, args, Locale.getDefault()));",
+      "  }",
+      "  SystemException(String code, Object[] args, Throwable cause) {",
+      "    super(PlatformMessageSource.getInstance().getMessage(code, args, Locale.getDefault()), cause);",
+      "  }",
+      "}",
+    ].join("\n");
+
+    it.each([
+      [
+        "App.java",
+        'throw new SystemException("NEW", new Object[] { value }, ex);',
+      ],
+      ["App.kt", 'throw SystemException("NEW", arrayOf(value), ex)'],
+    ])("%s から別ファイルの未定義キーを検出する", async (file, statement) => {
+      projectFlow.update("SystemException.java", declaration);
+      const text = file.endsWith(".kt")
+        ? "import api.SystemException\nfun run(ex: Throwable) { " +
+          statement +
+          " }"
+        : "import api.SystemException; class App { void run(Throwable ex) { " +
+          statement +
+          " } }";
+      expect(await diagnose(text, file)).toEqual([
+        ["NEW", 1, expect.stringContaining("Undefined")],
+      ]);
+    });
+
+    it.each([
+      [
+        "App.java",
+        'new SystemException("PLF2065", new Object[] { value }, ex)',
+      ],
+      ["App.kt", 'SystemException("PLF2065", arrayOf(value), ex)'],
+    ])("%s で原因を埋め込み引数に数えない", async (file, expr) => {
+      projectFlow.update("SystemException.java", declaration);
+      const text = file.endsWith(".kt")
+        ? "import api.SystemException\nval e = " + expr
+        : "import api.SystemException; class App { Object e = " + expr + "; }";
+      expect(await diagnose(text, file)).toEqual([
+        ["PLF2065", 0, expect.stringContaining("provided argument count (1)")],
+      ]);
+    });
+
+    it("引数が同数の直接文言と配列引数を区別する", async () => {
+      projectFlow.update("SystemException.java", declaration);
+      const text = [
+        "import api.SystemException;",
+        "class App { void run(Throwable cause, Object[] values) {",
+        '  new SystemException("welcome");',
+        '  new SystemException("PLF2065", cause);',
+        '  new SystemException("free text", cause);',
+        '  new SystemException("unknown", values);',
+        '  new SystemException("welcome", new Object[0]);',
+        "}}",
+      ].join("\n");
+      expect(await diagnose(text, "App.java")).toEqual([
+        ["unknown", 1, expect.stringContaining("Undefined")],
+        ["welcome", 0, expect.stringContaining("provided argument count (0)")],
+      ]);
+    });
+
+    it("Kotlin の主コンストラクターで第2引数のキーを独自処理に転送する", async () => {
+      projectFlow.update(
+        "Fault.kt",
+        [
+          "package api",
+          "class Fault(reason: Throwable, id: String, values: Array<Any>) : RuntimeException(render(id, values), reason)",
+          "fun render(k: String, params: Array<Any>) = messageSource.getMessage(k, params, locale)",
+        ].join("\n"),
+      );
+      expect(
+        await diagnose(
+          'import api.Fault; class A { Object f = new Fault(ex, "UNKNOWN", new Object[0]); }',
+          "A.java",
+        ),
+      ).toEqual([["UNKNOWN", 1, expect.stringContaining("Undefined")]]);
+      expect(
+        await diagnose(
+          'import api.Fault\nval problem = Fault(values = emptyArray(), id = "welcome", reason = ex)',
+        ),
+      ).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (0)")],
+      ]);
+    });
+
+    it("Kotlin の副コンストラクターからの転送と直接文言を区別する", async () => {
+      projectFlow.update(
+        "Failure.kt",
+        [
+          "package api",
+          "class Failure : RuntimeException {",
+          " constructor(text: String) : super(text)",
+          " constructor(id: String, args: Array<Any>) : super(Messages.current().getMessage(id, args, Locale.getDefault()))",
+          "}",
+        ].join("\n"),
+      );
+      expect(
+        await diagnose(
+          'import api.Failure\nval text = Failure("welcome")\nval error = Failure("absent", arrayOf(x))',
+        ),
+      ).toEqual([["absent", 1, expect.stringContaining("Undefined")]]);
+    });
+
+    it("同じ引数数の候補が複数残る場合や引数の入力途中は未定義と断定しない", async () => {
+      projectFlow.update("SystemException.java", declaration);
+      const text = [
+        "import api.SystemException;",
+        "class Page { void run(String id) {",
+        '  new SystemException("unresolved", lookup());',
+        '  new SystemException("broken", "second");',
+        "  new SystemException(id, null);",
+        '  new SystemException("typing",',
+      ].join("\n");
+      expect(await diagnose(text, "Page.java")).toEqual([]);
+    });
+
+    it("同数の別クラス引数と文字列を区別し、複数の文字列をすべてキー扱いしない", async () => {
+      projectFlow.update(
+        "Banner.java",
+        [
+          "class Banner {",
+          " Banner(String title, Throwable cause) {}",
+          " Banner(Throwable cause, String id) { messageSource.getMessage(id,null,locale); }",
+          " Banner(String text, String id) { messageSource.getMessage(id,null,locale); }",
+          "}",
+        ].join("\n"),
+      );
+      const text =
+        'class Page { void run(Throwable why) { new Banner(why,"first"); new Banner("label","second"); } }';
+      expect((await diagnose(text, "Page.java")).map((d) => d[0])).toEqual([
+        "first",
+        "second",
+      ]);
+    });
+
+    it("Java の this 委譲、定数、ローカル別名と複数階層の継承を追跡する", async () => {
+      projectFlow.update(
+        "Label.java",
+        [
+          "class Label {",
+          " Label(String id) { this(id, new Object[0]); }",
+          " Label(String id, Object[] data) { Messages.current().getMessage(id,data,null,locale); }",
+          "}",
+          "class Line extends Label { Line(String code) { super(code); } }",
+        ].join("\n"),
+      );
+      const text =
+        'class Page { static final String PREFIX="wel"; void run(){ String key=PREFIX+"come"; new Line(key); } }';
+      expect(await diagnose(text, "Page.java")).toEqual([
+        ["key", 0, expect.stringContaining("provided argument count (0)")],
+      ]);
+    });
+
+    it("Kotlin の this 委譲と既定値、呼び出し先の別名を追跡する", async () => {
+      projectFlow.update(
+        "Card.kt",
+        [
+          "package ui",
+          "class Card(label: String, key: String, args: Array<Any> = emptyArray()) {",
+          ' constructor(value: String) : this("default",value)',
+          " val text = messageSource.getMessage(key, args, locale)",
+          "}",
+        ].join("\n"),
+      );
+      expect(
+        await diagnose('import ui.Card as View\nval card = View("welcome")'),
+      ).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (0)")],
+      ]);
+    });
+
+    it("Kotlin の null 許容型と引数なしの呼び出し、静的に未解決の変数を誤認しない", async () => {
+      projectFlow.update(
+        "Text.kt",
+        "class Text(val id: String?, val args: Array<Any>?) { val label = messageSource.getMessage(id,args,locale) }",
+      );
+      expect(
+        await diagnose(
+          'fun run() { Text(dynamic(),null); Text("missing",null) }',
+        ),
+      ).toEqual([["missing", 1, expect.stringContaining("Undefined")]]);
+    });
+
+    it("配列変数と例外を区別して、Kotlin の変数を渡す場合も引数の数を判定する", async () => {
+      projectFlow.update("SystemException.java", declaration);
+      expect(
+        await diagnose(
+          [
+            "import api.SystemException",
+            "fun run(ex: Throwable) {",
+            " val args = arrayOf(1,2)",
+            ' SystemException("welcome", ex)',
+            ' SystemException("welcome", args)',
+            "}",
+          ].join("\n"),
+        ),
+      ).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (2)")],
+      ]);
+    });
+
+    it("Java のラムダ引数をクラスの引数と取り違えない", async () => {
+      const text =
+        "class Page { Function f = (String value) -> new Entry(value); }";
+      expect(await diagnose(text, "Page.java")).toEqual([]);
+    });
+
+    it.each([
+      [
+        "Card.java",
+        "package demo; class Card extends Label { Card(String id) { super(id); } }",
+      ],
+      ["Card.kt", "package demo\nclass Card(id: String) : Label(id)"],
+    ])(
+      "同じパッケージの基底クラスを経由した転送を追跡する（%s）",
+      async (file, source) => {
+        projectFlow.update(
+          "Label.java",
+          "package demo; class Label { Label(String code){ messageSource.getMessage(code,null,null); } }",
+        );
+        projectFlow.update(file, source);
+        const text =
+          'package demo; class Page { Object card = new Card("unknown"); }';
+        expect((await diagnose(text, "Page.java")).map((d) => d[0])).toEqual([
+          "unknown",
+        ]);
+      },
+    );
+
+    it.each([
+      [
+        "Summary.java",
+        "class Summary { Summary(String id, Object... args) { messageSource.getMessage(id,args,locale); } }",
+        'class Page { void show(){ new Summary("welcome"); new Summary("welcome", "a","b"); new Summary("welcome",new Object[]{item}); } }',
+        "Page.java",
+      ],
+      [
+        "Summary.kt",
+        "class Summary(id: String, vararg args: Any) { val title = messageSource.getMessage(id,args,locale) }",
+        'fun show() { Summary("welcome"); Summary("welcome", "a", "b"); Summary("welcome", *arrayOf(item)) }',
+        "Page.kt",
+      ],
+    ])(
+      "可変長の埋め込み引数をゼロ件・複数件・配列で渡す（%s）",
+      async (declarationFile, source, use, file) => {
+        projectFlow.update(declarationFile, source);
+        expect(await diagnose(use, file)).toEqual([
+          [
+            "welcome",
+            0,
+            expect.stringContaining("provided argument count (0)"),
+          ],
+          [
+            "welcome",
+            0,
+            expect.stringContaining("provided argument count (2)"),
+          ],
+        ]);
+      },
+    );
+
+    it("副コンストラクターの可変長引数と不明な長さの配列を区別する", async () => {
+      projectFlow.update(
+        "Notice.kt",
+        [
+          "class Notice {",
+          " constructor(key:String,vararg args: Any) { messageSource.getMessage(key,args,locale) }",
+          "}",
+        ].join("\n"),
+      );
+      const use =
+        'fun run(values: Array<Any>) { Notice("welcome",*values); Notice("welcome",1,2,3) }';
+      expect(await diagnose(use)).toEqual([
+        ["welcome", 0, expect.stringContaining("provided argument count (3)")],
+      ]);
+    });
+
+    it("Kotlin のローカル別名を経由して Java のコンストラクターへ転送する", async () => {
+      projectFlow.update("SystemException.java", declaration);
+      projectFlow.update(
+        "Errors.kt",
+        [
+          "import api.SystemException",
+          "fun problem(id: String): SystemException {",
+          " val key = id",
+          " return SystemException(key,emptyArray())",
+          "}",
+        ].join("\n"),
+      );
+      expect(await diagnose('val e = problem("absent")')).toEqual([
+        ["absent", 1, expect.stringContaining("Undefined")],
+      ]);
+    });
+
+    it("可変長引数の一部が動的配列なら、個数を断定せずキーだけ検証する", async () => {
+      projectFlow.update(
+        "Notice.kt",
+        "class Notice(key: String, vararg values: Any) { val label = messageSource.getMessage(key,values,locale) }",
+      );
+      expect(
+        await diagnose(
+          'fun run(values: Array<Any>) { Notice("welcome", 1,*values); Notice("absent",*values) }',
+        ),
+      ).toEqual([["absent", 1, expect.stringContaining("Undefined")]]);
+    });
+
+    it("クラスを後から追加・削除した場合、呼び出し側の判定を更新する", async () => {
+      const use =
+        'import api.SystemException; class Page { Object x = new SystemException("missing", new Object[0]); }';
+      expect(await diagnose(use, "Page.java")).toEqual([]);
+      projectFlow.update("api/SystemException.java", declaration);
+      expect(await projectFlow.resolve(async () => [])).toContain("Page.java");
+      expect((await diagnose(use, "Page.java")).map((d) => d[0])).toEqual([
+        "missing",
+      ]);
+      projectFlow.update("api/SystemException.java");
+      expect(await projectFlow.resolve(async () => [])).toContain("Page.java");
+      expect(await diagnose(use, "Page.java")).toEqual([]);
+    });
+
+    it("呼び出し元から複数の処理を経てコンストラクターに渡るキーを追跡する", async () => {
+      projectFlow.update("SystemException.java", declaration);
+      projectFlow.update(
+        "Factory.java",
+        [
+          "package api; class Factory {",
+          "  SystemException failure(String code, Object[] data) { return new SystemException(code, data); }",
+          "  SystemException from(String id) { return failure(id, new Object[0]); }",
+          "}",
+        ].join("\n"),
+      );
+      expect(
+        await diagnose(
+          'import api.Factory; class App { void run(Factory f){ f.from("new.id"); } }',
+          "App.java",
+        ),
+      ).toEqual([["new.id", 1, expect.stringContaining("Undefined")]]);
+    });
+  });
+
   it("Java のラッパーメソッドを Kotlin から呼び出したときも未定義を検出する", async () => {
     projectFlow.update(
       "Message.java",

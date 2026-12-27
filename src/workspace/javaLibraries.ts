@@ -9,7 +9,15 @@ import { unzipSync } from "fflate";
 import { readFile, stat } from "node:fs/promises";
 import * as vscode from "vscode";
 import { javaFacts } from "../analysis/java/javaFlow";
-import { lookup, parameter, type Edge } from "../analysis/model";
+import { constructorSlot, directTextType } from "../analysis/constructors";
+import {
+  lookup,
+  parameter,
+  textOutput,
+  type ArgumentCount,
+  type ConstructorFacts,
+  type Edge,
+} from "../analysis/model";
 
 /**
  * Reads a class without loading it into a JVM. Straight-line forwarding
@@ -17,8 +25,9 @@ import { lookup, parameter, type Edge } from "../analysis/model";
  * unsupported stack operation discards provenance instead of guessing.
  *
  * @param bytes Uncompressed class file.
+ * @param facts Constructor overloads exported by this class.
  */
-function classEdges(bytes: Uint8Array): Edge[] {
+function classEdges(bytes: Uint8Array, facts: ConstructorFacts): Edge[] {
   const reader = new ClassReader(bytes);
   const owner = reader.getClassName().replaceAll("/", ".");
   const edges: Edge[] = [];
@@ -29,8 +38,31 @@ function classEdges(bytes: Uint8Array): Edge[] {
       const locals = new Map<number, Value>();
       let local = access & Opcodes.ACC_STATIC ? 0 : 1;
       const types = Type.getArgumentTypes(signature);
+      const ctor =
+        name === "<init>" && types.length
+          ? {
+              owner,
+              params: types.map((type) => ({
+                name: "",
+                type:
+                  type.sort === Type.ARRAY
+                    ? "Array"
+                    : type.internalName.split("/").pop()!,
+              })),
+            }
+          : undefined;
+      if (ctor) {
+        (facts.constructors ??= []).push(ctor);
+      }
+      const arrays = new Map<string, ArgumentCount>();
       for (const [index, type] of types.entries()) {
-        locals.set(local, parameter(owner, name, types.length, index));
+        const slot = ctor
+          ? constructorSlot(ctor, index)
+          : parameter(owner, name, types.length, index);
+        locals.set(local, slot);
+        if (ctor && type.sort === Type.ARRAY) {
+          arrays.set(slot, `param:${index}`);
+        }
         local += type.sort === Type.LONG || type.sort === Type.DOUBLE ? 2 : 1;
       }
       const stack: Value[] = [];
@@ -72,10 +104,14 @@ function classEdges(bytes: Uint8Array): Edge[] {
           const type = raw.replaceAll("/", ".");
           const count = Type.getArgumentTypes(desc).length;
           let nullArray = false;
+          let forwarded: ArgumentCount = "unknown";
           for (let i = count - 1; i >= 0; i--) {
             const origin = stack.pop();
             if (i === 1) {
               nullArray = origin === null;
+              if (origin) {
+                forwarded = arrays.get(origin) ?? "unknown";
+              }
             }
             if (origin) {
               const sink =
@@ -86,10 +122,14 @@ function classEdges(bytes: Uint8Array): Edge[] {
                 edges.push(
                   nullArray && count >= 3
                     ? [lookup, origin]
-                    : [lookup, origin, "unknown"],
+                    : [lookup, origin, forwarded],
                 );
               } else {
-                edges.push([parameter(type, method, count, i), origin]);
+                const destination =
+                  method === "<init>" && directTextType.test(type)
+                    ? textOutput
+                    : parameter(type, method, count, i);
+                edges.push([destination, origin]);
               }
             }
           }
@@ -137,7 +177,7 @@ export async function libraryPaths(uri: vscode.Uri) {
   return [...new Set(paths)];
 }
 
-type LibraryMember = {
+type LibraryMember = ConstructorFacts & {
   type: string;
   size: number;
   edges?: Edge[];
@@ -202,9 +242,15 @@ async function selectMembers(
       },
     });
     for (const [filename, bytes] of Object.entries(contents)) {
-      members.get(filename)!.edges = filename.endsWith(".java")
-        ? javaFacts(Buffer.from(bytes).toString("utf8")).edges
-        : classEdges(bytes);
+      const member = members.get(filename)!;
+      if (filename.endsWith(".java")) {
+        const facts = javaFacts(Buffer.from(bytes).toString("utf8"));
+        member.constructors = facts.constructors;
+        member.creations = facts.creations;
+        member.edges = facts.edges;
+      } else {
+        member.edges = classEdges(bytes, member);
+      }
     }
   }
   return { members, selected };
@@ -231,8 +277,13 @@ export class LibraryIndex {
    *
    * @param files Local archive paths obtained from the workspace.
    * @param types Qualified types used at message call sites.
+   * @param facts Constructor facts for the selected classes.
    */
-  async read(files: string[], types: Set<string>) {
+  async read(
+    files: string[],
+    types: Set<string>,
+    facts: ConstructorFacts = {},
+  ) {
     const edges = new Map<string, Edge[]>();
     const sources = files.map((file) =>
       file.replace(/(?:-sources)?\.jar$/, "-sources.jar"),
@@ -255,6 +306,12 @@ export class LibraryIndex {
         for (const [name, member] of item.selected) {
           if (!edges.has(name)) {
             edges.set(name, member.edges!);
+            if (member.constructors) {
+              (facts.constructors ??= []).push(...member.constructors);
+            }
+            if (member.creations) {
+              (facts.creations ??= []).push(...member.creations);
+            }
           }
         }
       } catch {

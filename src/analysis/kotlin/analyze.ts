@@ -1,4 +1,5 @@
 import type { Node } from "web-tree-sitter";
+import { argumentType, directTextType, factoryLookup } from "../constructors";
 import { stringArguments } from "../literals";
 import {
   localFacts,
@@ -195,8 +196,12 @@ export function analyze(
     const name = text(expr);
     if (expr.type === "simple_identifier") {
       const method = scope.method;
-      if (method && symbols.get(method.owner + "#" + method.name)) {
-        return variable(name, expr.startIndex)?.origin;
+      const origin = variable(name, expr.startIndex)?.origin;
+      if (
+        origin?.includes("#<init>") ||
+        (method && symbols.get(method.owner + "#" + method.name))
+      ) {
+        return origin;
       }
     }
     const attr = /^(?:this\.)?(\w+)\.(\w+)(?:\(\))?$/.exec(name);
@@ -311,7 +316,13 @@ export function analyze(
     if (nested?.has(node.startIndex)) {
       continue;
     }
-    const list = child(node.lastNamedChild!, "value_arguments");
+    const delegation =
+      node.type === "constructor_delegation_call" ||
+      node.type === "constructor_invocation";
+    const list = child(
+      delegation ? node : node.lastNamedChild!,
+      "value_arguments",
+    );
     if (!list || list.hasError) {
       continue;
     }
@@ -319,7 +330,10 @@ export function analyze(
     if (!args.length) {
       continue;
     }
-    const target = text(node.firstNamedChild!).replace(/\s*\??\.\s*/g, ".");
+    const target =
+      node.type === "constructor_delegation_call"
+        ? text(node.firstChild!)
+        : text(node.firstNamedChild!).replace(/\s*\??\.\s*/g, ".");
     if (
       /^(?:kotlin\.)?(?:println|print|arrayOf|listOf|setOf|mapOf|emptyArray)$/.test(
         target,
@@ -340,6 +354,7 @@ export function analyze(
         imports.get(type) ?? type,
       ) ||
         (!declared && receiver === "messageSource") ||
+        factoryLookup(target, args.length, text(args[args.length - 1].expr)) ||
         (!receiver &&
           scope.method?.owner === "org.springframework.context.MessageSource"));
     if (name === "format" && owner === "java.text.MessageFormat") {
@@ -421,6 +436,40 @@ export function analyze(
       signature && typeof signature === "object" && "params" in signature
         ? signature
         : undefined;
+    if (delegation || (!method && /^[A-Z]/.test(name) && !declared)) {
+      const inputs = args.map(({ expr, label }) => {
+        const key = keyOf(expr, scope, false);
+        const raw = text(expr);
+        const type = key
+          ? "String"
+          : /^(?:arrayOf|emptyArray|Array)\b/.test(raw)
+            ? "Array"
+            : argumentType(variable(raw, expr.startIndex)?.type ?? "");
+        return {
+          label,
+          key,
+          type,
+          spread: expr.type === "spread_expression",
+          count: extent(expr),
+          origin: originOf(expr, scope),
+        };
+      });
+      if (inputs.some((a) => a.key || a.origin)) {
+        const base =
+          target === "super" &&
+          scope.enclosingClass &&
+          child(scope.enclosingClass, "delegation_specifier");
+        const name = base ? text(base.firstNamedChild!) : target;
+        const owner =
+          target === "this"
+            ? scope.owner
+            : directTextType.test(name) && !imports.has(name)
+              ? name
+              : qualify(name);
+        (facts.creations ??= []).push({ owner, args: inputs });
+      }
+      continue;
+    }
     const params = method?.params;
     const indexes = args.map(({ label }, i) =>
       label && params ? params.findIndex((p) => p.name === label) : i,
@@ -471,6 +520,8 @@ export function analyze(
     }
   }
   if (
+    !facts.constructors &&
+    !facts.creations &&
     !facts.possibleKeys &&
     !facts.edges.length &&
     !facts.references.length &&

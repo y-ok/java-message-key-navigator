@@ -194,6 +194,43 @@ describe("MessageKeyCompletionProvider inference mode", () => {
     },
   );
 
+  it.each([
+    ["Example.java", 'new Notice(ex, "MSG_")'],
+    ["Example.kt", 'Notice(ex, "MSG_")'],
+  ])(
+    "コンストラクターのメッセージ参照は確定した引数だけを補完する（%s）",
+    async (file, expression) => {
+      const { prepareKotlin } = await import("../../src/workspace/sourceFiles");
+      await prepareKotlin();
+      try {
+        projectFlow.update(
+          "Notice.java",
+          "class Notice { Notice(Throwable ex, String key) { messageSource.getMessage(key, null, locale); } }",
+        );
+        await projectFlow.resolve(async () => []);
+        const text = file.endsWith(".kt")
+          ? "val item = " + expression
+          : expression + ";";
+        const document = {
+          uri: { fsPath: file },
+          getText: () => text,
+          lineAt: () => ({ text }),
+          offsetAt: (pos: Position) => pos.character,
+        } as unknown as TextDocument;
+        const result = await provider.provideCompletionItems(document, {
+          line: 0,
+          character: text.indexOf("MSG_") + 4,
+        } as Position);
+        expect(result?.map((item) => item.insertText)).toEqual([
+          "MSG_START",
+          "MSG_END",
+        ]);
+      } finally {
+        projectFlow.reset();
+      }
+    },
+  );
+
   it("初回の空の名前付き引数でも独自関数のキーだけを補完する", async () => {
     const { prepareKotlin } = await import("../../src/workspace/sourceFiles");
     await prepareKotlin();
