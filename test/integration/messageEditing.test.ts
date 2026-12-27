@@ -117,6 +117,7 @@ describeDefinitionChanges(() => {
 
     it.each([
       ["通常", entry, source],
+      ["先頭にBOM", "\uFEFF" + entry, source],
       [
         "別のキー形式が混在",
         entry,
@@ -143,6 +144,16 @@ describeDefinitionChanges(() => {
       });
       expect(findFiles).not.toHaveBeenCalled();
       expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+    });
+
+    it("VS Code が BOM を取り除いた後の編集内容で先頭の文字を二重に除去しない", async () => {
+      fs.writeFileSync(file, "\uFEFF" + others);
+      await index();
+      const text = "\uFEFF" + entry + others;
+      const document = propertiesDoc(text);
+      onChangeDocCb!({ document, contentChanges: [{ text }] });
+      expect(actualUtils.getPropertyValue("\uFEFFPLF3053")).toBe(value);
+      expect(actualUtils.getPropertyValue("PLF3053")).toBeUndefined();
     });
 
   });

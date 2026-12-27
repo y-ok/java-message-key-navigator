@@ -2,7 +2,7 @@ import * as fs from "fs";
 import * as vscode from "vscode";
 import { messagePatterns, type MessagePattern } from "../analysis/inference";
 import { definitions } from "../definitions/DefinitionIndex";
-import { parseMessageFile } from "../definitions/parseMessageFile";
+import { parseMessageFile, withoutBom } from "../definitions/parseMessageFile";
 import { parseProperties, propertyLineBreak } from "../definitions/properties";
 import { propertyKeyIndex } from "../definitions/propertyKeyIndex";
 import { isYamlFile, yamlMessages } from "../definitions/yamlMessages";
@@ -134,7 +134,7 @@ export async function findPropertyLocation(
     }
     const { lines, entries } = parseMessageFile(
       fsPath,
-      open.get(fsPath)?.getText() ?? fs.readFileSync(fsPath, "utf-8"),
+      open.get(fsPath)?.getText() ?? withoutBom(fs.readFileSync(fsPath, "utf-8")),
     );
     const entry = entries.get(key);
     if (!entry) {

@@ -4,7 +4,7 @@ import * as vscode from "vscode";
 import { interpolationKeys } from "../analysis/validationMessages";
 import { definitions } from "../definitions/DefinitionIndex";
 import type { MessageSnapshot } from "../definitions/entry";
-import { parseMessageFile } from "../definitions/parseMessageFile";
+import { parseMessageFile, withoutBom } from "../definitions/parseMessageFile";
 import { continuation, parseProperties } from "../definitions/properties";
 import { isYamlFile, pruneYamlCache } from "../definitions/yamlMessages";
 import { diskRevision, type DiskRevision } from "./diskRevision";
@@ -206,7 +206,7 @@ function publishDefinitions(
         outputChannel.appendLine(`🔄 Loading properties: ${fsPath}`);
         snapshot = parseMessageFile(
           fsPath,
-          editor?.getText() ?? fs.readFileSync(fsPath, "utf-8"),
+          editor?.getText() ?? withoutBom(fs.readFileSync(fsPath, "utf-8")),
         );
         if (!editor) {
           diskRevisions.set(snapshot, revision);
