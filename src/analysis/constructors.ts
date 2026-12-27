@@ -1,3 +1,4 @@
+import type { MethodDeclarations } from "./MethodDeclarations";
 import {
   bindCount,
   parameter,
@@ -7,6 +8,8 @@ import {
   type ConstructorSignature,
   type Edge,
   type KeyLiteral,
+  type MethodCall,
+  type MethodResult,
 } from "./model";
 
 // These platform constructors consume plain text unless a declaration in
@@ -61,6 +64,25 @@ export function factoryLookup(target: string, arity: number, last: string) {
 }
 
 /**
+ * Eliminates only definite conflicts. The index does not assume unrelated
+ * class names rule out subtyping, or that an unknown type is a scalar.
+ *
+ * @param expected Formal parameter type.
+ * @param actual Type established at the call site.
+ */
+function conflicts(expected: string, actual: string) {
+  return (
+    actual &&
+    actual !== expected &&
+    !["Object", "Any"].includes(expected) &&
+    (actual === "Array" ||
+      expected === "Array" ||
+      actual === "String" ||
+      expected === "String")
+  );
+}
+
+/**
  * Matches source arguments to formal parameters, including named arguments
  * and omitted Kotlin defaults. Only definite type conflicts rule a match out.
  *
@@ -82,17 +104,7 @@ function match(signature: ConstructorSignature, args: Construction["args"]) {
     if (!param) {
       return;
     }
-    const actual = args[i].type;
-    if (
-      !param.rest &&
-      actual &&
-      actual !== param.type &&
-      !["Object", "Any"].includes(param.type) &&
-      (actual === "Array" ||
-        param.type === "Array" ||
-        actual === "String" ||
-        param.type === "String")
-    ) {
+    if (!param.rest && conflicts(param.type, args[i].type)) {
       return;
     }
   }
@@ -122,6 +134,51 @@ export class ConstructorIndex {
   readonly counts = new Map<string, ArgumentCount>();
   readonly direct = new Set<string>();
   private readonly signatures = new Map<string, ConstructorSignature[]>();
+  private methods: ReadonlyMap<string, MethodResult[]> = new Map();
+
+  /**
+   * Captures the overloads visible to this graph. A later source edit must
+   * leave the previous graph intact until its callers have been compared.
+   *
+   * @param declarations Method signatures from workspace files.
+   * @param library Methods of selected library classes.
+   */
+  indexMethods(declarations: MethodDeclarations, library?: MethodResult[]) {
+    if (this.signatures.size) {
+      this.methods = declarations.snapshot(library);
+    }
+  }
+
+  /**
+   * A result is safe to use only when all applicable overloads agree.
+   * The declared array type says nothing about its runtime length.
+   *
+   * @param call Method supplying an argument to the constructor.
+   */
+  private resultType(call: MethodCall) {
+    let result: string | undefined;
+    const receiver = call.receiver && this.resultType(call.receiver);
+    if (call.receiver && !receiver) {
+      return "";
+    }
+    const target = receiver ? receiver + call.target : call.target;
+    const candidates =
+      this.methods.get(target) ??
+      (call.fallback && this.methods.get(call.fallback));
+    for (const method of candidates || []) {
+      if (
+        method.types.length !== call.types.length ||
+        method.types.some((type, i) => conflicts(type, call.types[i]))
+      ) {
+        continue;
+      }
+      if (result !== undefined && result !== method.result) {
+        return "";
+      }
+      result = method.result;
+    }
+    return result ?? "";
+  }
 
   /**
    * Registers a source declaration without retaining its syntax tree.
@@ -148,9 +205,16 @@ export class ConstructorIndex {
         ? { slots: args.map(() => textOutput), bindings: [] }
         : undefined;
     }
+    const actuals = args.some((a) => a.method)
+      ? args.map((a) =>
+          a.method
+            ? { ...a, type: argumentType(this.resultType(a.method)) }
+            : a,
+        )
+      : args;
     let resolved: ReturnType<typeof match>;
     for (const signature of declarations) {
-      const candidate = match(signature, args);
+      const candidate = match(signature, actuals);
       if (candidate) {
         if (resolved) {
           return;

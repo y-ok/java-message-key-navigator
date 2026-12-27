@@ -38,16 +38,28 @@ function classEdges(bytes: Uint8Array, facts: ConstructorFacts): Edge[] {
       const locals = new Map<number, Value>();
       let local = access & Opcodes.ACC_STATIC ? 0 : 1;
       const types = Type.getArgumentTypes(signature);
+      const result = Type.getType(signature.slice(signature.indexOf(")") + 1));
+      const simpleType = (type: Type) =>
+        type.sort === Type.ARRAY
+          ? "Array"
+          : type.internalName.split("/").pop()!;
+      if (result.sort === Type.ARRAY || result.sort === Type.OBJECT) {
+        (facts.methods ??= []).push({
+          target: owner + "#" + name,
+          types: types.map(simpleType),
+          result:
+            result.sort === Type.ARRAY
+              ? "Array"
+              : result.internalName.replaceAll("/", "."),
+        });
+      }
       const ctor =
         name === "<init>" && types.length
           ? {
               owner,
               params: types.map((type) => ({
                 name: "",
-                type:
-                  type.sort === Type.ARRAY
-                    ? "Array"
-                    : type.internalName.split("/").pop()!,
+                type: simpleType(type),
               })),
             }
           : undefined;
@@ -245,6 +257,7 @@ async function selectMembers(
       const member = members.get(filename)!;
       if (filename.endsWith(".java")) {
         const facts = javaFacts(Buffer.from(bytes).toString("utf8"));
+        member.methods = facts.methods;
         member.constructors = facts.constructors;
         member.creations = facts.creations;
         member.edges = facts.edges;
@@ -306,6 +319,9 @@ export class LibraryIndex {
         for (const [name, member] of item.selected) {
           if (!edges.has(name)) {
             edges.set(name, member.edges!);
+            if (member.methods) {
+              (facts.methods ??= []).push(...member.methods);
+            }
             if (member.constructors) {
               (facts.constructors ??= []).push(...member.constructors);
             }

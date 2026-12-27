@@ -239,14 +239,22 @@ export function declarations(
         child(node, "constructor_delegation_call"),
       );
     } else if (kind === "function_declaration") {
-      const id = child(node, "simple_identifier")!;
-      const list = child(node, "function_value_parameters")!;
-      const name = text(id);
-      const receiver = node.namedChildren.find(
-        (n) => n.type === "user_type" && n.endIndex <= id.startIndex,
+      const children = node.namedChildren;
+      const id = children.findIndex((n) => n.type === "simple_identifier");
+      const name = text(children[id]);
+      const receiver = children.find(
+        (n, i) => i < id && n.type === "user_type",
       );
       const owner = receiver ? qualify(text(receiver)) : scope.owner;
-      const entries = list.namedChildren.filter((n) => n.type === "parameter");
+      const index = children.findIndex(
+        (n, i) => i > id && n.type === "function_value_parameters",
+      );
+      const list = children[index];
+      // Empty parentheses need no further calls into the parser.
+      const entries =
+        source[list.startIndex + 1] === ")"
+          ? []
+          : list.namedChildren.filter((n) => n.type === "parameter");
       const params = entries.map((n) => ({
         name: text(n.firstNamedChild!),
         rest:
@@ -257,16 +265,36 @@ export function declarations(
             ? extent(n.nextSibling.nextSibling!)
             : ("unknown" as ArgumentCount),
       }));
+      const result = children[index + 1];
+      let returnType: string | undefined;
+      if (result?.type === "user_type" || result?.type === "nullable_type") {
+        returnType = argumentType(text(result));
+      } else if (
+        result?.type === "function_body" &&
+        /^=\s*(?:[A-Z]|kotlin\.|arrayOf|emptyArray)/.test(text(result))
+      ) {
+        const body = result.firstNamedChild!;
+        const callee =
+          body.type === "call_expression" ? text(body.firstNamedChild!) : "";
+        if (/^(?:kotlin\.)?(?:arrayOf|emptyArray|Array)$/.test(callee)) {
+          returnType = "Array";
+        } else if (/^[A-Z]\w*$/.test(callee)) {
+          returnType = callee;
+        }
+      }
+      const target = owner + "#" + name;
       const method = { owner, name, params };
-      define(owner + "#" + name, method);
+      define(target, method);
       scopes.push({
         owner: scope.owner,
         start: node.startIndex,
         end: node.endIndex,
         method,
       });
+      const types: string[] = [];
       for (const [i, p] of params.entries()) {
         const type = text(entries[i].lastNamedChild!);
+        types.push(argumentType(type));
         const arity =
           params.length === 2 && params[1].rest ? "*" : params.length;
         register(p.name, {
@@ -280,6 +308,20 @@ export function declarations(
               : p.rest || type.startsWith("Array<")
                 ? `param:${i}`
                 : 1,
+        });
+      }
+      // With parameters, even an unknown result can make an overload
+      // ambiguous. A parameterless function cannot overload another by
+      // return type alone. Its local symbol still shadows package functions.
+      if (returnType || types.length) {
+        (facts.methods ??= []).push({
+          target,
+          types,
+          result: returnType
+            ? returnType === "Array"
+              ? returnType
+              : qualify(returnType)
+            : "",
         });
       }
     } else if (kind === "assignment") {
@@ -317,6 +359,8 @@ export function declarations(
         start,
         end: local ? node.parent!.endIndex : scope.end,
         local,
+        initializer:
+          stable && value.type === "call_expression" ? value : undefined,
         origin:
           stable && local && value.type === "simple_identifier"
             ? variable(text(value), value.startIndex)?.origin

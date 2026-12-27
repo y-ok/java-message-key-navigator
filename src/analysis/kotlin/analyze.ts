@@ -9,6 +9,7 @@ import {
   type ArgumentCount,
   type KeyLiteral,
   type KotlinCall,
+  type MethodCall,
 } from "../model";
 import type { SymbolValue } from "../SymbolIndex";
 import {
@@ -191,6 +192,46 @@ export function analyze(
         result.dynamic.push({ prefix, suffix });
       }
     }
+  };
+  const methodCall = (node: Node, scope: Scope): MethodCall | undefined => {
+    const list = child(node.lastNamedChild!, "value_arguments");
+    if (!list) {
+      return;
+    }
+    const path = text(node.firstNamedChild!).replace(/\s*\??\.\s*/g, ".");
+    const dot = path.lastIndexOf(".");
+    const name = path.slice(dot + 1);
+    const receiver = path.substring(0, dot);
+    const binding = variable(receiver, node.startIndex);
+    const base = node.firstNamedChild!.firstNamedChild;
+    const chained =
+      base?.type === "call_expression" && !/^[A-Z]\w*\(\)$/.test(receiver)
+        ? methodCall(base, scope)
+        : undefined;
+    const owner =
+      receiver && receiver !== "this"
+        ? qualify(
+            binding?.type.replace(/\?$/, "") ?? receiver.replace(/\(\)$/, ""),
+          )
+        : scope.owner;
+    const imported = !receiver && imports.get(name);
+    const target = imported
+      ? imported.replace(/\.([^.]+)$/, "#$1")
+      : (chained ? "" : owner) + "#" + name;
+    const types = argsOf(list).map(({ expr }) => {
+      if (expr.type === "string_literal") {
+        return "String";
+      }
+      if (expr.type === "integer_literal") {
+        return "Int";
+      }
+      return argumentType(variable(text(expr), expr.startIndex)?.type ?? "");
+    });
+    const fallback =
+      !receiver && !imported && owner !== pkg && !symbols.has(target)
+        ? pkg + "#" + name
+        : undefined;
+    return { target, types, receiver: chained, fallback };
   };
   const originOf = (expr: Node, scope: Scope) => {
     const name = text(expr);
@@ -440,16 +481,20 @@ export function analyze(
       const inputs = args.map(({ expr, label }) => {
         const key = keyOf(expr, scope, false);
         const raw = text(expr);
+        const binding = variable(raw, expr.startIndex);
+        const call =
+          expr.type === "call_expression" ? expr : binding?.initializer;
         const type = key
           ? "String"
           : /^(?:arrayOf|emptyArray|Array)\b/.test(raw)
             ? "Array"
-            : argumentType(variable(raw, expr.startIndex)?.type ?? "");
+            : argumentType(binding?.type ?? "");
         return {
           label,
           key,
           type,
           spread: expr.type === "spread_expression",
+          method: !type && call ? methodCall(call, scope) : undefined,
           count: extent(expr),
           origin: originOf(expr, scope),
         };
@@ -527,7 +572,9 @@ export function analyze(
     !facts.references.length &&
     !facts.imports.size
   ) {
-    result.facts = localFacts;
+    result.facts = facts.methods
+      ? { ...localFacts, methods: facts.methods }
+      : localFacts;
   }
   return result;
 }

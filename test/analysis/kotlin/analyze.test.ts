@@ -295,6 +295,388 @@ describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診
       ).toEqual([["absent", 1, expect.stringContaining("Undefined")]]);
     });
 
+    describe("メソッドの戻り値型によるオーバーロードの選択", () => {
+      const factories = [
+        [
+          "Factory.java",
+          "package util; public interface Factory { Object[] create(String op); Throwable failure(String op); }",
+        ],
+        [
+          "Factory.kt",
+          "package util\ninterface Factory {\n fun create(op: String): Array<Any>\n fun failure(op: String): Throwable\n}",
+        ],
+      ];
+      const javaUse = [
+        "import api.SystemException; import util.Factory;",
+        "class Page { void run(Factory factory, String operation) {",
+        '  new SystemException("absent", factory.create(operation));',
+        '  new SystemException("plain", factory.failure(operation));',
+        '  new SystemException("welcome", factory.create(operation));',
+        "}}",
+      ].join("\n");
+      const kotlinUse = [
+        "import api.SystemException",
+        "import util.Factory",
+        "fun run(factory: Factory, operation: String) {",
+        '  SystemException("absent", factory.create(operation))',
+        '  SystemException("plain", factory.failure(operation))',
+        '  SystemException("welcome", factory.create(operation))',
+        "}",
+      ].join("\n");
+      const missing = [["absent", 1, expect.stringContaining("Undefined")]];
+      beforeEach(() => projectFlow.update("SystemException.java", declaration));
+
+      it.each(factories)(
+        "%s の宣言を Java から参照し、長さが不明な配列を空配列扱いしない",
+        async (file, source) => {
+          projectFlow.update(file, source);
+          expect(await diagnose(javaUse, "Page.java")).toEqual(missing);
+        },
+      );
+
+      it.each(factories)(
+        "%s の宣言を Kotlin から参照し、例外を渡す文言をキーにしない",
+        async (file, source) => {
+          projectFlow.update(file, source);
+          expect(await diagnose(kotlinUse)).toEqual(missing);
+        },
+      );
+
+      it("Java のラムダ式から外側のメソッド引数を経由して配列の戻り値を判定する", async () => {
+        projectFlow.update("Factory.java", factories[0][1]);
+        const use = [
+          "import api.SystemException; import util.Factory; import java.util.Optional;",
+          "class App { String run(Factory factory, String op, Optional<String> value) {",
+          '  return value.orElseThrow(() -> new SystemException("absent", factory.create(op)));',
+          "}}",
+        ].join("\n");
+        expect(await diagnose(use, "App.java")).toEqual(missing);
+      });
+
+      it("Java の型指定がないラムダ引数でも呼び出し先が一意なら戻り値型を利用する", async () => {
+        projectFlow.update("Factory.java", factories[0][1]);
+        const use = [
+          "import api.SystemException; import util.Factory; import java.util.Optional;",
+          "class App { void run(Factory factory, Optional<String> value) {",
+          '  value.map(op -> new SystemException("absent", factory.create(op)));',
+          '  value.map(op -> new SystemException("plain", factory.failure(op)));',
+          "}}",
+        ].join("\n");
+        expect(await diagnose(use, "App.java")).toEqual(missing);
+      });
+
+      it("Java のローカル変数を経由して同じクラスの配列生成と要素数を認識する", async () => {
+        expect(
+          await diagnose(
+            [
+              "import api.SystemException;",
+              "class App { void run(String operation) {",
+              " var args = create(operation);",
+              ' throw new SystemException("PLF2065",args);',
+              "}",
+              " Object[] create(String op) { return new Object[]{op}; } }",
+            ].join("\n"),
+            "App.java",
+          ),
+        ).toEqual([
+          [
+            "PLF2065",
+            0,
+            expect.stringContaining("provided argument count (1)"),
+          ],
+        ]);
+      });
+
+      it("Kotlin の式本体と val の別名を経由する配列を追跡する", async () => {
+        expect(
+          await diagnose(
+            [
+              "package ui",
+              "import api.SystemException",
+              "fun run(operation: String) {",
+              " val args = create(operation)",
+              ' throw SystemException("absent", args)',
+              "}",
+              "fun create(op: String) = arrayOf(op)",
+            ].join("\n"),
+          ),
+        ).toEqual(missing);
+      });
+
+      it("同名メソッドを型、引数の数、呼び出し先クラスで区別する", async () => {
+        projectFlow.update(
+          "Builder.java",
+          [
+            "package util; class Builder {",
+            " static Object[] of(String id) { return new Object[]{id}; }",
+            " static Throwable of(Throwable cause) { return cause; }",
+            " static Throwable of() { return null; }",
+            "}",
+            "class Other { static Throwable of(String id) { return null; } }",
+          ].join("\n"),
+        );
+        const use = [
+          "import api.SystemException; import util.Builder; import util.Other;",
+          "class App { void run(String id, Throwable error) {",
+          ' new SystemException("absent", Builder.of(id));',
+          ' new SystemException("text", Builder.of(error));',
+          ' new SystemException("literal", Builder.of());',
+          ' new SystemException("other", Other.of(id));',
+          "}}",
+        ].join("\n");
+        expect(await diagnose(use, "App.java")).toEqual(missing);
+      });
+
+      it("Kotlin の同名関数を区別し、型を確定できない引数では警告を出さない", async () => {
+        projectFlow.update(
+          "Functions.kt",
+          [
+            "package util",
+            "fun args(op: String): Array<Any> = arrayOf(op)",
+            "fun args(op: Throwable): Throwable = op",
+          ].join("\n"),
+        );
+        expect(
+          await diagnose(
+            [
+              "import api.SystemException",
+              "import util.args as build",
+              "fun run(cause: Throwable) {",
+              ' SystemException("absent", build("op"))',
+              ' SystemException("plain", build(cause))',
+              ' SystemException("ambiguous", build(dynamic()))',
+              "}",
+            ].join("\n"),
+          ),
+        ).toEqual(missing);
+      });
+
+      it.each([
+        [
+          "App.java",
+          'import api.SystemException; import util.Holder; class App { void run(String op){ new SystemException("absent",Holder.getInstance().create(op)); } }',
+        ],
+        [
+          "App.kt",
+          'import api.SystemException\nimport util.Holder\nfun run(op:String){ SystemException("absent",Holder.getInstance().create(op)) }',
+        ],
+      ])(
+        "連鎖したメソッドの戻り値型から呼び出し先を決定する（%s）",
+        async (file, use) => {
+          projectFlow.update(
+            "Holder.java",
+            "package util; import impl.Factory; class Holder { static Factory getInstance(){ return new Factory(); } }",
+          );
+          projectFlow.update(
+            "Factory.kt",
+            "package impl\nclass Factory { fun create(op: String): Array<Any> = arrayOf(op) }",
+          );
+          expect(await diagnose(use, file)).toEqual(missing);
+        },
+      );
+
+      it("Java の static import と var で作成したレシーバーを識別する", async () => {
+        projectFlow.update(
+          "Factory.java",
+          "package util; class Factory { static Object[] args(){return new Object[0];} Object[] values(String id) {return new Object[]{id};} }",
+        );
+        const use =
+          'import api.SystemException; import util.Factory; import static util.Factory.args; class App { void run(String id) { var factory=new Factory(); new SystemException("first",args()); new SystemException("second",factory.values(id)); } }';
+        expect((await diagnose(use, "App.java")).map((d) => d[0])).toEqual([
+          "first",
+          "second",
+        ]);
+      });
+
+      it("Kotlin のオブジェクトと型推論された戻り値を式本体から識別する", async () => {
+        projectFlow.update(
+          "Factory.kt",
+          [
+            "package util",
+            "object Factory {",
+            " fun args() = arrayOf(1)",
+            " fun fail() = IllegalArgumentException()",
+            "}",
+          ].join("\n"),
+        );
+        const use =
+          'import util.Factory\nimport api.SystemException\nfun run(){ SystemException("absent",Factory.args()); SystemException("direct",Factory.fail()) }';
+        expect(await diagnose(use)).toEqual(missing);
+      });
+
+      it("配列を返す式と配列から例外を取り出す式を区別する", async () => {
+        const use = [
+          "import api.SystemException",
+          "fun values() = kotlin.arrayOf(1)",
+          "fun cause() = arrayOf(IllegalStateException())[0]",
+          'fun run(){ SystemException("plain", cause()); SystemException("absent", values()) }',
+        ].join("\n");
+        expect(await diagnose(use)).toEqual(missing);
+      });
+
+      it("引数がラムダだけの関数を同名の引数なし関数と混同しない", async () => {
+        const use = [
+          "import api.SystemException",
+          "fun values(): Array<Any> = emptyArray()",
+          "fun values(task: () -> Unit): Throwable = Exception()",
+          'fun run(){ SystemException("plain",values { runTask() }); SystemException("absent",values()) }',
+        ].join("\n");
+        expect(await diagnose(use)).toEqual(missing);
+      });
+
+      it("呼び出し元の Java メソッドから配列を返す別のメソッドへ転送する", async () => {
+        projectFlow.update(
+          "Factory.java",
+          "package util; class Factory { Factory next(){return this;} Object[] get(){return null;} }",
+        );
+        const use =
+          'import api.SystemException; import util.Factory; class App { void run(Factory factory) { new SystemException("absent",factory.next().get()); } }';
+        expect(await diagnose(use, "App.java")).toEqual(missing);
+      });
+
+      it("戻り値型が不明なメンバーと同名のトップレベル関数を取り違えない", async () => {
+        projectFlow.update(
+          "Values.kt",
+          "package util\nfun values(): Array<Any> = emptyArray()",
+        );
+        const use = [
+          "package util",
+          "import api.SystemException",
+          "class Sender {",
+          " fun values() = service.failure()",
+          ' fun run(){ SystemException("plain", values()) }',
+          "}",
+          'fun send(){ SystemException("absent", values()) }',
+        ].join("\n");
+        expect(await diagnose(use)).toEqual(missing);
+      });
+
+      it("Kotlin の同一パッケージで別ファイルにある関数をクラスから呼び出す", async () => {
+        projectFlow.update(
+          "Utils.kt",
+          "package util\nfun create(op: String) = arrayOf(op)",
+        );
+        const use =
+          'package util\nimport api.SystemException\nclass Page {\n fun run(op:String) { SystemException("absent", create(op)) }\n}';
+        expect(await diagnose(use)).toEqual(missing);
+      });
+
+      it("戻り値型が変わらない編集では呼び出し元を再検証しない", async () => {
+        projectFlow.update("Factory.java", factories[0][1]);
+        expect(await diagnose(javaUse, "Page.java")).toEqual(missing);
+        projectFlow.update(
+          "Factory.java",
+          factories[0][1].replaceAll("String op", "String operation"),
+        );
+        expect(projectFlow.pending).toBe(false);
+        expect(await projectFlow.resolve(async () => [])).toEqual([]);
+      });
+
+      it.each([
+        [
+          "App.java",
+          'import api.SystemException; class App { void run(){ new SystemException("unknown", plugin().create()); } }',
+        ],
+        [
+          "App.kt",
+          'import api.SystemException\nfun run() { SystemException("unknown", plugin().create()) }',
+        ],
+      ])(
+        "連鎖先のクラスが不明なら他の同名メソッドで判定しない（%s）",
+        async (file, use) => {
+          projectFlow.update(
+            "Factory.java",
+            "class Factory { Object[] create(){return null;} }",
+          );
+          expect(await diagnose(use, file)).toEqual([]);
+        },
+      );
+
+      it("同一引数数で戻り値型の異なる数値と文字列のオーバーロードを Java から選択する", async () => {
+        projectFlow.update(
+          "Maker.java",
+          "class Maker { Object[] of(int code){return null;} Throwable of(String message){return null;} }",
+        );
+        const use =
+          'import api.SystemException; class App { void run(Maker m){ new SystemException("absent",m.of(12)); new SystemException("plain",m.of("reason")); } }';
+        expect(await diagnose(use, "App.java")).toEqual(missing);
+      });
+
+      it("Kotlin の整数リテラルを渡して引数型を決定する", async () => {
+        projectFlow.update(
+          "Maker.kt",
+          "class Maker {\n fun of(code: Int): Array<Any> = arrayOf(code)\n fun of(message: String): Throwable = IllegalStateException(message)\n}",
+        );
+        const use =
+          'import api.SystemException\nfun run(m: Maker) { SystemException("absent",m.of(12)); SystemException("plain",m.of("reason")) }';
+        expect(await diagnose(use)).toEqual(missing);
+      });
+
+      it("Kotlin の式本体が型不明の候補を勝手に除外しない", async () => {
+        projectFlow.update(
+          "Maker.kt",
+          "class Maker {\n fun of(code: Int): Array<Any> = arrayOf(code)\n fun of(message: String) = service.error(message)\n}",
+        );
+        expect(
+          await diagnose(
+            'import api.SystemException\nfun run(m: Maker){ SystemException("unknown",m.of(dynamic())) }',
+          ),
+        ).toEqual([]);
+      });
+
+      it("ジェネリック型の引数を受け取る Java のメソッドでも宣言された配列型を使用する", async () => {
+        projectFlow.update(
+          "Mapper.java",
+          "import java.util.List; interface Mapper { Object[] values(List<String> names); }",
+        );
+        const use =
+          'import api.SystemException; import java.util.List; class Page { void run(Mapper mapper,List<String> items) { new SystemException("absent",mapper.values(items)); } }';
+        expect(await diagnose(use, "Page.java")).toEqual(missing);
+      });
+
+      it("宣言の追加・変更・削除で呼び出し側だけを再判定する", async () => {
+        projectFlow.update(
+          "Unrelated.java",
+          'class Unrelated { Object msg = new Unknown("text"); }',
+        );
+        expect(await diagnose(javaUse, "Page.java")).toEqual([]);
+        const [file, source] = factories[0];
+        projectFlow.update(file, source);
+        expect(await projectFlow.resolve(async () => [])).toEqual([
+          "Page.java",
+        ]);
+        expect(await diagnose(javaUse, "Page.java")).toEqual(missing);
+        projectFlow.update(file, source.replace("Object[]", "Throwable"));
+        expect(await projectFlow.resolve(async () => [])).toEqual([
+          "Page.java",
+        ]);
+        expect(await diagnose(javaUse, "Page.java")).toEqual([]);
+        projectFlow.update(file);
+        expect(await projectFlow.resolve(async () => [])).toEqual([
+          "Page.java",
+        ]);
+        expect(await diagnose(javaUse, "Page.java")).toEqual([]);
+      });
+
+      it("Java のファクトリーを経由する独自メソッドのキーにも型判定を伝播する", async () => {
+        projectFlow.update("Factory.java", factories[0][1]);
+        projectFlow.update(
+          "Service.java",
+          [
+            "package ui; import api.SystemException; import util.Factory;",
+            "class Service { Factory factory;",
+            " SystemException fail(String code,String op){return new SystemException(code, factory.create(op));}",
+            "}",
+          ].join("\n"),
+        );
+        expect(
+          await diagnose(
+            'import ui.Service\nfun run(s: Service) { s.fail("absent","log") }',
+          ),
+        ).toEqual(missing);
+      });
+    });
+
     it("同じ引数数の候補が複数残る場合や引数の入力途中は未定義と断定しない", async () => {
       projectFlow.update("SystemException.java", declaration);
       const text = [

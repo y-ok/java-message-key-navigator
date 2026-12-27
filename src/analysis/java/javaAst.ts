@@ -1,11 +1,15 @@
 import type { SyntaxNode } from "@lezer/common";
 import { parser } from "@lezer/java";
+import { argumentType } from "../constructors";
 import { addConstants, decodeString } from "../literals";
-import type {
-  AnnotationAttribute,
-  JavaCall,
-  KeyLiteral,
-  ResolvedCall,
+import {
+  localFacts,
+  type AnnotationAttribute,
+  type JavaCall,
+  type KeyLiteral,
+  type MethodResult,
+  type ResolvedCall,
+  type SourceFacts,
 } from "../model";
 import {
   isConstraintMarker,
@@ -31,6 +35,7 @@ export interface JavaAst {
   fields?: SyntaxNode[];
   bases?: SyntaxNode[];
   constructors?: SyntaxNode[];
+  methods?: MethodResult[];
   creations?: SyntaxNode[];
   /**
    * Invocations with a closing parenthesis, including nested helper calls.
@@ -137,10 +142,16 @@ export function declarationOf(
       declarations = scope
         .getChildren("LocalVariableDeclaration")
         .filter((d) => d.from < call.from);
-    } else {
+    } else if (
+      scope.name === "MethodDeclaration" ||
+      scope.name === "ConstructorDeclaration" ||
+      scope.name === "LambdaExpression"
+    ) {
       declarations =
         scope.getChild("FormalParameters")?.getChildren("FormalParameter") ??
         [];
+    } else {
+      continue;
     }
     for (const declaration of declarations) {
       const variables =
@@ -488,6 +499,49 @@ function readAnnotation(source: string, node: SyntaxNode, ast: JavaAst): void {
 }
 
 /**
+ * Captures return types even for abstract methods and compact snapshots.
+ * Only the declaration, never the body, determines the Java return type.
+ *
+ * @param source Java compilation unit.
+ * @param node Method declaration.
+ * @param ast File-local summaries.
+ */
+function readMethod(source: string, node: SyntaxNode, ast: JavaAst) {
+  const name = node.getChild("Definition");
+  const result = name?.prevSibling;
+  const list = node.getChild("FormalParameters");
+  const owner = node.parent?.parent?.getChild("Definition");
+  if (!result || !list || !owner || result.name === "void") {
+    return;
+  }
+  const text = (n: SyntaxNode) => source.slice(n.from, n.to);
+  const pkg = ast.root.getChild("PackageDeclaration");
+  const prefix = pkg ? text(pkg).slice(7, -1).trim() + "." : "";
+  const types =
+    list.to - list.from === 2
+      ? []
+      : elements(list).map((field) => {
+          const type =
+            field.getChild("ArrayType") ??
+            field.getChild("TypeName") ??
+            field.getChild("ScopedTypeName") ??
+            field.getChild("PrimitiveType");
+          return type ? argumentType(text(type)) : "";
+        });
+  let type =
+    result.name === "TypeName" ? text(result) : argumentType(text(result));
+  if (result.name === "TypeName" && type !== "String") {
+    const names = (ast.importNames ??= javaImports(source, ast.root));
+    type = names.imports.get(type) ?? prefix + type;
+  }
+  (ast.methods ??= []).push({
+    target: prefix + text(owner) + "#" + text(name),
+    types,
+    result: type,
+  });
+}
+
+/**
  * Records the length of an array initializer returned directly by a helper.
  * Overloads with the same name and parameter count share an entry.
  *
@@ -531,6 +585,7 @@ type LocalSyntax = Pick<
   JavaAst,
   "attributes" | "arrayReturns" | "defaultKeys"
 > & {
+  summary: SourceFacts;
   calls: ResolvedCall[];
 };
 type JavaSnapshot = { source: string; ast: JavaAst | LocalSyntax };
@@ -620,9 +675,12 @@ function buildJavaAst(source: string): JavaAst | LocalSyntax {
         case "Annotation":
           readAnnotation(source, ref.node, ast);
           break;
-        case "MethodDeclaration":
-          readHelper(source, ref.node, ast);
+        case "MethodDeclaration": {
+          const method = ref.node;
+          readMethod(source, method, ast);
+          readHelper(source, method, ast);
           break;
+        }
         case "LocalVariableDeclaration": {
           // A pasted member outside a class is parsed as an incomplete local.
           // Reparse just the member section in a class context.
@@ -700,7 +758,12 @@ function compactSyntax(source: string, ast: JavaAst): JavaAst | LocalSyntax {
     }
     calls.push({ target, key, spring, supplied });
   }
-  return { calls, attributes: ast.attributes, defaultKeys: ast.defaultKeys };
+  return {
+    calls,
+    attributes: ast.attributes,
+    defaultKeys: ast.defaultKeys,
+    summary: ast.methods ? { ...localFacts, methods: ast.methods } : localFacts,
+  };
 }
 
 /**

@@ -72,6 +72,47 @@ AAAA
       "base64",
     );
 
+    // javac -g:none で作成した util.Factory のメソッド宣言。
+    // Object[] create(String op), Throwable failure(String op)
+    const factoryClass = Buffer.from(
+      `
+yv66vgAAAEEACQcAAgEADHV0aWwvRmFjdG9yeQcABAEAEGphdmEvbGFuZy9PYmplY3QBAAZjcmVh
+dGUBACcoTGphdmEvbGFuZy9TdHJpbmc7KVtMamF2YS9sYW5nL09iamVjdDsBAAdmYWlsdXJlAQAp
+KExqYXZhL2xhbmcvU3RyaW5nOylMamF2YS9sYW5nL1Rocm93YWJsZTsGAQABAAMAAAAAAAIEAQAF
+AAYAAAQBAAcACAAAAAA=
+`,
+      "base64",
+    );
+
+    it.each([
+      ["class", factoryClass],
+      [
+        "java",
+        Buffer.from(
+          "package util; public interface Factory { Object[] create(String op); Throwable failure(String op); }",
+        ),
+      ],
+    ])("JAR 内の %s から戻り値型を判定する", async (ext, bytes) => {
+      const jar = path.join(dir, "lib.jar");
+      fs.writeFileSync(
+        jar,
+        zipSync({
+          "demo/Label.class": labelClass,
+          ["util/Factory." + ext]: bytes,
+        }),
+      );
+      const libraries = new LibraryIndex();
+      const use =
+        'import demo.Label; import util.Factory; class App { void run(Factory f, String op){new Label("UNKNOWN", f.create(op));new Label("text", f.failure(op));} }';
+      projectFlow.update("App.java", use);
+      await projectFlow.resolve((types, facts) =>
+        libraries.read([jar], types, facts),
+      );
+      expect((await diagnose(use)).map((d) => d.message)).toEqual([
+        expect.stringContaining("UNKNOWN"),
+      ]);
+    });
+
     it("クラスファイルの同数引数のコンストラクターを区別して配列長を検証する", async () => {
       const jar = path.join(dir, "label.jar");
       fs.writeFileSync(jar, zipSync({ "demo/Label.class": labelClass }));

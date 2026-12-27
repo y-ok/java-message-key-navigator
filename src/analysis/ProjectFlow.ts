@@ -5,6 +5,7 @@ import { javaFacts } from "./java/javaFlow";
 import { linkJava } from "./java/javaSymbols";
 import type { KotlinIndex } from "./kotlin/KotlinIndex";
 import { createKotlinIndex } from "./kotlin/kotlinRuntime";
+import { MethodDeclarations } from "./MethodDeclarations";
 import {
   bindCount,
   lookup,
@@ -168,6 +169,7 @@ export class ProjectFlow {
 
   private constructors = new ConstructorIndex();
   private files = new Map<string, Summary>();
+  private methods = new MethodDeclarations();
   private rules = new Map<string, Rule>();
   private outputs = new Set<string>();
   private definitions = new Set<string>();
@@ -188,6 +190,7 @@ export class ProjectFlow {
     this.symbols = new SymbolIndex();
     this.linked = undefined;
     this.files.clear();
+    this.methods = new MethodDeclarations();
     this.constructors = new ConstructorIndex();
     this.libraryTypes.clear();
     this.libraryEdges = [];
@@ -247,6 +250,11 @@ export class ProjectFlow {
       ? this.kotlinIndex.update(path, source)
       : this.updateJava(path, source);
     this.dirty ||= this.symbols.affected.size > 0;
+    // Declarations alone should not trigger graph resolution, library reads
+    // or a second validation pass in projects without constructor lookups.
+    if (this.methods.update(path, facts?.methods)) {
+      this.dirty ||= this.files.size > 0;
+    }
     if (facts) {
       const { references, edges, imports, constructors, creations } = facts;
       if (references.length || edges.length || constructors || creations) {
@@ -325,6 +333,7 @@ export class ProjectFlow {
     this.libraryConstructors.constructors?.forEach((signature) =>
       constructors.add(signature),
     );
+    constructors.indexMethods(this.methods, this.libraryConstructors.methods);
     this.libraryConstructors.creations?.forEach((call) =>
       constructors.connect(call, edges),
     );

@@ -12,6 +12,7 @@ import {
   textOutput,
   type ArgumentCount,
   type JavaCall,
+  type MethodCall,
   type SourceFacts,
 } from "../model";
 import { isStandardDescriptor } from "../validationMessages";
@@ -55,7 +56,7 @@ const factsByTree = new WeakMap<object, SourceFacts>();
 export function javaFacts(source: string): SourceFacts {
   const ast = parseJava(source);
   if (!("root" in ast)) {
-    return localFacts;
+    return ast.summary;
   }
   const cached = factsByTree.get(ast);
   if (cached) {
@@ -235,6 +236,7 @@ export function javaFacts(source: string): SourceFacts {
   };
   const argumentsOf = (call: JavaCall) => call.args.map(argumentCount);
   const facts: SourceFacts = {
+    methods: ast.methods,
     edges: [],
     references: [],
     imports: new Set(),
@@ -363,6 +365,34 @@ export function javaFacts(source: string): SourceFacts {
           node.getChild("ScopedTypeName"),
       ),
     );
+  const methodCall = (node: SyntaxNode): MethodCall => {
+    const name = text(node.getChild("MethodName"));
+    const receiver = node.firstChild!;
+    const unqualified = receiver.name === "MethodName";
+    const base = resolveAlias(receiver);
+    const chained =
+      receiver.name === "MethodInvocation" ? methodCall(receiver) : undefined;
+    const owner =
+      unqualified || chained
+        ? ""
+        : text(base.name === "ObjectCreationExpression" ? base : receiver);
+    const target =
+      unqualified && staticImports.has(name)
+        ? staticImports.get(name)!.replace(/\.([^.]+)$/, "#$1")
+        : (chained ? "" : receiverType(node, owner)) + "#" + name;
+    const types = elements(node.getChild("ArgumentList")!).map((arg) => {
+      if (arg.name === "StringLiteral") {
+        return "String";
+      }
+      if (arg.name === "IntegerLiteral") {
+        return "Int";
+      }
+      const decl =
+        arg.name === "Identifier" && declarationOf(source, arg, text(arg));
+      return typeOf(decl || arg);
+    });
+    return { target, types, receiver: chained };
+  };
   const constructorOwner = (name: string) =>
     directTextType.test(name) && !imports.has(name) ? name : qualify(name);
   const construct = (owner: string, nodes: SyntaxNode[]) => {
@@ -389,6 +419,10 @@ export function javaFacts(source: string): SourceFacts {
       return {
         type,
         key,
+        method:
+          expr.name === "MethodInvocation" && !type
+            ? methodCall(expr)
+            : undefined,
         origin: fromExpression(expr),
         count: argumentCount(expr),
       };
@@ -555,6 +589,7 @@ export function javaFacts(source: string): SourceFacts {
     });
   }
   const summary =
+    facts.methods ||
     facts.constructors ||
     facts.creations ||
     facts.references.length ||

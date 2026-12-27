@@ -313,6 +313,46 @@ describe("PropertiesHoverProvider", () => {
     },
   );
 
+  it.each([
+    [
+      "Page.java",
+      'class Page { void run(Factory f) { new Notice("MSG_KEY",f.values()); new Notice("MSG_KEY",f.cause()); } }',
+    ],
+    [
+      "Page.kt",
+      'fun run(f:Factory) { Notice("MSG_KEY",f.values()); Notice("MSG_KEY",f.cause()) }',
+    ],
+  ])(
+    "戻り値型が例外なら直接文言をプレビューせず、配列なら表示する（%s）",
+    async (file, text) => {
+      const { prepareKotlin } = await import("../../src/workspace/sourceFiles");
+      await prepareKotlin();
+      try {
+        projectFlow.update(
+          "Notice.java",
+          "class Notice extends RuntimeException { Notice(String k, Object[] args){super(messageSource.getMessage(k,args,locale));} Notice(String msg, Throwable t){super(msg,t);} }",
+        );
+        projectFlow.update(
+          "Factory.kt",
+          "class Factory {\n fun values() = emptyArray<Any>()\n fun cause(): IllegalStateException = IllegalStateException()\n}",
+        );
+        await projectFlow.resolve(async () => []);
+        const doc = {
+          ...javaDocument(text),
+          uri: { fsPath: file },
+        } as vscode.TextDocument;
+        const show = (character: number) =>
+          provider.provideHover(doc, { character } as vscode.Position);
+        expect(await show(text.indexOf("MSG_KEY"))).toMatchObject({
+          contents: [{ value: "Hello, World!" }],
+        });
+        expect(await show(text.lastIndexOf("MSG_KEY"))).toBeUndefined();
+      } finally {
+        projectFlow.reset();
+      }
+    },
+  );
+
   it("コンストラクターが直接出力する文字列をキーとして扱わない", async () => {
     projectFlow.update(
       "Trouble.java",

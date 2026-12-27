@@ -130,11 +130,27 @@ export type ConstructorSignature = {
   owner: string;
   params: ConstructorParameter[];
 };
+/**
+ * Signature of a call used as a constructor argument. The target includes
+ * the qualified receiver type (or package for Kotlin top-level functions).
+ */
+export type MethodCall = {
+  target: string;
+  types: string[];
+  receiver?: MethodCall;
+  fallback?: string;
+};
+export type MethodResult = {
+  target: string;
+  types: string[];
+  result: string;
+};
 export type Construction = {
   owner: string;
   args: {
     label?: string;
     spread?: boolean;
+    method?: MethodCall;
     key?: KeyLiteral;
     origin?: string;
     type: string;
@@ -142,6 +158,7 @@ export type Construction = {
   }[];
 };
 export type ConstructorFacts = {
+  methods?: MethodResult[];
   constructors?: ConstructorSignature[];
   creations?: Construction[];
 };
