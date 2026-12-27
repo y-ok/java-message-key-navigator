@@ -1,8 +1,8 @@
 import {
   directory,
-  writeFile,
   findFiles,
   setupCatalog,
+  writeFile,
 } from "../mocks/catalog";
 
 import { strict as assert } from "assert";

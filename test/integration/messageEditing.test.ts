@@ -1,33 +1,41 @@
 import {
+  context,
+  createFileSystemWatcher,
+  findFiles,
+  flushMicrotasks,
+  getConfiguration,
+  makeJavaDoc,
+  mockWorkspace,
+  onChangeDocCb,
+  onCloseDocCb,
+  onSaveDocCb,
   openTextDocument,
   registerDefinitionProvider,
-  findFiles,
-  onChangeDocCb,
-  onSaveDocCb,
-  onCloseDocCb,
-  makeJavaDoc,
+  registerHoverProvider,
 } from "../mocks/extension";
 import {
+  actualUtils,
   directory,
   file,
-  unused,
-  actualUtils,
   propertiesDoc,
+  unused,
 } from "../mocks/messageWorkspace";
 import {
-  main,
-  page,
-  other,
   code,
-  index,
-  watcher,
-  opened,
   describeDefinitionChanges,
+  index,
+  main,
+  opened,
+  other,
+  page,
+  watcher,
 } from "../mocks/workspaceScan";
 
 import * as fs from "fs";
+import { minimatch } from "minimatch";
 import * as path from "path";
 import type { Position, Range, Uri } from "vscode";
+import { activate } from "../../src/extension";
 
 import * as utils from "../../src/workspace/catalog";
 
@@ -46,6 +54,308 @@ describeDefinitionChanges(() => {
     const change = { text, range: { start, end: start } };
     onChangeDocCb!({ document, contentChanges: [change] });
   }
+
+  describe("ラムダ内の連鎖呼び出しからのメッセージ参照", () => {
+    const api = jest.requireMock("vscode");
+    const hovers = jest.requireMock("../../src/editor/PropertiesHoverProvider");
+    const jumps = jest.requireMock(
+      "../../src/editor/PropertiesDefinitionProvider",
+    );
+    const originalHover = hovers.PropertiesHoverProvider;
+    const originalJump = jumps.PropertiesDefinitionProvider;
+    const value = "対象のポリシーが見つかりません。種別={0}、対象={1}";
+    const preview = { contents: [{ value: "```\n" + value + "\n```" }] };
+    const entry = "PLF3053=" + value + "\r\n";
+    const others = "PLF2056=更新しました\r\nPLF2057=完了\r\n";
+    const source = [
+      "class Service { void update() {",
+      "  DataKeepingPolicy policy = dao.selectByTarget(code, r.getKeepingTarget())",
+      "      .orElseThrow(() -> new BusinessException(",
+      '          PlatformMessageSource.getInstance().getMessage("PLF3053",',
+      "              new Object[] { code, r.getKeepingTarget() },",
+      "              Locale.getDefault())));",
+      '  infrastructureLogger.log("PLF2056", new Object[] { code });',
+      "}}",
+    ].join("\n");
+
+    beforeEach(() => {
+      hovers.PropertiesHoverProvider = jest.requireActual(
+        "../../src/editor/PropertiesHoverProvider",
+      ).PropertiesHoverProvider;
+      jumps.PropertiesDefinitionProvider = jest.requireActual(
+        "../../src/editor/PropertiesDefinitionProvider",
+      ).PropertiesDefinitionProvider;
+      api.Location = class {
+        constructor(
+          public uri: Uri,
+          public range: Range,
+        ) {}
+      };
+      code.set(main, source);
+    });
+
+    afterEach(() => {
+      hovers.PropertiesHoverProvider = originalHover;
+      jumps.PropertiesDefinitionProvider = originalJump;
+      delete api.Location;
+    });
+
+    function lookup(key: string) {
+      const text = code.get(main)!;
+      const offset = text.indexOf(key);
+      const lines = text.slice(0, offset).split("\n");
+      const pos = new api.Position(lines.length - 1, lines.at(-1)!.length + 2);
+      const doc = {
+        uri: { fsPath: main, scheme: "file" },
+        getText: () => text,
+        offsetAt: (p: Position) =>
+          text.lastIndexOf("\n", offset) + 1 + p.character,
+      };
+      return {
+        hover: () =>
+          registerHoverProvider.mock.calls[0][1].provideHover(doc, pos),
+        jump: () =>
+          registerDefinitionProvider.mock.calls[0][1].provideDefinition(
+            doc,
+            pos,
+          ),
+      };
+    }
+
+    it.each([
+      ["通常", entry, source],
+      ["先頭にBOM", "\uFEFF" + entry, source],
+      [
+        "別のキー形式が混在",
+        entry,
+        source.replace(
+          "}}",
+          '  PlatformMessageSource.getInstance().getMessage("other.key", null, Locale.getDefault());\n}}',
+        ),
+      ],
+    ])("他のログとともに文言と定義範囲を返す（%s）", async (_, first, text) => {
+      fs.writeFileSync(file, first + others);
+      code.set(main, text);
+      await index();
+      expect(await lookup("PLF2056").hover()).toMatchObject({
+        contents: [{ value: "更新しました" }],
+      });
+      const ref = lookup("PLF3053");
+      expect(await ref.hover()).toMatchObject(preview);
+      expect(await ref.jump()).toMatchObject({
+        uri: { fsPath: file },
+        range: {
+          start: { line: 0, character: 0 },
+          end: { line: 0, character: 7 },
+        },
+      });
+      expect(findFiles).not.toHaveBeenCalled();
+      expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+    });
+
+    it("コンストラクターのメッセージ参照は定義の外部追加をホバー・ジャンプ・使用状況に反映する", async () => {
+      const text =
+        'class A { void run(){ throw new SystemException("PLF4034", new Object[] { operation }, ex); } }';
+      code.set(main, text);
+      fs.writeFileSync(file, "UNUSED=Unused\n");
+      await index();
+      const ref = lookup("PLF4034");
+      expect(await ref.hover()).toBeUndefined();
+      expect(await ref.jump()).toBeNull();
+      fs.appendFileSync(file, "PLF4034=Operation {0}\n");
+      await watcher(file).onDidChange.mock.calls[0][0]({ fsPath: file });
+      expect(await ref.hover()).toMatchObject({
+        contents: [{ value: "Operation {0}" }],
+      });
+      expect(await ref.jump()).toMatchObject({
+        uri: { fsPath: file },
+        range: { start: { line: 1, character: 0 } },
+      });
+      expect(unused.get(file)?.map((d) => d.message)).toEqual([
+        "Potentially unused message key: 'UNUSED'",
+      ]);
+      expect(findFiles).not.toHaveBeenCalled();
+    });
+
+    it("未定義でファイルに変更がなければ再読込せず、ホバーも定義も返さない", async () => {
+      fs.writeFileSync(file, others);
+      await index();
+      const ref = lookup("PLF3053");
+      expect(await ref.hover()).toBeUndefined();
+      expect(await ref.jump()).toBeNull();
+      expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+      expect(findFiles).not.toHaveBeenCalled();
+    });
+
+    it("定義の削除直後は保存済みのキーを復活させず、破棄後に参照できる", async () => {
+      fs.writeFileSync(file, entry + others);
+      await index();
+      const draft = propertiesDoc(others);
+      onChangeDocCb!({ document: draft, contentChanges: [{ text: others }] });
+      const ref = lookup("PLF3053");
+      expect(await ref.hover()).toBeUndefined();
+      expect(await ref.jump()).toBeNull();
+      expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+      await onCloseDocCb!(draft);
+      expect((await ref.jump()).range.start.line).toBe(0);
+    });
+
+    it("編集中に追加した定義はホバーで即時反映し、ディスクから読まない", async () => {
+      fs.writeFileSync(file, others);
+      await index();
+      editLine(propertiesDoc(entry + others), 0, 0, entry);
+      const ref = lookup("PLF3053");
+      expect(await ref.hover()).toMatchObject(preview);
+      expect((await ref.jump()).range.start.line).toBe(0);
+      expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+    });
+
+    it("VS Code が BOM を取り除いた後の編集内容で先頭の文字を二重に除去しない", async () => {
+      fs.writeFileSync(file, "\uFEFF" + others);
+      await index();
+      const text = "\uFEFF" + entry + others;
+      const document = propertiesDoc(text);
+      onChangeDocCb!({ document, contentChanges: [{ text }] });
+      expect(actualUtils.getPropertyValue("\uFEFFPLF3053")).toBe(value);
+      expect(actualUtils.getPropertyValue("PLF3053")).toBeUndefined();
+    });
+
+    describe("ワークスペース相対パスの外部変更", () => {
+      const resources = "src/main/resources/message/";
+      const configured = resources + "message4*.properties";
+
+      async function startWatching(glob: string, target: string) {
+        mockWorkspace.workspaceFolders = [{ uri: api.Uri.file(directory) }];
+        getConfiguration.mockReturnValue({
+          get: (key: string, fallback: unknown) =>
+            key === "propertyFileGlobs" ? [glob] : fallback,
+        });
+        findFiles.mockImplementation(async (pattern: string) => {
+          if (pattern === glob && fs.existsSync(target)) {
+            return [api.Uri.file(target)];
+          }
+          return pattern.endsWith(".java") ? [api.Uri.file(main)] : [];
+        });
+        await activate(context);
+        await flushMicrotasks(60);
+        findFiles.mockClear();
+        jest.mocked(utils.loadPropertyDefinitions).mockClear();
+      }
+
+      // VS Code matches plain strings against absolute paths. A relative
+      // pattern only receives events under its own base directory.
+      async function notify(
+        target: string,
+        event: "onDidCreate" | "onDidChange" | "onDidDelete",
+      ) {
+        const tasks = [];
+        for (const [
+          i,
+          [glob],
+        ] of createFileSystemWatcher.mock.calls.entries()) {
+          const watcher = createFileSystemWatcher.mock.results[i].value;
+          const relative = typeof glob !== "string";
+          const name = relative
+            ? path.relative(glob.baseUri.fsPath, target)
+            : target;
+          if (
+            !watcher.dispose.mock.calls.length &&
+            !name.startsWith(".." + path.sep) &&
+            minimatch(name.replace(/\\/g, "/"), relative ? glob.pattern : glob)
+          ) {
+            tasks.push(watcher[event].mock.calls[0][0](api.Uri.file(target)));
+          }
+        }
+        await Promise.all(tasks);
+      }
+
+      it("閉じたファイルに追記した PLF3053 をホバー前に取り込み、変更と削除も反映する", async () => {
+        const target = path.join(directory, resources, "message400.properties");
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, others);
+        await startWatching(configured, target);
+        expect(actualUtils.getPropertyValue("PLF2056")).toBe("更新しました");
+        expect(actualUtils.getPropertyValue("PLF3053")).toBeUndefined();
+        fs.appendFileSync(target, entry);
+        await notify(target, "onDidChange");
+        expect(actualUtils.getPropertyValue("PLF3053")).toBe(value);
+        const ref = lookup("PLF3053");
+        expect(await ref.hover()).toMatchObject(preview);
+        fs.writeFileSync(target, others + "PLF3053=変更後\n");
+        await notify(target, "onDidChange");
+        expect(await ref.hover()).toMatchObject({
+          contents: [{ value: "変更後" }],
+        });
+        fs.writeFileSync(target, others);
+        await notify(target, "onDidChange");
+        expect(actualUtils.getPropertyValue("PLF3053")).toBeUndefined();
+        expect(await ref.hover()).toBeUndefined();
+        expect(findFiles).not.toHaveBeenCalled();
+        expect(utils.loadPropertyDefinitions).toHaveBeenCalledTimes(3);
+      });
+
+      it.each([
+        [configured, resources + "message401.properties", entry],
+        ["labels.yml", "labels.yml", "PLF3053: '" + value + "'\n"],
+        ["i18n/*.yaml", "i18n/ja.yaml", "PLF3053: '" + value + "'\n"],
+      ])(
+        "選択範囲 %s の新規作成・削除だけを検知する",
+        async (glob, name, text) => {
+          const target = path.join(directory, name);
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          await startWatching(glob, target);
+          await notify(path.join(directory, "other", name), "onDidCreate");
+          expect(findFiles).not.toHaveBeenCalled();
+          fs.writeFileSync(target, text);
+          await notify(target, "onDidCreate");
+          expect(actualUtils.getPropertyValue("PLF3053")).toBe(value);
+          expect(await lookup("PLF3053").hover()).toMatchObject(preview);
+          fs.unlinkSync(target);
+          await notify(target, "onDidDelete");
+          expect(actualUtils.getPropertyValue("PLF3053")).toBeUndefined();
+          expect(findFiles.mock.calls.filter(([p]) => p === glob)).toHaveLength(
+            2,
+          );
+        },
+      );
+    });
+
+    it.each(["hover", "jump"] as const)(
+      "未定義キーの %s では更新を確認せず、通知されたファイルだけを再読込する",
+      async (action) => {
+        const second = path.join(directory, "more.properties");
+        fs.writeFileSync(file, others);
+        fs.writeFileSync(second, "OTHER=Other\n");
+        await index([file, second]);
+        fs.appendFileSync(file, entry);
+        const ref = lookup("PLF3053");
+        const check = jest.spyOn(utils, "isCurrentMessageFile");
+        try {
+          const result = await ref[action]();
+          expect(check).not.toHaveBeenCalled();
+          expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+          expect(result).toBe(action === "hover" ? undefined : null);
+
+          const refresh = watcher(file).onDidChange.mock.calls[0][0]({
+            fsPath: file,
+          });
+          expect(await ref[action]()).toBeTruthy();
+          await refresh;
+          expect(check).toHaveBeenCalledTimes(1);
+          expect(check).toHaveBeenCalledWith(file);
+        } finally {
+          check.mockRestore();
+        }
+        expect(await ref.hover()).toMatchObject(preview);
+        expect(await ref.jump()).toMatchObject({
+          uri: { fsPath: file },
+          range: { start: { line: 2, character: 0 } },
+        });
+        expect(findFiles).not.toHaveBeenCalled();
+        expect(utils.loadPropertyDefinitions).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
 
   it("制約の参照を削除したときは間接参照先にも警告を戻す", async () => {
     fs.writeFileSync(file, "user.id={label}\nlabel=Label\n");

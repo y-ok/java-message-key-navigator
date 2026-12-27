@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [1.3.1] - 2026-12-27
+
+### Added (1.3.1)
+
+- Complete, preview and jump to message keys passed to Java and Kotlin
+  constructors, including custom exceptions. Keys forwarded to a message
+  lookup now count as used and receive missing-key and placeholder checks.
+- Use method return types from workspace sources and JARs to distinguish
+  constructor overloads that accept a message key and an argument array
+  from those that accept plain text and a cause. Skip missing-key warnings
+  when the overload is ambiguous and placeholder count warnings when the
+  array length is unknown.
+
+### Fixed (1.3.1)
+
+- Pick up external changes to `.properties` and YAML files selected by
+  workspace-relative patterns without reopening the source file. File
+  watchers now follow folders added to or removed from a multi-root workspace.
+- Show newly added keys on hover even when a message file update is pending.
+- Restore hover previews and **Go to Definition** for chained Java
+  `getMessage` calls with an explicit argument array when key formats vary.
+- Recognize the first key in message files with a UTF-8 byte order mark
+  (BOM) and preserve the BOM when adding a key.
+
+---
+
 ## [1.3.0] - 2026-12-24
 
 ### Added (1.3.0)

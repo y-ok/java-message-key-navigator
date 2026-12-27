@@ -1,11 +1,11 @@
 import {
-  executeCommand,
-  openTextDocument,
-  getMessageValueForKey,
-  makeLocationLink,
-  makeLocation,
-  doc,
   collection,
+  doc,
+  executeCommand,
+  getMessageValueForKey,
+  makeLocation,
+  makeLocationLink,
+  openTextDocument,
   seen,
   setupPlaceholderDiagnostics,
 } from "../mocks/placeholderDiagnostics";

@@ -7,6 +7,7 @@ type Binding = {
   end: number;
   type: string;
   origin?: string;
+  initializer?: Node;
   local?: boolean;
   template?: number;
   reassigned?: number;

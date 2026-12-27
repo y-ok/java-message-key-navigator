@@ -72,6 +72,7 @@ export const mockWorkspace: any = {
   onDidSaveTextDocument,
   onDidCloseTextDocument,
   onDidChangeConfiguration,
+  onDidChangeWorkspaceFolders: jest.fn(),
   createFileSystemWatcher,
   workspaceFolders: undefined,
   applyEdit,
@@ -103,6 +104,15 @@ jest.mock("vscode", () => ({
   commands: mockCommands,
   ConfigurationTarget: { Workspace: 2 },
   Uri: { file: (p: string) => ({ fsPath: p }) },
+  RelativePattern: class {
+    readonly baseUri;
+    constructor(
+      folder: { uri: { fsPath: string } },
+      readonly pattern: string,
+    ) {
+      this.baseUri = folder.uri;
+    }
+  },
   WorkspaceEdit,
   MarkdownString: class {
     constructor(public value: string) {}

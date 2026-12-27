@@ -2,15 +2,15 @@ import {
   applyEdit,
   asRelativePath,
   createDiagnosticCollection,
-  registerHoverProvider,
-  registerCodeActionsProvider,
-  getCommands,
-  findFiles,
   createFileSystemWatcher,
-  mockWorkspace,
-  WorkspaceEdit,
-  getCommandHandler,
   describeExtension,
+  findFiles,
+  getCommandHandler,
+  getCommands,
+  mockWorkspace,
+  registerCodeActionsProvider,
+  registerHoverProvider,
+  WorkspaceEdit,
 } from "./extension";
 
 import { strict as assert } from "assert";

@@ -1,40 +1,40 @@
 import {
-  openTextDocument,
   findFiles,
-  getConfiguration,
-  onChangeDocCb,
-  onSaveDocCb,
-  onCloseDocCb,
   getCommandHandler,
+  getConfiguration,
   makeJavaDoc,
+  onChangeDocCb,
+  onCloseDocCb,
+  onSaveDocCb,
+  openTextDocument,
 } from "../mocks/extension";
 import {
-  directory,
-  file,
-  warnings,
-  unused,
   actualUtils,
   command,
+  directory,
+  file,
   propertiesDoc,
+  unused,
+  warnings,
 } from "../mocks/messageWorkspace";
 import {
-  main,
-  page,
-  other,
   code,
-  validate,
-  index,
-  watcher,
-  opened,
   describeDefinitionChanges,
+  index,
+  main,
+  opened,
+  other,
+  page,
+  validate,
+  watcher,
 } from "../mocks/workspaceScan";
 
 import * as fs from "fs";
 import * as path from "path";
 import type { Uri } from "vscode";
 
-import { outputChannel } from "../../src/workspace/outputChannel";
 import * as utils from "../../src/workspace/catalog";
+import { outputChannel } from "../../src/workspace/outputChannel";
 
 describeDefinitionChanges(() => {
   it("一括検証は推論後の再検証まで設定を共有し、開始・未定義キー・完了だけを記録する", async () => {

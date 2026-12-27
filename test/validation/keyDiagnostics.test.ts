@@ -1,7 +1,7 @@
 import {
-  directory,
-  diagnose,
   describeJavaDiagnostics,
+  diagnose,
+  directory,
 } from "../mocks/sourceDiagnostics";
 
 import * as fs from "fs";

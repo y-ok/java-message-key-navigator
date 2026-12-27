@@ -1,15 +1,16 @@
 import {
   directory,
   editor,
-  writeFile,
   findFiles,
   setupCatalog,
+  writeFile,
 } from "../mocks/catalog";
 
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 
+import { yamlMessages } from "../../src/definitions/yamlMessages";
 import {
   addPropertyKey,
   findPropertyLocation,
@@ -19,7 +20,6 @@ import {
   isMessageFile,
   loadPropertyDefinitions,
 } from "../../src/workspace/catalog";
-import { yamlMessages } from "../../src/definitions/yamlMessages";
 
 describe("utils.ts", () => {
   let globs: string[];

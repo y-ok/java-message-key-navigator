@@ -1,22 +1,22 @@
-import { applyEdit, onChangeDocCb, mockWorkspace } from "../mocks/extension";
+import { applyEdit, mockWorkspace, onChangeDocCb } from "../mocks/extension";
 import {
+  actions,
   directory,
   file,
-  unused,
-  propertiesDoc,
-  actions,
-  propertyHover,
   hoverLinks,
+  propertiesDoc,
+  propertyHover,
+  unused,
 } from "../mocks/messageWorkspace";
 import {
-  main,
-  page,
-  other,
   code,
-  uri,
+  describeWorkspaceScan,
+  main,
+  other,
+  page,
   scan,
   start,
-  describeWorkspaceScan,
+  uri,
 } from "../mocks/workspaceScan";
 
 import * as fs from "fs";

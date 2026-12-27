@@ -1,11 +1,11 @@
-import { diagnose, describeJavaDiagnostics } from "../mocks/sourceDiagnostics";
+import { describeJavaDiagnostics, diagnose } from "../mocks/sourceDiagnostics";
 
 import { zipSync } from "fflate";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { LibraryIndex } from "../../src/workspace/javaLibraries";
 import { projectFlow } from "../../src/analysis/ProjectFlow";
+import { LibraryIndex } from "../../src/workspace/javaLibraries";
 
 describeJavaDiagnostics(() => {
   describe("外部ライブラリのメッセージ呼び出し", () => {
@@ -52,6 +52,103 @@ QgAZ
 `,
       "base64",
     );
+
+    // javac -g:none で作成した demo.Label。直接文言とキーを同じ引数数で受け取る。
+    // Label(String text, Throwable cause) { super(text, cause); }
+    // Label(String key, Object[] args) { super(source.getMessage(key, args, null)); }
+    const labelClass = Buffer.from(
+      `
+yv66vgAAAEEAGAoAAgADBwAEDAAFAAYBABpqYXZhL2xhbmcvUnVudGltZUV4Y2VwdGlvbgEABjxp
+bml0PgEAKihMamF2YS9sYW5nL1N0cmluZztMamF2YS9sYW5nL1Rocm93YWJsZTspVgkACAAJBwAK
+DAALAAwBAApkZW1vL0xhYmVsAQAGc291cmNlAQArTG9yZy9zcHJpbmdmcmFtZXdvcmsvY29udGV4
+dC9NZXNzYWdlU291cmNlOwsADgAPBwAQDAARABIBAClvcmcvc3ByaW5nZnJhbWV3b3JrL2NvbnRl
+eHQvTWVzc2FnZVNvdXJjZQEACmdldE1lc3NhZ2UBAEsoTGphdmEvbGFuZy9TdHJpbmc7W0xqYXZh
+L2xhbmcvT2JqZWN0O0xqYXZhL3V0aWwvTG9jYWxlOylMamF2YS9sYW5nL1N0cmluZzsKAAIAFAwA
+BQAVAQAVKExqYXZhL2xhbmcvU3RyaW5nOylWAQAEQ29kZQEAKChMamF2YS9sYW5nL1N0cmluZztb
+TGphdmEvbGFuZy9PYmplY3Q7KVYAIQAIAAIAAAABAAgACwAMAAAAAgABAAUABgABABYAAAATAAMA
+AwAAAAcqKyy3AAGxAAAAAAABAAUAFwABABYAAAAcAAUAAwAAABAqsgAHKywBuQANBAC3ABOxAAAA
+AAAA
+`,
+      "base64",
+    );
+
+    // javac -g:none で作成した util.Factory のメソッド宣言。
+    // Object[] create(String op), Throwable failure(String op)
+    const factoryClass = Buffer.from(
+      `
+yv66vgAAAEEACQcAAgEADHV0aWwvRmFjdG9yeQcABAEAEGphdmEvbGFuZy9PYmplY3QBAAZjcmVh
+dGUBACcoTGphdmEvbGFuZy9TdHJpbmc7KVtMamF2YS9sYW5nL09iamVjdDsBAAdmYWlsdXJlAQAp
+KExqYXZhL2xhbmcvU3RyaW5nOylMamF2YS9sYW5nL1Rocm93YWJsZTsGAQABAAMAAAAAAAIEAQAF
+AAYAAAQBAAcACAAAAAA=
+`,
+      "base64",
+    );
+
+    it.each([
+      ["class", factoryClass],
+      [
+        "java",
+        Buffer.from(
+          "package util; public interface Factory { Object[] create(String op); Throwable failure(String op); }",
+        ),
+      ],
+    ])("JAR 内の %s から戻り値型を判定する", async (ext, bytes) => {
+      const jar = path.join(dir, "lib.jar");
+      fs.writeFileSync(
+        jar,
+        zipSync({
+          "demo/Label.class": labelClass,
+          ["util/Factory." + ext]: bytes,
+        }),
+      );
+      const libraries = new LibraryIndex();
+      const use =
+        'import demo.Label; import util.Factory; class App { void run(Factory f, String op){new Label("UNKNOWN", f.create(op));new Label("text", f.failure(op));} }';
+      projectFlow.update("App.java", use);
+      await projectFlow.resolve((types, facts) =>
+        libraries.read([jar], types, facts),
+      );
+      expect((await diagnose(use)).map((d) => d.message)).toEqual([
+        expect.stringContaining("UNKNOWN"),
+      ]);
+    });
+
+    it("クラスファイルの同数引数のコンストラクターを区別して配列長を検証する", async () => {
+      const jar = path.join(dir, "label.jar");
+      fs.writeFileSync(jar, zipSync({ "demo/Label.class": labelClass }));
+      const libraries = new LibraryIndex();
+      const use =
+        'import demo.Label; class App { void run(Throwable cause) { new Label("plain",cause); new Label("greeting",new Object[0]); } }';
+      projectFlow.update("App.java", use);
+      await projectFlow.resolve((types, facts) =>
+        libraries.read([jar], types, facts),
+      );
+      expect((await diagnose(use)).map((d) => d.message)).toEqual([
+        expect.stringContaining("provided argument count (0)"),
+      ]);
+    });
+
+    it("ソース JAR のコンストラクターから同梱のメソッドへの転送を追跡する", async () => {
+      const jar = path.join(dir, "badge.jar");
+      fs.writeFileSync(
+        jar,
+        zipSync({
+          "demo/Badge.java": Buffer.from(
+            "package demo; class Badge { Badge(String key) { this(key,null); } Badge(String k, Object[] a){ messageSource.getMessage(k,a,null); } }",
+          ),
+        }),
+      );
+      const libraries = new LibraryIndex();
+      const use =
+        'import demo.Badge; class Page { Object badge = new Badge("MISSING"); }';
+      projectFlow.update("Page.java", use);
+      await projectFlow.resolve((types, facts) =>
+        libraries.read([jar], types, facts),
+      );
+      expect((await diagnose(use)).map((d) => d.message)).toEqual([
+        expect.stringContaining("MISSING"),
+      ]);
+    });
 
     it("実際の class から中継、ローカル変数、静的メソッドと属性を追跡する", async () => {
       const jar = path.join(dir, "audit.jar");

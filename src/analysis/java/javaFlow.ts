@@ -1,15 +1,23 @@
 import type { SyntaxNode } from "@lezer/common";
 import {
+  argumentType,
+  constructorSlot,
+  directTextType,
+  factoryLookup,
+} from "../constructors";
+import {
   localFacts,
   lookup,
   parameter,
   textOutput,
   type ArgumentCount,
   type JavaCall,
+  type MethodCall,
   type SourceFacts,
 } from "../model";
 import { isStandardDescriptor } from "../validationMessages";
 import {
+  constantString,
   declarationOf,
   elements,
   javaImports,
@@ -48,7 +56,7 @@ const factsByTree = new WeakMap<object, SourceFacts>();
 export function javaFacts(source: string): SourceFacts {
   const ast = parseJava(source);
   if (!("root" in ast)) {
-    return localFacts;
+    return ast.summary;
   }
   const cached = factsByTree.get(ast);
   if (cached) {
@@ -207,7 +215,10 @@ export function javaFacts(source: string): SourceFacts {
         );
         return `param:${index}`;
       }
-      const rest = enclosing(node, "MethodDeclaration")
+      const rest = (
+        enclosing(node, "MethodDeclaration") ??
+        enclosing(node, "ConstructorDeclaration")
+      )
         ?.getChild("FormalParameters")
         ?.getChild("SpreadParameter");
       if (
@@ -215,7 +226,9 @@ export function javaFacts(source: string): SourceFacts {
         text(rest.getChild("VariableDeclarator")) === text(node) &&
         !reassigned(node, rest)
       ) {
-        return "varargs";
+        return rest.parent!.parent!.name === "ConstructorDeclaration"
+          ? `param:${elements(rest.parent!).length - 1}`
+          : "varargs";
       }
     }
     // A single scalar literal passed to a varargs method supplies one value.
@@ -223,6 +236,7 @@ export function javaFacts(source: string): SourceFacts {
   };
   const argumentsOf = (call: JavaCall) => call.args.map(argumentCount);
   const facts: SourceFacts = {
+    methods: ast.methods,
     edges: [],
     references: [],
     imports: new Set(),
@@ -275,12 +289,17 @@ export function javaFacts(source: string): SourceFacts {
       }
     }
   };
+  const parameters = ast.constructors && new Map<number, string>();
   const fromExpression = (expression: SyntaxNode) => {
     const node = resolveAlias(expression);
     if (node.name === "Identifier") {
       const decl = declarationOf(source, node, text(node));
       if (decl?.name !== "FormalParameter" || reassigned(node, decl)) {
         return;
+      }
+      const slot = parameters?.get(decl.from);
+      if (slot) {
+        return slot;
       }
       const method = enclosing(decl, "MethodDeclaration");
       const name = method?.getChild("Definition");
@@ -338,6 +357,123 @@ export function javaFacts(source: string): SourceFacts {
       return type + "#" + method;
     }
   };
+  const typeOf = (node: SyntaxNode) =>
+    argumentType(
+      text(
+        node.getChild("ArrayType") ??
+          node.getChild("TypeName") ??
+          node.getChild("ScopedTypeName"),
+      ),
+    );
+  const methodCall = (node: SyntaxNode): MethodCall => {
+    const name = text(node.getChild("MethodName"));
+    const receiver = node.firstChild!;
+    const unqualified = receiver.name === "MethodName";
+    const base = resolveAlias(receiver);
+    const chained =
+      receiver.name === "MethodInvocation" ? methodCall(receiver) : undefined;
+    const owner =
+      unqualified || chained
+        ? ""
+        : text(base.name === "ObjectCreationExpression" ? base : receiver);
+    const target =
+      unqualified && staticImports.has(name)
+        ? staticImports.get(name)!.replace(/\.([^.]+)$/, "#$1")
+        : (chained ? "" : receiverType(node, owner)) + "#" + name;
+    const types = elements(node.getChild("ArgumentList")!).map((arg) => {
+      if (arg.name === "StringLiteral") {
+        return "String";
+      }
+      if (arg.name === "IntegerLiteral") {
+        return "Int";
+      }
+      const decl =
+        arg.name === "Identifier" && declarationOf(source, arg, text(arg));
+      return typeOf(decl || arg);
+    });
+    return { target, types, receiver: chained };
+  };
+  const constructorOwner = (name: string) =>
+    directTextType.test(name) && !imports.has(name) ? name : qualify(name);
+  const construct = (owner: string, nodes: SyntaxNode[]) => {
+    const args = nodes.map((arg) => {
+      const expr = resolveAlias(arg);
+      const declared =
+        expr.name === "Identifier" && declarationOf(source, expr, text(expr));
+      const value = constantString(source, expr, new Map());
+      const key =
+        typeof value === "string"
+          ? {
+              value,
+              start: arg.from + Number(arg.name === "StringLiteral"),
+              end: arg.to - Number(arg.name === "StringLiteral"),
+            }
+          : undefined;
+      const type = key
+        ? "String"
+        : expr.name === "ArrayCreationExpression"
+          ? "Array"
+          : declared
+            ? typeOf(declared)
+            : typeOf(arg);
+      return {
+        type,
+        key,
+        method:
+          expr.name === "MethodInvocation" && !type
+            ? methodCall(expr)
+            : undefined,
+        origin: fromExpression(expr),
+        count: argumentCount(expr),
+      };
+    });
+    if (args.some((a) => a.key || a.origin)) {
+      (facts.creations ??= []).push({ owner, args });
+    }
+  };
+  for (const ctor of ast.constructors ?? []) {
+    const owner = ownerOf(ctor);
+    const list = ctor.getChild("FormalParameters")!;
+    const fields = elements(list);
+    const delegate = ctor
+      .getChild("ConstructorBody")
+      ?.getChild("ExplicitConstructorInvocation");
+    const invocation = delegate?.getChild("ArgumentList");
+    const inputs = invocation ? elements(invocation) : [];
+
+    const params = fields.map((field) => {
+      const rest = field.name === "SpreadParameter";
+      const name = text(
+        field.getChild(rest ? "VariableDeclarator" : "Definition"),
+      );
+      return { name, rest, type: rest ? "Array" : typeOf(field) };
+    });
+    const signature = { owner, params };
+    (facts.constructors ??= []).push(signature);
+    fields.forEach((field, i) =>
+      parameters!.set(field.from, constructorSlot(signature, i)),
+    );
+    if (inputs.length) {
+      const base = text(ctor.parent!.parent!.getChild("Superclass")).replace(
+        /^extends\s+/,
+        "",
+      );
+      const target = delegate!.getChild("this")
+        ? owner
+        : constructorOwner(base);
+      construct(target, inputs);
+    }
+  }
+  for (const creation of ast.creations ?? []) {
+    const list = creation.getChild("ArgumentList");
+    if (list?.getChild(")")) {
+      const type = creation.getChild("GenericType") ?? creation;
+      const name = text(
+        type.getChild("ScopedTypeName") ?? type.getChild("TypeName"),
+      );
+      construct(constructorOwner(name), elements(list));
+    }
+  }
   const formats = source.includes("MessageFormat")
     ? messageFormats(ast.calls, text, qualify, resolveAlias, argumentCount)
     : undefined;
@@ -370,7 +506,15 @@ export function javaFacts(source: string): SourceFacts {
       collectKey(first);
     }
     const formatCount = formats?.get(call.node.to);
-    if (call.spring) {
+    if (
+      call.spring ||
+      (!call.key &&
+        factoryLookup(
+          call.target,
+          call.args.length,
+          text(call.args[call.args.length - 1]),
+        ))
+    ) {
       // Direct Spring literals already have a call-site check. Only a later
       // formatting step can change the count for an unformatted lookup.
       if (call.key && formatCount === undefined) {
@@ -445,6 +589,9 @@ export function javaFacts(source: string): SourceFacts {
     });
   }
   const summary =
+    facts.methods ||
+    facts.constructors ||
+    facts.creations ||
     facts.references.length ||
     facts.edges.length ||
     facts.constantReads ||

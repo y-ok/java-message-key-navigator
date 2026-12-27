@@ -76,9 +76,9 @@ jest.mock("../../src/editor/PropertiesQuickFixProvider");
 jest.mock("../../src/editor/PropertiesHoverProvider");
 jest.mock("../../src/editor/PropertiesDefinitionProvider");
 
+import { activate } from "../../src/extension";
 import * as PropertyValidator from "../../src/validation/keyDiagnostics";
 import * as diagnostic from "../../src/validation/placeholderDiagnostics";
-import { activate } from "../../src/extension";
 import * as utils from "../../src/workspace/catalog";
 
 describe("activate", () => {

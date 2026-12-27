@@ -362,18 +362,32 @@ export function messagePatterns(
  * @param path Source file path.
  * @param patterns Inferred targets for validation and navigation. Omit for a reference search.
  * @param syntax Parsed document shared with the implicit reference scan.
+ * @param navigation Allow individual lookup candidates without inferring a diagnostic rule.
  */
 export function* messageKeys(
   source: string,
   patterns?: MessagePattern[] | ReadonlySet<string>,
   path?: string,
   syntax = projectFlow.syntax(source, path),
+  navigation = false,
 ): Generator<KeyLiteral & { allowMissing?: boolean; ambiguous?: boolean }> {
   const targets = Array.isArray(patterns)
     ? new Set(patterns.map((pattern) => pattern.target))
     : patterns;
   const { calls, attributes } = syntax;
-  const flow = projectFlow.forSource(source, path);
+  const flow = projectFlow.forSource(source, path, syntax);
+  if (flow?.creations) {
+    for (const { key, count } of flow.creations) {
+      if (
+        key.value &&
+        (!targets ||
+          count !== undefined ||
+          (navigation && definitions.has(key.value)))
+      ) {
+        yield key;
+      }
+    }
+  }
   for (const call of calls) {
     const match = flow?.calls.get(call);
     if (match) {
@@ -387,7 +401,21 @@ export function* messageKeys(
     const recognized = targets
       ? call.spring || targets.has(call.target)
       : !consoleMethod.test(call.target);
-    if (call.key?.value && recognized) {
+    if (!call.key?.value) {
+      continue;
+    }
+    // A factory can return a MessageSource of unknown static type. A second
+    // key family must not hide a lookup with an explicit argument array.
+    if (
+      recognized ||
+      (navigation &&
+        call.target.endsWith(".getMessage") &&
+        "args" in call &&
+        call.node.firstChild!.name === "MethodInvocation" &&
+        (call.args.length === 3 || call.args.length === 4) &&
+        call.args[1].getChild("ArrayInitializer") &&
+        !call.args[1].getChild("PrimitiveType"))
+    ) {
       yield call.key;
     }
   }
@@ -489,7 +517,8 @@ export function messageKeyAt(
   offset: number,
   path?: string,
 ): string | undefined {
-  for (const key of messageKeys(source, patterns, path)) {
+  const syntax = projectFlow.syntax(source, path);
+  for (const key of messageKeys(source, patterns, path, syntax, true)) {
     if (offset >= key.start && offset <= key.end) {
       return key.value;
     }

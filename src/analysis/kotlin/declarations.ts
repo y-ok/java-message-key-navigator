@@ -1,4 +1,5 @@
 import type { Node } from "web-tree-sitter";
+import { argumentType, constructorSlot } from "../constructors";
 import {
   parameter,
   type AnnotationAttribute,
@@ -15,6 +16,7 @@ export type Scope = {
   start: number;
   end: number;
   method?: Signature;
+  enclosingClass?: Node;
 };
 export type KotlinSyntax = SourceSymbols & {
   calls: ResolvedCall[];
@@ -48,6 +50,7 @@ export function declarations(
     "class_declaration",
     "object_declaration",
     "function_declaration",
+    ...(source.includes("constructor") ? ["secondary_constructor"] : []),
     "property_declaration",
     "assignment",
     "call_expression",
@@ -66,6 +69,42 @@ export function declarations(
     imports.get(name) ?? (pkg && !name.includes(".") ? pkg + "." + name : name);
   const define = (id: string, value: SymbolValue) =>
     symbols.set(id, symbols.has(id) ? null : value);
+  const registerConstructor = (
+    node: Node,
+    owner: string,
+    fields: Node[],
+    delegate?: Node,
+  ) => {
+    const list = delegate && child(delegate, "value_arguments");
+    const params = fields.map((field) => {
+      const name = text(child(field, "simple_identifier")!);
+      const type = argumentType(
+        text(child(field, "user_type") ?? field.lastNamedChild!),
+      );
+      const fallback = field.children.some((c) => c.type === "=")
+        ? extent(field.lastNamedChild!)
+        : undefined;
+      const rest =
+        /^\s*vararg\b/.test(text(field)) ||
+        (field.previousNamedSibling?.type === "parameter_modifiers" &&
+          text(field.previousNamedSibling).includes("vararg"));
+      return { name, type: rest ? "Array" : type, fallback, rest };
+    });
+    const signature = { owner, params };
+    (facts.constructors ??= []).push(signature);
+    for (const [index, param] of params.entries()) {
+      register(param.name, {
+        start: node.startIndex,
+        end: node.endIndex,
+        type: param.type,
+        origin: constructorSlot(signature, index),
+        count: param.type === "Array" ? `param:${index}` : 1,
+      });
+    }
+    if (list) {
+      pending.push([delegate!, scopes[scopes.length - 1]]);
+    }
+  };
   // Collect declarations first so a method or constant can follow its use.
   for (const node of nodes) {
     while (scopes.length && scopes[scopes.length - 1].end <= node.startIndex) {
@@ -126,7 +165,12 @@ export function declarations(
       const type = text(child(node, "type_identifier")!);
       const owner =
         scope.owner === pkg ? qualify(type) : scope.owner + "." + type;
-      scopes.push({ owner, start: node.startIndex, end: node.endIndex });
+      scopes.push({
+        owner,
+        start: node.startIndex,
+        end: node.endIndex,
+        enclosingClass: node,
+      });
       const ctor = child(node, "primary_constructor");
       if (ctor) {
         const modifiers = node.firstNamedChild!;
@@ -147,10 +191,21 @@ export function declarations(
             const name = text(type);
             return isConstraintMarker(imports.get(name) ?? name);
           });
-        const attributes: string[] = [];
-        for (const field of ctor.namedChildren.filter(
+        const fields = ctor.namedChildren.filter(
           (c) => c.type === "class_parameter",
-        )) {
+        );
+        if (!annotation) {
+          const base = child(node, "delegation_specifier");
+          registerConstructor(
+            node,
+            owner,
+            fields,
+            base && child(base, "constructor_invocation"),
+          );
+          continue;
+        }
+        const attributes: string[] = [];
+        for (const field of fields) {
           const fieldName = text(child(field, "simple_identifier")!);
           attributes.push(fieldName);
           if (fieldName === "message" && constraint) {
@@ -164,19 +219,42 @@ export function declarations(
             count: "unknown",
           });
         }
-        if (annotation) {
-          define("@" + owner, { fields: attributes, constraint });
-        }
+        define("@" + owner, { fields: attributes, constraint });
       }
+    } else if (kind === "secondary_constructor") {
+      scopes.push({
+        owner: scope.owner,
+        start: node.startIndex,
+        end: node.endIndex,
+        enclosingClass: scope.enclosingClass,
+      });
+      const fields = child(
+        node,
+        "function_value_parameters",
+      )!.namedChildren.filter((c) => c.type === "parameter");
+      registerConstructor(
+        node,
+        scope.owner,
+        fields,
+        child(node, "constructor_delegation_call"),
+      );
     } else if (kind === "function_declaration") {
-      const id = child(node, "simple_identifier")!;
-      const list = child(node, "function_value_parameters")!;
-      const name = text(id);
-      const receiver = node.namedChildren.find(
-        (n) => n.type === "user_type" && n.endIndex <= id.startIndex,
+      const children = node.namedChildren;
+      const id = children.findIndex((n) => n.type === "simple_identifier");
+      const name = text(children[id]);
+      const receiver = children.find(
+        (n, i) => i < id && n.type === "user_type",
       );
       const owner = receiver ? qualify(text(receiver)) : scope.owner;
-      const entries = list.namedChildren.filter((n) => n.type === "parameter");
+      const index = children.findIndex(
+        (n, i) => i > id && n.type === "function_value_parameters",
+      );
+      const list = children[index];
+      // Empty parentheses need no further calls into the parser.
+      const entries =
+        source[list.startIndex + 1] === ")"
+          ? []
+          : list.namedChildren.filter((n) => n.type === "parameter");
       const params = entries.map((n) => ({
         name: text(n.firstNamedChild!),
         rest:
@@ -187,16 +265,36 @@ export function declarations(
             ? extent(n.nextSibling.nextSibling!)
             : ("unknown" as ArgumentCount),
       }));
+      const result = children[index + 1];
+      let returnType: string | undefined;
+      if (result?.type === "user_type" || result?.type === "nullable_type") {
+        returnType = argumentType(text(result));
+      } else if (
+        result?.type === "function_body" &&
+        /^=\s*(?:[A-Z]|kotlin\.|arrayOf|emptyArray)/.test(text(result))
+      ) {
+        const body = result.firstNamedChild!;
+        const callee =
+          body.type === "call_expression" ? text(body.firstNamedChild!) : "";
+        if (/^(?:kotlin\.)?(?:arrayOf|emptyArray|Array)$/.test(callee)) {
+          returnType = "Array";
+        } else if (/^[A-Z]\w*$/.test(callee)) {
+          returnType = callee;
+        }
+      }
+      const target = owner + "#" + name;
       const method = { owner, name, params };
-      define(owner + "#" + name, method);
+      define(target, method);
       scopes.push({
         owner: scope.owner,
         start: node.startIndex,
         end: node.endIndex,
         method,
       });
+      const types: string[] = [];
       for (const [i, p] of params.entries()) {
         const type = text(entries[i].lastNamedChild!);
+        types.push(argumentType(type));
         const arity =
           params.length === 2 && params[1].rest ? "*" : params.length;
         register(p.name, {
@@ -210,6 +308,20 @@ export function declarations(
               : p.rest || type.startsWith("Array<")
                 ? `param:${i}`
                 : 1,
+        });
+      }
+      // With parameters, even an unknown result can make an overload
+      // ambiguous. A parameterless function cannot overload another by
+      // return type alone. Its local symbol still shadows package functions.
+      if (returnType || types.length) {
+        (facts.methods ??= []).push({
+          target,
+          types,
+          result: returnType
+            ? returnType === "Array"
+              ? returnType
+              : qualify(returnType)
+            : "",
         });
       }
     } else if (kind === "assignment") {
@@ -235,7 +347,9 @@ export function declarations(
         );
       const type = explicit
         ? text(explicit)
-        : (inferred?.[1] ?? inferred?.[2] ?? "");
+        : /^(?:arrayOf|emptyArray)\b/.test(text(value))
+          ? "Array"
+          : (inferred?.[1] ?? inferred?.[2] ?? "");
       const fixed = child(node, "binding_pattern_kind")!;
       const stable = text(fixed) === "val";
       const literal = staticString(value);
@@ -245,6 +359,12 @@ export function declarations(
         start,
         end: local ? node.parent!.endIndex : scope.end,
         local,
+        initializer:
+          stable && value.type === "call_expression" ? value : undefined,
+        origin:
+          stable && local && value.type === "simple_identifier"
+            ? variable(text(value), value.startIndex)?.origin
+            : undefined,
         template:
           hasFormatter && local && value.type === "call_expression"
             ? value.startIndex

@@ -1,8 +1,8 @@
 import {
-  getMessageValueForKey,
-  getAllPropertyKeys,
-  doc,
   collection,
+  doc,
+  getAllPropertyKeys,
+  getMessageValueForKey,
   seen,
   setupPlaceholderDiagnostics,
 } from "../mocks/placeholderDiagnostics";

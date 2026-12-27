@@ -1,8 +1,8 @@
 import { strict as assert } from "assert";
 import type { CompletionItem, Position, TextDocument } from "vscode";
-import { MessageKeyCompletionProvider } from "../../src/editor/MessageKeyCompletionProvider";
 import { projectFlow } from "../../src/analysis/ProjectFlow";
 import { invalidatePropertyKeyIndex } from "../../src/definitions/propertyKeyIndex";
+import { MessageKeyCompletionProvider } from "../../src/editor/MessageKeyCompletionProvider";
 import * as utils from "../../src/workspace/catalog";
 
 jest.mock("vscode", () => ({
@@ -193,6 +193,82 @@ describe("MessageKeyCompletionProvider inference mode", () => {
       expect(applied).toBe(text.slice(0, start) + key + tail);
     },
   );
+
+  it.each([
+    ["Example.java", 'new Notice(ex, "MSG_")'],
+    ["Example.kt", 'Notice(ex, "MSG_")'],
+  ])(
+    "コンストラクターのメッセージ参照は確定した引数だけを補完する（%s）",
+    async (file, expression) => {
+      const { prepareKotlin } = await import("../../src/workspace/sourceFiles");
+      await prepareKotlin();
+      try {
+        projectFlow.update(
+          "Notice.java",
+          "class Notice { Notice(Throwable ex, String key) { messageSource.getMessage(key, null, locale); } }",
+        );
+        await projectFlow.resolve(async () => []);
+        const text = file.endsWith(".kt")
+          ? "val item = " + expression
+          : expression + ";";
+        const document = {
+          uri: { fsPath: file },
+          getText: () => text,
+          lineAt: () => ({ text }),
+          offsetAt: (pos: Position) => pos.character,
+        } as unknown as TextDocument;
+        const result = await provider.provideCompletionItems(document, {
+          line: 0,
+          character: text.indexOf("MSG_") + 4,
+        } as Position);
+        expect(result?.map((item) => item.insertText)).toEqual([
+          "MSG_START",
+          "MSG_END",
+        ]);
+      } finally {
+        projectFlow.reset();
+      }
+    },
+  );
+
+  it.each([
+    [
+      "Page.java",
+      'class Page { Object x = new Notice("MSG_", Factory.create()); }',
+    ],
+    ["Page.kt", 'val x = Notice("MSG_", Factory.create())'],
+  ])("戻り値型からキーと判定した場合だけ補完する（%s）", async (file, text) => {
+    const { prepareKotlin } = await import("../../src/workspace/sourceFiles");
+    await prepareKotlin();
+    try {
+      projectFlow.update(
+        "Notice.java",
+        "class Notice extends RuntimeException { Notice(String k,Object[] args){super(messageSource.getMessage(k,args,locale));} Notice(String msg,Throwable e){super(msg,e);} }",
+      );
+      projectFlow.update(
+        "Factory.java",
+        "class Factory { static Object[] create(){ return new Object[0]; } static Throwable cause(){return null;} }",
+      );
+      await projectFlow.resolve(async () => []);
+      const complete = (value: string) =>
+        provider.provideCompletionItems(
+          {
+            uri: { fsPath: file },
+            getText: () => value,
+            lineAt: () => ({ text: value }),
+            offsetAt: (pos: Position) => pos.character,
+          } as unknown as TextDocument,
+          { line: 0, character: value.indexOf("MSG_") + 4 } as Position,
+        );
+      expect((await complete(text))?.map((item) => item.insertText)).toEqual([
+        "MSG_START",
+        "MSG_END",
+      ]);
+      expect(await complete(text.replace("create", "cause"))).toBeUndefined();
+    } finally {
+      projectFlow.reset();
+    }
+  });
 
   it("初回の空の名前付き引数でも独自関数のキーだけを補完する", async () => {
     const { prepareKotlin } = await import("../../src/workspace/sourceFiles");

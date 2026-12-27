@@ -30,6 +30,18 @@ describe("utils.ts", () => {
   setupCatalog(() => globs);
 
   describe("メッセージファイルの安全な更新", () => {
+    it("BOM 付きの先頭キーは重複追加せず、新規キーの挿入後も BOM を先頭に保つ", async () => {
+      const raw = "\uFEFFPLF3053=対象\r\n";
+      const file = writeFile("messages.properties", raw);
+      await addPropertyKey("PLF3053", file);
+      expect(fs.readFileSync(file, "utf8")).toBe(raw);
+      expect(vscode.window.showWarningMessage).toHaveBeenCalledTimes(1);
+      await addPropertyKey("PLF3052", file);
+      expect(fs.readFileSync(file, "utf8")).toBe(
+        "\uFEFFPLF3052=\r\nPLF3053=対象\r\n",
+      );
+    });
+
     it("広い glob に一致した JSON は読み込まず、絶対パスで直接指定しても変更しない", async () => {
       const raw = '{"title":"Welcome"}';
       const json = writeFile("messages.json", raw);

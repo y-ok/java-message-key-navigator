@@ -3,10 +3,10 @@ import { yamlPattern } from "../settings/messageFiles";
 import { isExcludedFile } from "../workspace/catalog";
 import { KOTLIN_PATTERN } from "../workspace/patterns";
 import { MessageKeyCompletionProvider } from "./MessageKeyCompletionProvider";
+import type { MessageKeyUsageActions } from "./MessageKeyUsageActions";
 import { PropertiesDefinitionProvider } from "./PropertiesDefinitionProvider";
 import { PropertiesHoverProvider } from "./PropertiesHoverProvider";
 import { PropertiesQuickFixProvider } from "./PropertiesQuickFixProvider";
-import type { MessageKeyUsageActions } from "./MessageKeyUsageActions";
 
 /**
  * Filters hover results so excluded files never trigger provider logic.
@@ -139,7 +139,9 @@ export function registerProviders(
     // Hover provider
     vscode.languages.registerHoverProvider(
       selector,
-      new FilteredHoverProvider(new PropertiesHoverProvider(propDiagnostics)),
+      new FilteredHoverProvider(
+        new PropertiesHoverProvider(propDiagnostics, prepareDefinitionLookup),
+      ),
     ),
     vscode.languages.registerHoverProvider(propertySelector, actions),
     vscode.languages.registerHoverProvider(yamlSelector, actions),

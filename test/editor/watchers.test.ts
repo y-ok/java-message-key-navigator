@@ -1,32 +1,85 @@
 import {
-  JAVA_INCLUDE_PATTERN,
-  openTextDocument,
+  context,
+  createFileSystemWatcher,
+  describeExtension,
+  disposable,
   executeCommand,
   findFiles,
-  getConfiguration,
-  createFileSystemWatcher,
-  onSaveDocCb,
-  onConfigChangeCb,
-  javaWatcher,
-  mockWorkspace,
-  disposable,
   flushMicrotasks,
   getCommandHandler,
+  getConfiguration,
+  JAVA_INCLUDE_PATTERN,
+  javaWatcher,
   makeJavaDoc,
-  context,
-  describeExtension,
+  mockWorkspace,
+  onConfigChangeCb,
+  onSaveDocCb,
+  openTextDocument,
 } from "../mocks/extension";
 
 import { strict as assert } from "assert";
 import { projectFlow } from "../../src/analysis/ProjectFlow";
 
+import { activate } from "../../src/extension";
 import * as PropertyValidator from "../../src/validation/keyDiagnostics";
 import * as diagnostic from "../../src/validation/placeholderDiagnostics";
-import { activate } from "../../src/extension";
-import { libraryPaths } from "../../src/workspace/javaLibraries";
 import * as utils from "../../src/workspace/catalog";
+import { libraryPaths } from "../../src/workspace/javaLibraries";
 
 describeExtension(() => {
+  it("複数ルートの追加・削除や設定変更で相対パスの監視を重複なく張り替える", async () => {
+    const first = { uri: { fsPath: "/project" } };
+    const second = { uri: { fsPath: "/module" } };
+    mockWorkspace.workspaceFolders = [first];
+    let pattern = "src/messages.properties";
+    getConfiguration.mockReturnValue({
+      get: (key: string, fallback: unknown) =>
+        key === "propertyFileGlobs" ? [pattern, pattern] : fallback,
+    });
+    findFiles.mockResolvedValue([]);
+    const active = () =>
+      createFileSystemWatcher.mock.calls.flatMap(([glob], i) =>
+        typeof glob === "string" ||
+        createFileSystemWatcher.mock.results[i].value.dispose.mock.calls.length
+          ? []
+          : [[glob.baseUri.fsPath, glob.pattern]],
+      );
+
+    await activate(context);
+    await flushMicrotasks(30);
+    expect(active()).toEqual([["/project", pattern]]);
+    const foldersChanged =
+      mockWorkspace.onDidChangeWorkspaceFolders.mock.calls[0][0];
+    mockWorkspace.workspaceFolders = [first, second];
+    await foldersChanged({ added: [second], removed: [] });
+    await flushMicrotasks(30);
+    expect(active()).toEqual([
+      ["/project", pattern],
+      ["/module", pattern],
+    ]);
+    pattern = "i18n/*.yaml";
+    onConfigChangeCb!({
+      affectsConfiguration: (key) =>
+        key === "java-message-key-navigator.propertyFileGlobs",
+    });
+    await flushMicrotasks(30);
+    expect(active()).toEqual([
+      ["/project", pattern],
+      ["/module", pattern],
+    ]);
+    mockWorkspace.workspaceFolders = [first];
+    await foldersChanged({ added: [], removed: [second] });
+    await flushMicrotasks(30);
+    expect(active()).toEqual([["/project", pattern]]);
+    for (const subscription of context.subscriptions) {
+      subscription?.dispose?.();
+    }
+    expect(active()).toEqual([]);
+    for (const { value } of createFileSystemWatcher.mock.results) {
+      expect(value.dispose).toHaveBeenCalledTimes(1);
+    }
+  });
+
   it("Watcher の create/change は除外ファイルなら処理しない", async () => {
     (utils.isExcludedFile as jest.Mock).mockReturnValue(true);
     await activate(context);

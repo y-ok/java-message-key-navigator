@@ -2,10 +2,15 @@ import { readFile } from "node:fs/promises";
 import * as vscode from "vscode";
 import { referencedKeys } from "../analysis/inference";
 import { javaFacts } from "../analysis/java/javaFlow";
-import { messageLinks } from "../workspace/ranges";
-import { UsageIndex } from "./UsageIndex";
-import { outputChannel } from "../workspace/outputChannel";
 import { projectFlow } from "../analysis/ProjectFlow";
+import { messageKeyUsageSettings } from "../settings/messageKeyUsageSettings";
+import {
+  isExcludedFile,
+  messageKeyRanges,
+  type PropertyRanges,
+} from "../workspace/catalog";
+import { outputChannel } from "../workspace/outputChannel";
+import { messageLinks } from "../workspace/ranges";
 import {
   isApplicationJava,
   isGeneratedSource,
@@ -13,12 +18,7 @@ import {
   relativeSourcePath,
   sourceExcludes,
 } from "../workspace/sourceFiles";
-import { messageKeyUsageSettings } from "../settings/messageKeyUsageSettings";
-import {
-  isExcludedFile,
-  messageKeyRanges,
-  type PropertyRanges,
-} from "../workspace/catalog";
+import { UsageIndex } from "./UsageIndex";
 
 type MessageFile = { uri: vscode.Uri; keys: PropertyRanges };
 /**

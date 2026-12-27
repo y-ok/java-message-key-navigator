@@ -60,7 +60,7 @@ export async function validatePlaceholders(
     inference?.targets ?? new Set(inferMethodPatterns(text, keys, path));
   const ast = projectFlow.syntax(text, path);
 
-  const flow = projectFlow.forSource(text, path);
+  const flow = projectFlow.forSource(text, path, ast);
   let types: ThrowableResolver | undefined;
   const isThrowable = (call: JavaCall, last: SyntaxNode) =>
     (types ??= new ThrowableResolver(document, text)).check(call, last);
@@ -123,6 +123,13 @@ export async function validatePlaceholders(
       );
     }
   };
+  if (flow?.creations) {
+    for (const { key, count } of flow.creations) {
+      if (key.value && count !== undefined) {
+        await check(key, count);
+      }
+    }
+  }
   for (const call of ast.calls) {
     const matches = flow?.calls.get(call);
     const match = matches?.[0];

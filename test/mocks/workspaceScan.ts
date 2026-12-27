@@ -1,27 +1,27 @@
 import {
-  openTextDocument,
-  findFiles,
-  getConfiguration,
-  createFileSystemWatcher,
-  mockWorkspace,
-  getCommandHandler,
-  makeJavaDoc,
   context,
+  createFileSystemWatcher,
+  findFiles,
+  getCommandHandler,
+  getConfiguration,
+  makeJavaDoc,
+  mockWorkspace,
+  openTextDocument,
 } from "./extension";
 import {
-  directory,
-  file,
   command,
   describeUnusedKeys,
+  directory,
+  file,
 } from "./messageWorkspace";
 
 import * as fs from "fs";
 import * as path from "path";
 import type { Uri } from "vscode";
 
+import { activate } from "../../src/extension";
 import * as PropertyValidator from "../../src/validation/keyDiagnostics";
 import * as diagnostic from "../../src/validation/placeholderDiagnostics";
-import { activate } from "../../src/extension";
 import * as utils from "../../src/workspace/catalog";
 
 export let main: string;

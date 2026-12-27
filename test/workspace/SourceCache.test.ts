@@ -1,22 +1,22 @@
 import {
-  openTextDocument,
   findFiles,
   getConfiguration,
-  onConfigChangeCb,
-  mockWorkspace,
   makeJavaDoc,
+  mockWorkspace,
+  onConfigChangeCb,
+  openTextDocument,
 } from "../mocks/extension";
 import { directory, file, unused } from "../mocks/messageWorkspace";
 import {
-  main,
-  page,
-  other,
   code,
+  describeWorkspaceScan,
+  main,
   opened,
-  uri,
+  other,
+  page,
   scan,
   start,
-  describeWorkspaceScan,
+  uri,
 } from "../mocks/workspaceScan";
 
 import * as fs from "fs";

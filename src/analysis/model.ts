@@ -116,7 +116,53 @@ export type ConstantReferences = {
   definitions: Map<string, string>;
   reads: Set<string>;
 };
-export type SourceFacts = {
+/**
+ * Constructor signatures and creation sites are linked after the scan.
+ * Arguments retain their original order and UTF-16 ranges for navigation.
+ */
+export type ConstructorParameter = {
+  name: string;
+  type: string;
+  fallback?: ArgumentCount;
+  rest?: boolean;
+};
+export type ConstructorSignature = {
+  owner: string;
+  params: ConstructorParameter[];
+};
+/**
+ * Signature of a call used as a constructor argument. The target includes
+ * the qualified receiver type (or package for Kotlin top-level functions).
+ */
+export type MethodCall = {
+  target: string;
+  types: string[];
+  receiver?: MethodCall;
+  fallback?: string;
+};
+export type MethodResult = {
+  target: string;
+  types: string[];
+  result: string;
+};
+export type Construction = {
+  owner: string;
+  args: {
+    label?: string;
+    spread?: boolean;
+    method?: MethodCall;
+    key?: KeyLiteral;
+    origin?: string;
+    type: string;
+    count: ArgumentCount;
+  }[];
+};
+export type ConstructorFacts = {
+  methods?: MethodResult[];
+  constructors?: ConstructorSignature[];
+  creations?: Construction[];
+};
+export type SourceFacts = ConstructorFacts & {
   /**
    * Possible values for unused-key checks only. They have no literal range
    * at the call site and must not produce replacement edits there.
@@ -128,6 +174,30 @@ export type SourceFacts = {
   imports: Set<string>;
   argumentsOf?: (call: JavaCall) => ArgumentCount[];
 };
+
+/**
+ * Substitutes actual arguments for a forwarded array or varargs parameter.
+ * A single vararg can itself be an array. Multiple arguments are scalars.
+ *
+ * @param count Formatting count inferred from the callee.
+ * @param args Argument bindings at this particular call site.
+ */
+export function bindCount(
+  count: ArgumentCount,
+  args: ArgumentCount[],
+): ArgumentCount {
+  if (typeof count === "number" || count === "unknown") {
+    return count;
+  }
+  // A compiled forwarding method may expose the key alone.
+  if (!args.length) {
+    return "unknown";
+  }
+  if (count === "varargs") {
+    return args.length === 2 ? args[1] : args.length - 1;
+  }
+  return args[Number(count.split(":")[1])];
+}
 
 /**
  * Identifies one parameter of a particular method, including its arity.

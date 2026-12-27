@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 import { definitions } from "../definitions/DefinitionIndex";
+import { withoutBom } from "../definitions/parseMessageFile";
 import {
   insertPropertyMessage,
   parseProperties,
@@ -47,7 +48,8 @@ export async function addPropertyKey(key: string, fileToUse: string) {
   }
 
   // Read the file while preserving its original line ending style.
-  const raw = fs.readFileSync(targetPath, "utf-8");
+  const contents = fs.readFileSync(targetPath, "utf-8");
+  const raw = withoutBom(contents);
   const label = path.basename(targetPath);
   const yaml = isYamlFile(targetPath)
     ? yamlMessages(targetPath, raw)
@@ -96,7 +98,8 @@ export async function addPropertyKey(key: string, fileToUse: string) {
       return;
     }
   } else {
-    fs.writeFileSync(targetPath, insertion.text, "utf-8");
+    const bom = contents.slice(0, contents.length - raw.length);
+    fs.writeFileSync(targetPath, bom + insertion.text, "utf-8");
   }
   vscode.window.showInformationMessage(
     `✅ Added "${key}" to ${label}! (line ${insertIdx + 1})`,

@@ -1,4 +1,4 @@
-import { writeFile, findFiles, setupCatalog } from "../mocks/catalog";
+import { findFiles, setupCatalog, writeFile } from "../mocks/catalog";
 
 import * as vscode from "vscode";
 

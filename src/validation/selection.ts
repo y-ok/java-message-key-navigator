@@ -1,7 +1,7 @@
 import * as vscode from "vscode";
 import { projectFlow } from "../analysis/ProjectFlow";
-import { getPropertyFileGlobs } from "../settings/messageFiles";
 import type { MessageKeyUsageDiagnostics } from "../keyUsage/MessageKeyUsageDiagnostics";
+import { getPropertyFileGlobs } from "../settings/messageFiles";
 import {
   loadPropertyDefinitions,
   resolvePropertyFiles,

@@ -1,22 +1,26 @@
 import { isDeepStrictEqual } from "node:util";
-import { SymbolIndex } from "./SymbolIndex";
+import { ConstructorIndex, type ConstructorUse } from "./constructors";
 import { parseJava } from "./java/javaAst";
 import { javaFacts } from "./java/javaFlow";
 import { linkJava } from "./java/javaSymbols";
 import type { KotlinIndex } from "./kotlin/KotlinIndex";
 import { createKotlinIndex } from "./kotlin/kotlinRuntime";
+import { MethodDeclarations } from "./MethodDeclarations";
 import {
+  bindCount,
   lookup,
   textOutput,
   type ArgumentCount,
+  type ConstructorFacts,
   type Edge,
   type Reference,
   type ResolvedCall,
   type SourceCall,
   type SourceFacts,
 } from "./model";
+import { SymbolIndex } from "./SymbolIndex";
 
-type Summary = {
+type Summary = ConstructorFacts & {
   edges: Edge[];
   uses: [slot: string, value: string][];
   imports: Set<string>;
@@ -29,6 +33,7 @@ type Rule =
 export type PlaceholderUse = number | "unknown" | "unexpanded";
 
 type Matches = {
+  creations?: ConstructorUse[];
   calls: Map<SourceCall | ResolvedCall, Reference[]>;
   starts: Set<number>;
   counts: Map<number, PlaceholderUse>;
@@ -57,27 +62,6 @@ function varargs(slot: string) {
 }
 
 /**
- * Substitutes actual arguments for a forwarded array or varargs parameter.
- * A single vararg can itself be an array. Multiple arguments are scalars.
- *
- * @param count Formatting count inferred from the callee.
- * @param args Argument bindings at this particular call site.
- */
-function bind(count: ArgumentCount, args: ArgumentCount[]): ArgumentCount {
-  if (typeof count === "number" || count === "unknown") {
-    return count;
-  }
-  // A compiled forwarding method may expose the key alone.
-  if (!args.length) {
-    return "unknown";
-  }
-  if (count === "varargs") {
-    return args.length === 2 ? args[1] : args.length - 1;
-  }
-  return args[Number(count.split(":")[1])];
-}
-
-/**
  * Propagates formatting counts backwards from actual message lookups. A slot
  * can change from a single binding to unknown only once, even in a cycle.
  *
@@ -102,7 +86,7 @@ function trace(edges: Edge[]) {
   for (const slot of pending) {
     for (const [, input, ...args] of sources.get(slot) ?? []) {
       const count =
-        slot === lookup ? (args[0] ?? 0) : bind(reached.get(slot)!, args);
+        slot === lookup ? (args[0] ?? 0) : bindCount(reached.get(slot)!, args);
       const previous = reached.get(input);
       if (previous !== count && previous !== "unknown") {
         reached.set(input, previous === undefined ? count : "unknown");
@@ -121,10 +105,10 @@ function trace(edges: Edge[]) {
     }
   }
   outputs.delete(textOutput);
-  // Parameters carry the value between methods, but only annotation
-  // attributes can receive an unexpanded-key warning.
+  // Keep annotation attributes for unexpanded-key warnings and constructor
+  // parameters for excluding direct text from navigation.
   for (const slot of outputs) {
-    if (slot.includes("/")) {
+    if (slot.includes("/") && !slot.includes("#<init>")) {
       outputs.delete(slot);
     }
   }
@@ -183,7 +167,9 @@ export class ProjectFlow {
     return (this.kotlin ??= createKotlinIndex(this.symbols));
   }
 
+  private constructors = new ConstructorIndex();
   private files = new Map<string, Summary>();
+  private methods = new MethodDeclarations();
   private rules = new Map<string, Rule>();
   private outputs = new Set<string>();
   private definitions = new Set<string>();
@@ -191,6 +177,7 @@ export class ProjectFlow {
   private dirty = false;
   private libraryTypes = new Set<string>();
   private libraryEdges: Edge[] = [];
+  private libraryConstructors: ConstructorFacts = {};
   get pending() {
     return this.dirty;
   }
@@ -203,8 +190,11 @@ export class ProjectFlow {
     this.symbols = new SymbolIndex();
     this.linked = undefined;
     this.files.clear();
+    this.methods = new MethodDeclarations();
+    this.constructors = new ConstructorIndex();
     this.libraryTypes.clear();
     this.libraryEdges = [];
+    this.libraryConstructors = {};
     this.rules.clear();
     this.outputs.clear();
     this.matches = new WeakMap();
@@ -260,14 +250,19 @@ export class ProjectFlow {
       ? this.kotlinIndex.update(path, source)
       : this.updateJava(path, source);
     this.dirty ||= this.symbols.affected.size > 0;
+    // Declarations alone should not trigger graph resolution, library reads
+    // or a second validation pass in projects without constructor lookups.
+    if (this.methods.update(path, facts?.methods)) {
+      this.dirty ||= this.files.size > 0;
+    }
     if (facts) {
-      const { references, edges, imports } = facts;
-      if (references.length || edges.length) {
+      const { references, edges, imports, constructors, creations } = facts;
+      if (references.length || edges.length || constructors || creations) {
         const uses = references.map(({ slot, key }): [string, string] => [
           slot,
           key.value,
         ]);
-        const summary = { edges, uses, imports };
+        const summary = { edges, uses, imports, constructors, creations };
         if (isDeepStrictEqual(this.files.get(path), summary)) {
           return;
         }
@@ -287,7 +282,10 @@ export class ProjectFlow {
    * @param path File already opened by the workspace scan.
    */
   hasReferences(path: string) {
-    return !!this.files.get(path)?.uses.length || this.symbols.hasReads(path);
+    const file = this.files.get(path);
+    return (
+      !!(file?.uses.length || file?.creations) || this.symbols.hasReads(path)
+    );
   }
 
   /**
@@ -296,16 +294,23 @@ export class ProjectFlow {
    *
    * @param libraries Reads edges for types referenced by workspace sources.
    */
-  async resolve(libraries: (types: Set<string>) => Promise<Edge[]>) {
+  async resolve(
+    libraries: (
+      types: Set<string>,
+      constructors: ConstructorFacts,
+    ) => Promise<Edge[]>,
+  ) {
     if (!this.dirty) {
       return [];
     }
     this.dirty = false;
     const edges: Edge[] = [];
+    const constructors = new ConstructorIndex();
     const types = new Set<string>();
     const examples = new Map<string, Set<string>>();
     for (const file of this.files.values()) {
       edges.push(...file.edges);
+      file.constructors?.forEach((signature) => constructors.add(signature));
       for (const name of file.imports) {
         types.add(name);
       }
@@ -318,14 +323,37 @@ export class ProjectFlow {
       }
     }
     if (!isDeepStrictEqual(types, this.libraryTypes)) {
-      this.libraryEdges = types.size ? await libraries(types) : [];
+      this.libraryConstructors = {};
+      this.libraryEdges = types.size
+        ? await libraries(types, this.libraryConstructors)
+        : [];
       this.libraryTypes = types;
     }
     edges.push(...this.libraryEdges);
+    this.libraryConstructors.constructors?.forEach((signature) =>
+      constructors.add(signature),
+    );
+    constructors.indexMethods(this.methods, this.libraryConstructors.methods);
+    this.libraryConstructors.creations?.forEach((call) =>
+      constructors.connect(call, edges),
+    );
+    for (const file of this.files.values()) {
+      file.creations?.forEach((call) => constructors.connect(call, edges));
+    }
     const next = new Map<string, Rule>();
     const { reached, outputs } = trace(edges);
     for (const [slot, count] of reached) {
-      next.set(slot, { count });
+      if (slot.includes("#<init>")) {
+        constructors.counts.set(slot, count);
+      } else {
+        next.set(slot, { count });
+      }
+    }
+    for (const slot of outputs) {
+      if (slot.includes("#<init>")) {
+        constructors.direct.add(slot);
+        outputs.delete(slot);
+      }
     }
     for (const [slot, values] of examples) {
       if (next.has(slot)) {
@@ -348,6 +376,11 @@ export class ProjectFlow {
     this.symbols.affected.clear();
     for (const [path, file] of this.files) {
       if (
+        (file.creations &&
+          !isDeepStrictEqual(
+            this.constructors.uses(file.creations),
+            constructors.uses(file.creations),
+          )) ||
         file.uses.some(([slot, key]) => {
           const before = this.rules.get(varargs(slot)) ?? this.rules.get(slot);
           const after = next.get(varargs(slot)) ?? next.get(slot);
@@ -361,6 +394,7 @@ export class ProjectFlow {
         changed.add(path);
       }
     }
+    this.constructors = constructors;
     this.rules = next;
     this.outputs = outputs;
     this.matches = new WeakMap();
@@ -373,19 +407,26 @@ export class ProjectFlow {
    *
    * @param source Text currently displayed or validated.
    * @param path Source path determining the language.
+   * @param syntax Snapshot already prepared for the current validation pass.
    */
-  forSource(source: string, path = ""): Matches | undefined {
+  forSource(
+    source: string,
+    path = "",
+    syntax = this.syntax(source, path),
+  ): Matches | undefined {
     if (
       !this.rules.size &&
       !this.outputs.size &&
       !source.includes("getString") &&
-      !source.includes("MessageFormat")
+      !source.includes("MessageFormat") &&
+      !("facts" in syntax
+        ? syntax.facts.creations
+        : "creations" in syntax || "constructors" in syntax)
     ) {
       return;
     }
-    const facts: SourceFacts = path.endsWith(".kt")
-      ? this.kotlinIndex.read(path, source).facts
-      : javaFacts(source);
+    const facts: SourceFacts =
+      "facts" in syntax ? syntax.facts : javaFacts(source);
     const cached = this.matches.get(facts);
     if (cached) {
       return cached;
@@ -395,6 +436,14 @@ export class ProjectFlow {
       starts: new Set(),
       counts: new Map(),
     };
+    if (facts.creations) {
+      result.creations = this.constructors.uses(facts.creations);
+      for (const { key, count } of result.creations) {
+        if (count !== undefined) {
+          result.starts.add(key.start);
+        }
+      }
+    }
     for (const ref of facts.references) {
       if (!ref.call && this.outputs.has(ref.slot)) {
         result.counts.set(ref.key.start, "unexpanded");
@@ -412,7 +461,7 @@ export class ProjectFlow {
         if (rule.count !== undefined) {
           let count = rule.count;
           if (ref.call && typeof count !== "number" && count !== "unknown") {
-            count = bind(
+            count = bindCount(
               count,
               "bindings" in ref.call
                 ? ref.call.bindings

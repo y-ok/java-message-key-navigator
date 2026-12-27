@@ -1,16 +1,16 @@
 import {
-  directory,
-  diagnose,
   describeJavaDiagnostics,
+  diagnose,
+  directory,
 } from "../../mocks/sourceDiagnostics";
 
 import { zipSync } from "fflate";
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
-import { LibraryIndex } from "../../../src/workspace/javaLibraries";
 import { projectFlow } from "../../../src/analysis/ProjectFlow";
 import * as utils from "../../../src/workspace/catalog";
+import { LibraryIndex } from "../../../src/workspace/javaLibraries";
 
 describeJavaDiagnostics(() => {
   describe("アノテーションと独自メソッドのプレースホルダー検証", () => {

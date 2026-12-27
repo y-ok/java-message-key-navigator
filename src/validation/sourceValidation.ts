@@ -181,10 +181,10 @@ export function createSourceValidation(
    * @param current Path currently being validated, if any.
    */
   const resolveFlows = (current?: string) =>
-    projectFlow.resolve(async (types) => {
+    projectFlow.resolve(async (types, constructors) => {
       const path = current ?? sourceValidationCache.keys().next().value!;
       jars ??= await libraryPaths(vscode.Uri.file(path));
-      return libraries.read(jars, types);
+      return libraries.read(jars, types, constructors);
     });
 
   /**

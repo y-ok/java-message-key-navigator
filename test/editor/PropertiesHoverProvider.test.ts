@@ -2,10 +2,10 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
-import { PropertiesHoverProvider } from "../../src/editor/PropertiesHoverProvider";
-import { outputChannel } from "../../src/workspace/outputChannel";
 import { projectFlow } from "../../src/analysis/ProjectFlow";
+import { PropertiesHoverProvider } from "../../src/editor/PropertiesHoverProvider";
 import { loadPropertyDefinitions } from "../../src/workspace/catalog";
+import { outputChannel } from "../../src/workspace/outputChannel";
 
 jest.mock("vscode", () => ({
   workspace: { getConfiguration: jest.fn(), findFiles: jest.fn() },
@@ -257,6 +257,147 @@ describe("PropertiesHoverProvider", () => {
     expect(await provider.provideHover(document, position)).toMatchObject({
       contents: [{ value: "Hello, World!" }],
     });
+  });
+
+  it("異なるキー形式の混在時も4引数の取得処理でキーだけに文言を表示する", () => {
+    const text = [
+      'factory.source().getMessage("other.key", null, locale);',
+      'factory.source().getMessage("MSG_KEY", new Object[] { id }, "EQ_KEY", locale);',
+    ].join("\n");
+    expect(hover(text, text.indexOf("MSG_KEY"))).toMatchObject({
+      contents: [{ value: "Hello, World!" }],
+    });
+    expect(hover(text, text.indexOf("EQ_KEY"))).toBeUndefined();
+  });
+
+  it.each([
+    'factory.source().getMessage("MSG_KEY")',
+    'factory.source().getMessage("MSG_KEY", "text", locale)',
+    'factory.source().send("MSG_KEY", new Object[] { id }, locale)',
+  ])("用途が曖昧な呼び出しはキーと一致しても表示しない（%s）", (call) => {
+    const text = call + ";\n" + call.replace("MSG_KEY", "other.key");
+    expect(hover(text, text.indexOf("MSG_KEY"))).toBeUndefined();
+  });
+
+  it.each([
+    'reader.getMessage("MSG_KEY", new Object[] { id }, locale)',
+    'factory.source().getMessage("MSG_KEY", new int[] { 1 }, locale)',
+  ])(
+    "曖昧な独自処理を配列引数だけでメッセージ取得とみなさない（%s）",
+    (call) => {
+      const text = call + ";\n" + call.replace("MSG_KEY", "free text");
+      expect(hover(text, text.indexOf("MSG_KEY"))).toBeUndefined();
+    },
+  );
+
+  it.each([
+    [
+      "Thing.java",
+      'class Page { Object x = new Mystery(ex, "MSG_KEY", args); }',
+    ],
+    ["Thing.kt", 'val x = Mystery(ex, code = "MSG_KEY", args = values)'],
+  ])(
+    "コンストラクターの実装が不明でも登録済みキーの文言を表示する（%s）",
+    async (file, text) => {
+      const document = {
+        ...javaDocument(text),
+        uri: { fsPath: file },
+      } as vscode.TextDocument;
+      expect(
+        await provider.provideHover(document, {
+          character: text.indexOf("MSG_KEY"),
+        } as vscode.Position),
+      ).toMatchObject({
+        contents: [{ value: "Hello, World!" }],
+      });
+    },
+  );
+
+  it.each([
+    [
+      "Page.java",
+      'class Page { void run(Factory f) { new Notice("MSG_KEY",f.values()); new Notice("MSG_KEY",f.cause()); } }',
+    ],
+    [
+      "Page.kt",
+      'fun run(f:Factory) { Notice("MSG_KEY",f.values()); Notice("MSG_KEY",f.cause()) }',
+    ],
+  ])(
+    "戻り値型が例外なら直接文言をプレビューせず、配列なら表示する（%s）",
+    async (file, text) => {
+      const { prepareKotlin } = await import("../../src/workspace/sourceFiles");
+      await prepareKotlin();
+      try {
+        projectFlow.update(
+          "Notice.java",
+          "class Notice extends RuntimeException { Notice(String k, Object[] args){super(messageSource.getMessage(k,args,locale));} Notice(String msg, Throwable t){super(msg,t);} }",
+        );
+        projectFlow.update(
+          "Factory.kt",
+          "class Factory {\n fun values() = emptyArray<Any>()\n fun cause(): IllegalStateException = IllegalStateException()\n}",
+        );
+        await projectFlow.resolve(async () => []);
+        const doc = {
+          ...javaDocument(text),
+          uri: { fsPath: file },
+        } as vscode.TextDocument;
+        const show = (character: number) =>
+          provider.provideHover(doc, { character } as vscode.Position);
+        expect(await show(text.indexOf("MSG_KEY"))).toMatchObject({
+          contents: [{ value: "Hello, World!" }],
+        });
+        expect(await show(text.lastIndexOf("MSG_KEY"))).toBeUndefined();
+      } finally {
+        projectFlow.reset();
+      }
+    },
+  );
+
+  it("コンストラクターが直接出力する文字列をキーとして扱わない", async () => {
+    projectFlow.update(
+      "Trouble.java",
+      [
+        "class Trouble extends RuntimeException {",
+        " Trouble(String text) { super(text); }",
+        " Trouble(String text, Throwable cause) { super(text, cause); }",
+        " Trouble(String id, Object[] data) { super(messageSource.getMessage(id, data, locale)); }",
+        "}",
+      ].join("\n"),
+    );
+    await projectFlow.resolve(async () => []);
+    try {
+      const text =
+        'class Page { void run(Throwable cause){ new Trouble("MSG_KEY"); new Trouble("MSG_KEY", cause); new Trouble("EQ_KEY", new Object[0]); } }';
+      expect(hover(text, text.indexOf("MSG_KEY"))).toBeUndefined();
+      expect(hover(text, text.lastIndexOf("MSG_KEY"))).toBeUndefined();
+      expect(hover(text, text.indexOf("EQ_KEY"))).toMatchObject({
+        contents: [{ value: "```\nfoo=bar\n```" }],
+      });
+    } finally {
+      projectFlow.reset();
+    }
+  });
+
+  it("汎用クラスのコンストラクターから取得するキーだけに文言を表示する", async () => {
+    projectFlow.update(
+      "Badge.java",
+      [
+        "package ui;",
+        "import java.util.ResourceBundle;",
+        'class Badge<T> { Badge(String title, String label, T value) { ResourceBundle b = ResourceBundle.getBundle("labels"); b.getString(label); } }',
+      ].join("\n"),
+    );
+    await projectFlow.resolve(async () => []);
+    try {
+      const text =
+        'class Page { Object x = new ui.Badge<>("LOG_START", "MSG_KEY", value); }';
+      expect(hover(text, text.indexOf("LOG_START"))).toBeUndefined();
+      expect(hover(text, text.indexOf("MSG_KEY"))).toMatchObject({
+        contents: [{ value: "Hello, World!" }],
+      });
+    } finally {
+      projectFlow.reset();
+    }
   });
 
   it("同じ文書の同じ位置に再度ホバーしてもメッセージを表示する", () => {
