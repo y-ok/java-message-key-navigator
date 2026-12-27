@@ -1,30 +1,30 @@
 import {
-  JAVA_INCLUDE_PATTERN,
-  openTextDocument,
+  context,
+  createFileSystemWatcher,
+  describeExtension,
+  disposable,
   executeCommand,
   findFiles,
-  getConfiguration,
-  createFileSystemWatcher,
-  onSaveDocCb,
-  onConfigChangeCb,
-  javaWatcher,
-  mockWorkspace,
-  disposable,
   flushMicrotasks,
   getCommandHandler,
+  getConfiguration,
+  JAVA_INCLUDE_PATTERN,
+  javaWatcher,
   makeJavaDoc,
-  context,
-  describeExtension,
+  mockWorkspace,
+  onConfigChangeCb,
+  onSaveDocCb,
+  openTextDocument,
 } from "../mocks/extension";
 
 import { strict as assert } from "assert";
 import { projectFlow } from "../../src/analysis/ProjectFlow";
 
+import { activate } from "../../src/extension";
 import * as PropertyValidator from "../../src/validation/keyDiagnostics";
 import * as diagnostic from "../../src/validation/placeholderDiagnostics";
-import { activate } from "../../src/extension";
-import { libraryPaths } from "../../src/workspace/javaLibraries";
 import * as utils from "../../src/workspace/catalog";
+import { libraryPaths } from "../../src/workspace/javaLibraries";
 
 describeExtension(() => {
   it("Watcher の create/change は除外ファイルなら処理しない", async () => {

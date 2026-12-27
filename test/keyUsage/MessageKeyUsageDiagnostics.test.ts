@@ -1,40 +1,40 @@
 import {
-  JAVA_INCLUDE_PATTERN,
-  showWarningMessage,
-  showInformationMessage,
-  openTextDocument,
-  registerCompletionItemProvider,
+  context,
   findFiles,
-  getConfiguration,
-  onOpenDocCb,
-  onChangeDocCb,
-  onConfigChangeCb,
-  onActiveEditorCb,
-  mockWorkspace,
   flushMicrotasks,
   getCommandHandler,
+  getConfiguration,
+  JAVA_INCLUDE_PATTERN,
   makeJavaDoc,
-  context,
+  mockWorkspace,
+  onActiveEditorCb,
+  onChangeDocCb,
+  onConfigChangeCb,
+  onOpenDocCb,
+  openTextDocument,
+  registerCompletionItemProvider,
+  showInformationMessage,
+  showWarningMessage,
 } from "../mocks/extension";
 import {
+  command,
+  describeUnusedKeys,
   directory,
   file,
-  warnings,
-  unused,
-  command,
   java,
-  workspaceFiles,
-  sourceWatcher,
   propertiesDoc,
-  describeUnusedKeys,
+  sourceWatcher,
+  unused,
+  warnings,
+  workspaceFiles,
 } from "../mocks/messageWorkspace";
 
 import { strict as assert } from "assert";
 import * as fs from "fs";
 import * as path from "path";
 
-import * as PropertyValidator from "../../src/validation/keyDiagnostics";
 import { activate } from "../../src/extension";
+import * as PropertyValidator from "../../src/validation/keyDiagnostics";
 import * as utils from "../../src/workspace/catalog";
 
 describeUnusedKeys(() => {

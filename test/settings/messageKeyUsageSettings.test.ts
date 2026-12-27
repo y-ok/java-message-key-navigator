@@ -1,49 +1,49 @@
 import {
+  applyEdit,
+  context,
+  executeCommand,
+  findFiles,
+  flushMicrotasks,
+  getCommandHandler,
+  getConfiguration,
   JAVA_INCLUDE_PATTERN,
-  showWarningMessage,
+  makeJavaDoc,
+  mockWindow,
+  mockWorkspace,
+  onActiveEditorCb,
+  onChangeDocCb,
+  onConfigChangeCb,
+  onOpenDocCb,
+  openTextDocument,
   showErrorMessage,
   showInformationMessage,
   showQuickPick,
-  applyEdit,
-  openTextDocument,
-  executeCommand,
-  findFiles,
-  getConfiguration,
-  onOpenDocCb,
-  onChangeDocCb,
-  onConfigChangeCb,
-  onActiveEditorCb,
-  mockWindow,
-  mockWorkspace,
+  showWarningMessage,
   WorkspaceEdit,
-  flushMicrotasks,
-  getCommandHandler,
-  makeJavaDoc,
-  context,
 } from "../mocks/extension";
 import {
+  actions,
+  command,
+  describeUnusedKeys,
   directory,
   file,
-  warnings,
-  unused,
-  command,
-  java,
-  workspaceFiles,
-  sourceWatcher,
-  propertiesDoc,
-  actions,
-  propertyHover,
   hoverLinks,
-  describeUnusedKeys,
+  java,
+  propertiesDoc,
+  propertyHover,
+  sourceWatcher,
+  unused,
+  warnings,
+  workspaceFiles,
 } from "../mocks/messageWorkspace";
 
 import * as fs from "fs";
 import { parse, ParseError } from "jsonc-parser";
 import * as path from "path";
 
+import { activate } from "../../src/extension";
 import * as PropertyValidator from "../../src/validation/keyDiagnostics";
 import * as diagnostic from "../../src/validation/placeholderDiagnostics";
-import { activate } from "../../src/extension";
 
 describeUnusedKeys(() => {
   describe("未使用キー警告の無視設定", () => {

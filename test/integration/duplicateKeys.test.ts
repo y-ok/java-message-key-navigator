@@ -1,18 +1,18 @@
 import {
-  findFiles,
-  getConfiguration,
-  createFileSystemWatcher,
-  onSaveDocCb,
-  onConfigChangeCb,
-  getCommandHandler,
   context,
+  createFileSystemWatcher,
+  findFiles,
+  getCommandHandler,
+  getConfiguration,
+  onConfigChangeCb,
+  onSaveDocCb,
 } from "../mocks/extension";
 import {
+  actualUtils,
+  describeMessageWarnings,
   directory,
   file,
   warnings,
-  actualUtils,
-  describeMessageWarnings,
 } from "../mocks/messageWorkspace";
 
 import * as fs from "fs";

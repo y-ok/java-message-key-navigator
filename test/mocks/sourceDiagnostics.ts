@@ -2,8 +2,8 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
-import { validatePlaceholders } from "../../src/validation/placeholderDiagnostics";
 import { validateProperties } from "../../src/validation/keyDiagnostics";
+import { validatePlaceholders } from "../../src/validation/placeholderDiagnostics";
 import * as utils from "../../src/workspace/catalog";
 
 jest.mock("vscode", () => {

@@ -1,4 +1,4 @@
-import { diagnose, describeJavaDiagnostics } from "../../mocks/sourceDiagnostics";
+import { describeJavaDiagnostics, diagnose } from "../../mocks/sourceDiagnostics";
 
 import * as vscode from "vscode";
 import { projectFlow } from "../../../src/analysis/ProjectFlow";

@@ -1,34 +1,34 @@
 import {
-  showInformationMessage,
-  openTextDocument,
   asRelativePath,
-  registerCompletionItemProvider,
-  findFiles,
+  context,
   createFileSystemWatcher,
-  onOpenDocCb,
-  mockWorkspace,
+  findFiles,
   getCommandHandler,
   makeJavaDoc,
-  context,
+  mockWorkspace,
+  onOpenDocCb,
+  openTextDocument,
+  registerCompletionItemProvider,
+  showInformationMessage,
 } from "../mocks/extension";
 import {
+  command,
+  describeUnusedKeys,
   directory,
   file,
-  unused,
-  command,
   java,
-  workspaceFiles,
   propertiesDoc,
-  describeUnusedKeys,
+  unused,
+  workspaceFiles,
 } from "../mocks/messageWorkspace";
 
 import * as fs from "fs";
 import * as path from "path";
 import type { Uri } from "vscode";
 
+import { activate } from "../../src/extension";
 import * as PropertyValidator from "../../src/validation/keyDiagnostics";
 import * as diagnostic from "../../src/validation/placeholderDiagnostics";
-import { activate } from "../../src/extension";
 import * as utils from "../../src/workspace/catalog";
 
 describeUnusedKeys(() => {

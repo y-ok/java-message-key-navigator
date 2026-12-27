@@ -1,28 +1,28 @@
 import {
+  findFiles,
+  makeJavaDoc,
+  onChangeDocCb,
+  onCloseDocCb,
+  onSaveDocCb,
   openTextDocument,
   registerDefinitionProvider,
-  findFiles,
-  onChangeDocCb,
-  onSaveDocCb,
-  onCloseDocCb,
-  makeJavaDoc,
 } from "../mocks/extension";
 import {
+  actualUtils,
   directory,
   file,
-  unused,
-  actualUtils,
   propertiesDoc,
+  unused,
 } from "../mocks/messageWorkspace";
 import {
-  main,
-  page,
-  other,
   code,
-  index,
-  watcher,
-  opened,
   describeDefinitionChanges,
+  index,
+  main,
+  opened,
+  other,
+  page,
+  watcher,
 } from "../mocks/workspaceScan";
 
 import * as fs from "fs";

@@ -1,34 +1,34 @@
 import {
-  JAVA_INCLUDE_PATTERN,
-  JAVA_EXCLUDE_PATTERN,
-  showInformationMessage,
-  openTextDocument,
   asRelativePath,
+  context,
   createDiagnosticCollection,
+  describeExtension,
   findFiles,
-  getConfiguration,
-  onOpenDocCb,
-  onChangeDocCb,
-  onSaveDocCb,
-  onCloseDocCb,
-  onConfigChangeCb,
-  onActiveEditorCb,
-  javaWatcher,
-  mockWindow,
-  mockWorkspace,
   flushMicrotasks,
   getCommandHandler,
+  getConfiguration,
+  JAVA_EXCLUDE_PATTERN,
+  JAVA_INCLUDE_PATTERN,
+  javaWatcher,
   makeJavaDoc,
-  context,
-  describeExtension,
+  mockWindow,
+  mockWorkspace,
+  onActiveEditorCb,
+  onChangeDocCb,
+  onCloseDocCb,
+  onConfigChangeCb,
+  onOpenDocCb,
+  onSaveDocCb,
+  openTextDocument,
+  showInformationMessage,
 } from "../mocks/extension";
 
 import { strict as assert } from "assert";
 import * as path from "path";
 
+import { activate } from "../../src/extension";
 import * as PropertyValidator from "../../src/validation/keyDiagnostics";
 import * as diagnostic from "../../src/validation/placeholderDiagnostics";
-import { activate } from "../../src/extension";
 import * as utils from "../../src/workspace/catalog";
 
 describeExtension(() => {

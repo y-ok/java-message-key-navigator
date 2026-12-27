@@ -1,7 +1,7 @@
 import { strict as assert } from "assert";
 import type { Position, TextDocument } from "vscode";
-import { MessageKeyCompletionProvider } from "../../src/editor/MessageKeyCompletionProvider";
 import { invalidatePropertyKeyIndex } from "../../src/definitions/propertyKeyIndex";
+import { MessageKeyCompletionProvider } from "../../src/editor/MessageKeyCompletionProvider";
 import * as utils from "../../src/workspace/catalog";
 
 jest.mock("vscode", () => ({

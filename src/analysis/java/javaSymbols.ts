@@ -1,6 +1,6 @@
 import type { SyntaxNode } from "@lezer/common";
 import type { AnnotationAttribute } from "../model";
-import type { SymbolIndex, SourceSymbols } from "../SymbolIndex";
+import type { SourceSymbols, SymbolIndex } from "../SymbolIndex";
 import { standardConstraint } from "../validationMessages";
 import { constantString, javaImports, type JavaAst } from "./javaAst";
 

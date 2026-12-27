@@ -4,9 +4,9 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
-import { validatePlaceholders } from "../../../src/validation/placeholderDiagnostics";
 import { projectFlow } from "../../../src/analysis/ProjectFlow";
 import { validateProperties } from "../../../src/validation/keyDiagnostics";
+import { validatePlaceholders } from "../../../src/validation/placeholderDiagnostics";
 import * as utils from "../../../src/workspace/catalog";
 
 describe("Kotlin ソースと Java 混在プロジェクトのメッセージ診断", () => {

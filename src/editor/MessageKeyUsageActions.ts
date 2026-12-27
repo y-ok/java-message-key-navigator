@@ -1,11 +1,11 @@
 import { randomUUID } from "node:crypto";
 import * as vscode from "vscode";
-import { ignoreUnusedKey } from "../settings/messageKeyUsageSettings";
 import {
   openFiles,
   unusedMessage,
   type MessageKeyUsageDiagnostics,
 } from "../keyUsage/MessageKeyUsageDiagnostics";
+import { ignoreUnusedKey } from "../settings/messageKeyUsageSettings";
 import { messageKeyRanges } from "../workspace/catalog";
 type PendingAction = {
   delete: string;

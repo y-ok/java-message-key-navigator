@@ -1,11 +1,11 @@
-import { diagnose, describeJavaDiagnostics } from "../mocks/sourceDiagnostics";
+import { describeJavaDiagnostics, diagnose } from "../mocks/sourceDiagnostics";
 
 import { zipSync } from "fflate";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
-import { LibraryIndex } from "../../src/workspace/javaLibraries";
 import { projectFlow } from "../../src/analysis/ProjectFlow";
+import { LibraryIndex } from "../../src/workspace/javaLibraries";
 
 describeJavaDiagnostics(() => {
   describe("外部ライブラリのメッセージ呼び出し", () => {

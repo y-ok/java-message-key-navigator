@@ -2,10 +2,10 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
-import { PropertiesHoverProvider } from "../../src/editor/PropertiesHoverProvider";
-import { outputChannel } from "../../src/workspace/outputChannel";
 import { projectFlow } from "../../src/analysis/ProjectFlow";
+import { PropertiesHoverProvider } from "../../src/editor/PropertiesHoverProvider";
 import { loadPropertyDefinitions } from "../../src/workspace/catalog";
+import { outputChannel } from "../../src/workspace/outputChannel";
 
 jest.mock("vscode", () => ({
   workspace: { getConfiguration: jest.fn(), findFiles: jest.fn() },
