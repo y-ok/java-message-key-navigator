@@ -16,6 +16,7 @@ import { prepareKotlin } from "../workspace/sourceFiles";
 export class PropertiesHoverProvider implements vscode.HoverProvider {
   constructor(
     private readonly diagnostics?: Pick<vscode.DiagnosticCollection, "get">,
+    private readonly prepareDefinitionLookup?: () => Promise<void>,
   ) {}
 
   /**
@@ -54,7 +55,29 @@ export class PropertiesHoverProvider implements vscode.HoverProvider {
       return;
     }
     outputChannel.appendLine(`✅ Hover target key: ${key}`);
-    let value = getPropertyValue(key);
+    const value = getPropertyValue(key);
+    if (value === undefined && this.prepareDefinitionLookup) {
+      return this.prepareDefinitionLookup().then(() =>
+        this.render(document, position, key, getPropertyValue(key)),
+      );
+    }
+    return this.render(document, position, key, value);
+  }
+
+  /**
+   * Shows the current definition or a matching undefined-key action.
+   *
+   * @param document Source of the reference.
+   * @param position Cursor over the key.
+   * @param key Decoded message key.
+   * @param value Value after pending changes have been applied.
+   */
+  private render(
+    document: vscode.TextDocument,
+    position: vscode.Position,
+    key: string,
+    value: string | undefined,
+  ) {
     if (value === undefined) {
       const warning = this.diagnostics
         ?.get(document.uri)

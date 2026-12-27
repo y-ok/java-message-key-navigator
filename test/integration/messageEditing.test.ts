@@ -153,6 +153,39 @@ describeDefinitionChanges(() => {
       expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
     });
 
+    it("未定義でファイルに変更がなければ再読込せず、ホバーも定義も返さない", async () => {
+      fs.writeFileSync(file, others);
+      await index();
+      const ref = lookup("PLF3053");
+      expect(await ref.hover()).toBeUndefined();
+      expect(await ref.jump()).toBeNull();
+      expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+      expect(findFiles).not.toHaveBeenCalled();
+    });
+
+    it("定義の削除直後は保存済みのキーを復活させず、破棄後に参照できる", async () => {
+      fs.writeFileSync(file, entry + others);
+      await index();
+      const draft = propertiesDoc(others);
+      onChangeDocCb!({ document: draft, contentChanges: [{ text: others }] });
+      const ref = lookup("PLF3053");
+      expect(await ref.hover()).toBeUndefined();
+      expect(await ref.jump()).toBeNull();
+      expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+      await onCloseDocCb!(draft);
+      expect((await ref.jump()).range.start.line).toBe(0);
+    });
+
+    it("編集中に追加した定義はホバーで即時反映し、ディスクから読まない", async () => {
+      fs.writeFileSync(file, others);
+      await index();
+      editLine(propertiesDoc(entry + others), 0, 0, entry);
+      const ref = lookup("PLF3053");
+      expect(await ref.hover()).toMatchObject(preview);
+      expect((await ref.jump()).range.start.line).toBe(0);
+      expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+    });
+
     it("VS Code が BOM を取り除いた後の編集内容で先頭の文字を二重に除去しない", async () => {
       fs.writeFileSync(file, "\uFEFF" + others);
       await index();
@@ -263,6 +296,41 @@ describeDefinitionChanges(() => {
       );
     });
 
+    it.each(["hover", "jump"] as const)(
+      "未定義キーの %s では更新を確認せず、通知されたファイルだけを再読込する",
+      async (action) => {
+        const second = path.join(directory, "more.properties");
+        fs.writeFileSync(file, others);
+        fs.writeFileSync(second, "OTHER=Other\n");
+        await index([file, second]);
+        fs.appendFileSync(file, entry);
+        const ref = lookup("PLF3053");
+        const check = jest.spyOn(utils, "isCurrentMessageFile");
+        try {
+          const result = await ref[action]();
+          expect(check).not.toHaveBeenCalled();
+          expect(utils.loadPropertyDefinitions).not.toHaveBeenCalled();
+          expect(result).toBe(action === "hover" ? undefined : null);
+
+          const refresh = watcher(file).onDidChange.mock.calls[0][0]({
+            fsPath: file,
+          });
+          expect(await ref[action]()).toBeTruthy();
+          await refresh;
+          expect(check).toHaveBeenCalledTimes(1);
+          expect(check).toHaveBeenCalledWith(file);
+        } finally {
+          check.mockRestore();
+        }
+        expect(await ref.hover()).toMatchObject(preview);
+        expect(await ref.jump()).toMatchObject({
+          uri: { fsPath: file },
+          range: { start: { line: 2, character: 0 } },
+        });
+        expect(findFiles).not.toHaveBeenCalled();
+        expect(utils.loadPropertyDefinitions).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 
   it("制約の参照を削除したときは間接参照先にも警告を戻す", async () => {

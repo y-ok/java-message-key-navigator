@@ -139,7 +139,9 @@ export function registerProviders(
     // Hover provider
     vscode.languages.registerHoverProvider(
       selector,
-      new FilteredHoverProvider(new PropertiesHoverProvider(propDiagnostics)),
+      new FilteredHoverProvider(
+        new PropertiesHoverProvider(propDiagnostics, prepareDefinitionLookup),
+      ),
     ),
     vscode.languages.registerHoverProvider(propertySelector, actions),
     vscode.languages.registerHoverProvider(yamlSelector, actions),
